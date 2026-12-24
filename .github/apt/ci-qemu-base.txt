@@ -1,0 +1,10 @@
+# Host packages for the ci.yml qemu-deployed and qemu-hostid jobs (one per
+# line). Cache key input: changing this file busts the apt cache.
+qemu-system-x86
+ovmf
+fdisk
+btrfs-progs
+dosfstools
+openssh-client
+systemd-ukify
+systemd-boot-efi

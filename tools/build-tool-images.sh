@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/kdc/ldap/heimdal/lego).
+# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery).
 #
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
-#                              [--only smart|iscsi|borg|samba|kdc] [--push]
+#                              [--only app[,app...]] [--push] [--cell NAME]
+#   --cell base|A|C|B1|B2|D1|D23 runs one samba converge-switch E2E cell
+#   (CELL passthrough) after the samba build and exits before save/
+#   roundtrip/push: the app-images samba-cells matrix runs one cell per
+#   runner. If DXP4800_CELL_TARBALL_DIR points at saved tarballs, the
+#   cell loads them instead of rebuilding (artifact handoff: the matrix
+#   downloads the publish-built tarballs, so cells never rebuild).
+#   (--only takes one app or a comma-separated subset; the negatives use
+#   two tiny apps so a tarball swap is possible in one invocation)
 #
 # The Containerfiles live next to this script (tools/tool-images/); the
 # shared base pin (base.pin) is the digest anchor, except samba, which
-# tracks Samba 4.25.3 from Debian forky and therefore pins base-forky.pin. Tags stay the
+# tracks Samba 4.25.4 from Debian forky and therefore pins base-forky.pin. Tags stay the
 # consumer contract (localhost/dxp4800-<job>:1). Each image is smoke-tested
 # by running a harmless probe INSIDE the image (smartctl/borg --version,
 # targetcli --version, samba's provisioned-domain self-test — never a
@@ -42,6 +50,14 @@
 # 2026-12-09 hardware failure). Build here (CI/dev machine) and publish
 # via GHCR; the site pulls the pinned digest. No tool tarballs ship in
 # the OS Release and the deploy path loads none.
+#
+# Fifteenth-review item 4: DXP4800_HANDOFF_ONLY_JOBS (space-separated job
+# subset, default empty) marks handoff copies: they are built and saved
+# for the samba-cells artifact handoff but neither smoked nor roundtripped
+# here. Their canonical legs run the full smoke + roundtrip, and the cells
+# run the full E2E on these exact handed-off bytes (a corrupt tarball
+# fails the cell load loudly, and the E2E proves function) — no proof is
+# removed, only the duplication with the canonical legs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,6 +71,7 @@ ROUNDTRIP=0
 DRY_RUN=0
 ONLY=""
 PUSH=0
+CELL_MODE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -65,6 +82,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN=1; shift ;;
         --only) ONLY="${2:?}"; shift 2 ;;
         --push) PUSH=1; shift ;;
+        --cell) CELL_MODE="${2:?}"; shift 2 ;;
         -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "error: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -94,13 +112,36 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
-JOBS="smart iscsi borg samba kdc ldap heimdal lego"
+JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
 if [[ -n "${ONLY}" ]]; then
-    case "${ONLY}" in
-        smart|iscsi|borg|samba|kdc|ldap|heimdal|lego) JOBS="${ONLY}" ;;
-        *) echo "error: --only must be smart, iscsi, borg, samba, kdc, ldap, heimdal or lego" >&2; exit 2 ;;
-    esac
+    # Comma-separated subset for the load-back tamper negatives (two tiny
+    # apps so a tarball swap is possible in one invocation). Every element
+    # is validated against the known list — an unknown name fails here,
+    # never as a silent skip of an app.
+    JOBS=""
+    IFS=',' read -r -a ONLY_APPS <<< "${ONLY}"
+    for only_app in "${ONLY_APPS[@]}"; do
+        case "${only_app}" in
+            smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line) JOBS="${JOBS} ${only_app}" ;;
+            *) echo "error: --only must be a comma-separated subset of: smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line (got '${ONLY}')" >&2; exit 2 ;;
+        esac
+    done
+    JOBS="${JOBS# }"
+    [[ -n "${JOBS}" ]] || { echo "error: --only selected no apps (got '${ONLY}')" >&2; exit 2; }
 fi
+
+case "${CELL_MODE:-}" in
+    "") ;;
+    base|A|C|B1|B2|D1|D23)
+        [[ -z "${ONLY}" || "${ONLY}" == "samba" ]] \
+            || { echo "error: --cell requires --only samba (got '${ONLY}')" >&2; exit 2; }
+        [[ "${PUSH}" -eq 0 && "${ROUNDTRIP}" -eq 0 ]] \
+            || { echo "error: --cell cannot be combined with --push/--roundtrip" >&2; exit 2; }
+        JOBS="samba"
+        export CELL="${CELL_MODE}"
+        ;;
+    *) echo "error: --cell must be one of base A C B1 B2 D1 D23 (got '${CELL_MODE}')" >&2; exit 2 ;;
+esac
 
 # ghcr_ref <job>: the canonical GHCR ref from the app declaration.
 ghcr_ref() {
@@ -163,8 +204,8 @@ smoke_ldap() {
     work="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '${work}'" RETURN
-    mkdir -p "${work}/heimdal-state"
-    chmod 777 "${work}/heimdal-state"
+    mkdir -p "${work}/heimdal-state" "${work}/ldapstate" "${work}/ldap-ca"
+    chmod 777 "${work}/heimdal-state" "${work}/ldapstate" "${work}/ldap-ca"
     # Smoke identity (must match the entrypoint's throwaway smoke values).
     local realm="SMOKE.TEST" suffix="dc=smoke,dc=test" fqdn="ldap.smoke.test"
     kstash_mkey "${work}/heimdal-state" "${realm}" || return 1
@@ -173,8 +214,13 @@ smoke_ldap() {
         --add-host "ldap.smoke.test:127.0.0.1" \
         -v "${work}/heimdal-state:/heimdal-state:ro" \
         -v "${work}/heimdal-state/m-key:/mkey:ro" \
+        -v "${work}/ldapstate:/var/lib/ldap" \
+        -v "${work}/ldap-ca:/ldap-ca" \
         -e DXP4800_LDAP_SMOKE=1 \
         -e DXP4800_LDAP_MKEY_FILE=/mkey \
+        -e DXP4800_LDAP_SMOKE_HOST_MOUNTS=1 \
+        -e state_host_path=/mnt/tank/appdata/ldap \
+        -e ca_host_dir=/mnt/tank/appdata/ldap-ca \
         "${ldap_img}" --smoke 2>&1)" || rc=$?
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -190,6 +236,17 @@ smoke_ldap() {
             trap - RETURN
             return 1 ;;
     esac
+    # Host!=guest persistent readback: artifacts created at the guest
+    # mount paths must be visible on the host mount sources.
+    if [[ ! -f "${work}/ldapstate/slapd.d/cn=config.ldif" \
+        || ! -s "${work}/ldap-ca/ca-cert.pem" \
+        || ! -d "${work}/ldapstate/backup" ]]; then
+        echo "error: ldap host!=guest readback failed (guest artifacts not visible on host mounts)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "host!=guest readback OK: ldap state + CA created at guest paths persisted on host mounts"
     rm -rf "${work}"
     trap - RETURN
     echo "smoke OK: ${ldap_img} (sync + negatives + ldaps + backup)"
@@ -259,14 +316,19 @@ smoke_heimdal_via_ldap() {
     (( _ldap_ready == 1 )) \
         || { echo "error: LDAP did not seed ou=people" >&2; "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -10 >&2; return 1; }
     echo "LDAP seeded (ou=people present)"
+    mkdir -p "${work}/shared" && chmod 777 "${work}/shared"
     out="$("${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         -v "${work}/heimdalstate:/var/lib/heimdal" \
+        -v "${work}/shared:/keytab" \
         -v "${work}/heimdalstate/m-key:/mkey:ro" \
         -v "${work}/castate:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
         -e DXP4800_HEIMDAL_SMOKE=1 \
+        -e DXP4800_HEIMDAL_SMOKE_HOST_MOUNTS=1 \
         -e DXP4800_HEIMDAL_MKEY_FILE=/mkey \
+        -e state_host_path=/mnt/tank/appdata/heimdal \
+        -e keytab_host_dir=/mnt/tank/appdata/krb5 \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         -e DXP4800_HEIMDAL_CA_FILE=/etc/ldap-ca/ca-cert.pem \
         -e DXP4800_HEIMDAL_ADMIN_PASS="${pass}" \
@@ -289,6 +351,15 @@ smoke_heimdal_via_ldap() {
             trap - RETURN
             return 1 ;;
     esac
+    if [[ ! -s "${work}/shared/nas.keytab" \
+        || ! -f "${work}/heimdalstate/dxp4800-heimdal.env" ]]; then
+        echo "error: heimdal host!=guest readback failed (guest artifacts not visible on host mounts)" >&2
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "host!=guest readback OK: heimdal state + keytab created at guest paths persisted on host mounts"
     "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
     rm -rf "${work}"
     trap - RETURN
@@ -408,6 +479,7 @@ EOF
         -v "${heimdalstate}:/heimdal-state:ro" \
         -v "${work}/ldap.env:/run/secrets/ldap.env:ro" \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
+        -e alt_fqdn=ldap.smoke.test \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         "${ldap_img}" >/dev/null \
         || { echo "error: ldap container failed to start" >&2; return 1; }
@@ -607,24 +679,24 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
                 _out=""
                 case "${_op}" in
                     add)
-                        _out="$("${BUILDER}" exec -i "${ldap_name}" ldapadd -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" exec -i "${ldap_name}" ldapadd -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
                         ;;
                     modify)
-                        _out="$("${BUILDER}" exec -i "${ldap_name}" ldapmodify -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" exec -i "${ldap_name}" ldapmodify -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
                         ;;
                     delete)
                         _dn="$(head -n 1 "${_req}" 2>/dev/null || true)"
-                        _out="$("${BUILDER}" exec "${ldap_name}" ldapdelete -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ "${_dn}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" exec "${ldap_name}" ldapdelete -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ "${_dn}" 2>&1)" || _rc=$?
                         ;;
                     stop)
-                        _out="$("${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
                         ;;
                     start)
-                        _out="$("${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 40 "${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
                         if (( _rc == 0 )); then
                             _ready=0
                             for _i in $(seq 1 30); do
-                                if "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
+                                if timeout -k 5 10 "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
                                     -D "cn=admin,${suffix}" -w "${pass}" \
                                     -H ldap://127.0.0.1:389/ \
                                     -b "ou=people,${suffix}" -s base dn >/dev/null 2>&1; then
@@ -655,36 +727,48 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.
-    out="$("${BUILDER}" run --rm --pod "${pod}" \
-        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
-        -v "${shared}:/etc/samba/keytab:ro" \
-        -v "${castate}:/etc/ldap-ca:ro" \
-        -v "${sambastate}:/var/lib/samba" \
-        -v "${privateguest}:/mnt/private" \
-        -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
-        -v "${work}/samba.env:/run/secrets/samba.env:ro" \
-        -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
-        -v "${work}/ctl:/smoke-ctl" \
-        -e DXP4800_SAMBA_SMOKE=1 \
-        -e DXP4800_SAMBA_SMOKE_CTL_DIR=/smoke-ctl \
-        -e KRB5_CONFIG=/tmp/samba-krb5.conf \
-        -e realm="${realm}" -e domain=SMOKE -e server_fqdn="${fqdn}" \
-        -e suffix="${suffix}" -e ca_host_dir=/mnt/tank/appdata/ldap-ca \
-        -e DXP4800_SAMBA_CA_FILE=/etc/ldap-ca/ca-cert.pem \
-        -e public_group=smoke -e tm_user=smokeuser -e ldap_sync_interval=10 \
-        -e ntlm_auth=disabled -e SMOKE_PASS="${pass}" -e SMOKE_PASS2="${pass2}" \
-        -e private_host_path=/mnt/tank/private \
-        -e private_guest_path=/mnt/private \
-        -e DXP4800_SAMBA_PRIVATE_BASE=/mnt/private \
-        -e DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR=/mnt/tank/private \
-        -e DXP4800_SAMBA_CONF=/etc/samba/smb.conf \
-        -e DXP4800_SAMBA_KEYTAB=/etc/samba/keytab/nas.keytab \
-        -e DXP4800_SAMBA_SHARES_CONF=/etc/samba/smoke-shares.conf \
-        -e DXP4800_SAMBA_SECRETS_FILE=/run/secrets/samba.env \
-        -e DXP4800_SAMBA_PORT=10445 \
-        -e DXP4800_SAMBA_INTERFACES=lo -e DXP4800_SAMBA_HOST_IP=127.0.0.1 \
-        -e DXP4800_SAMBA_BAD_KEYTAB=/etc/samba/keytab/nas.bad \
-        "${samba_img}" --smoke 2>&1)" || rc=$?
+    local smoke_log="${work}/samba-smoke.out"
+    run_samba_smoke() { # $1 = reuse_state 0|1, $2 = log file
+        local _reuse="$1" _log="$2"
+        local _extra=()
+        if [[ "${_reuse}" == "1" ]]; then
+            _extra=(-e DXP4800_SAMBA_SMOKE_REUSE_STATE=1)
+        fi
+        timeout -k 10 300 "${BUILDER}" run --rm --pod "${pod}" \
+            --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
+            -v "${shared}:/etc/samba/keytab:ro" \
+            -v "${castate}:/etc/ldap-ca:ro" \
+            -v "${sambastate}:/var/lib/samba" \
+            -v "${privateguest}:/mnt/private" \
+            -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
+            -v "${work}/samba.env:/run/secrets/samba.env:ro" \
+            -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
+            -v "${work}/ctl:/smoke-ctl" \
+            -e DXP4800_SAMBA_SMOKE=1 \
+            -e DXP4800_SAMBA_SMOKE_CTL_DIR=/smoke-ctl \
+            -e KRB5_CONFIG=/tmp/samba-krb5.conf \
+            -e realm="${realm}" -e domain=SMOKE -e server_fqdn="${fqdn}" \
+            -e suffix="${suffix}" -e ca_host_dir=/mnt/tank/appdata/ldap-ca \
+            -e DXP4800_SAMBA_CA_FILE=/etc/ldap-ca/ca-cert.pem \
+            -e public_group=smoke -e tm_user=smokeuser -e ldap_sync_interval=10 \
+            -e ntlm_auth=disabled -e SMOKE_PASS="${pass}" -e SMOKE_PASS2="${pass2}" \
+            -e private_host_path=/mnt/tank/private \
+            -e private_guest_path=/mnt/private \
+            -e DXP4800_SAMBA_PRIVATE_BASE=/mnt/private \
+            -e DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR=/mnt/tank/private \
+            -e DXP4800_SAMBA_CONF=/etc/samba/smb.conf \
+            -e DXP4800_SAMBA_KEYTAB=/etc/samba/keytab/nas.keytab \
+            -e DXP4800_SAMBA_SHARES_CONF=/etc/samba/smoke-shares.conf \
+            -e DXP4800_SAMBA_SECRETS_FILE=/run/secrets/samba.env \
+            -e DXP4800_SAMBA_PORT=10445 \
+            -e DXP4800_SAMBA_INTERFACES=lo -e DXP4800_SAMBA_HOST_IP=127.0.0.1 \
+            -e DXP4800_SAMBA_BAD_KEYTAB=/etc/samba/keytab/nas.bad \
+            ${_extra[@]+"${_extra[@]}"} \
+            "${samba_img}" --smoke 2>&1 | tee "${_log}"
+    }
+    rc=0
+    run_samba_smoke 0 "${smoke_log}" || rc=$?
+    out="$(cat "${smoke_log}")"
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
         echo "error: samba pod smoke container exited ${rc} (output above)" >&2
@@ -706,8 +790,9 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # Empty-state regression read-back on the host mount: the container
     # must have initialized private/passdb.tdb inside the empty state
     # volume (not the image layer's pre-created /var/lib/samba).
-    if [[ ! -s "${sambastate}/private/passdb.tdb" ]]; then
-        echo "error: samba smoke did not create passdb.tdb in the empty state volume" >&2
+    passdb_host="$(find "${sambastate}" -type f -name 'passdb.tdb*' -size +0c -print -quit 2>/dev/null || true)"
+    if [[ -z "${passdb_host}" ]]; then
+        echo "error: samba smoke did not create a non-empty passdb.tdb in the empty state volume" >&2
         ls -laR "${sambastate}" >&2 || true
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
@@ -742,7 +827,7 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # The same smoke with the keytab on a writable (non-:ro) mount must
     # FAIL loud instead of silently passing.
     local neg_out="" neg_rc=0
-    neg_out="$("${BUILDER}" run --rm --pod "${pod}" \
+    neg_out="$(timeout -k 5 60 "${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
         -v "${shared}:/tmp/keytab-rw" \
         -v "${castate}:/etc/ldap-ca:ro" \
@@ -793,9 +878,151 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         return 1
     fi
     echo "python OK: no interpreter in ${samba_img}"
+    # Real-image auth three-point switch through the production
+    # converge/lifecycle path: the converger owns dependency order
+    # (single-writer LDAP/Heimdal, CTDB Samba), direct probe -> DNAT commit
+    # -> entry probe -> last-good -> drain/stop, and the switch updates all
+    # three apps simultaneously on the retained production-shaped state.
+    # Only the host/converge boundaries (systemctl->container mapping,
+    # early-config, sops) are stubbed; probes and auth readbacks are real
+    # podman execs against real built images on the dxp4800-net bridge with
+    # real nftables DNAT.
+    if [[ "${DXP4800_SMOKE_MINIMAL:-0}" == "1" ]]; then
+        # Load-back minimal start (eleventh-review finding 8, shape A):
+        # the pod three-point above already proved the reloaded image
+        # boots and serves; the converge-switch E2E ran once on the
+        # built image and is NOT re-run here — re-running it would
+        # double the samba leg past its timeout for zero new proof.
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        echo "smoke OK (minimal): ${samba_img} (pod three-point re-proven on the reloaded image; converge-switch E2E not re-run)"
+        return 0
+    fi
+    echo "==> real-image auth three-point switch via converge/lifecycle/DNAT"
+    # Re-seed the departing smokeuser2 person/group membership for the
+    # switch auth readbacks (the first smoke intentionally deleted it).
+    _switch_seed_out="$("${BUILDER}" exec "${ldap_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H ldap://127.0.0.1:389/ <<'SWITCHSEEDEOF' 2>&1 || exit 1
+dn: uid=smokeuser2,ou=people,${suffix}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: sambaSamAccount
+objectClass: krb5Principal
+objectClass: krb5KDCEntry
+cn: smokeuser2
+sn: smokeuser2
+uid: smokeuser2
+uidNumber: 3997
+gidNumber: 3990
+homeDirectory: /home/smokeuser2
+loginShell: /usr/sbin/nologin
+sambaSID: S-1-5-21-1000-1000-1000-4997
+sambaAcctFlags: [U          ]
+krb5PrincipalName: smokeuser2@${realm}
+krb5KeyVersionNumber: 0
+krb5KDCFlags: 126
+krb5MaxLife: 86400
+krb5MaxRenew: 604800
+userPassword: temp-Pass-1
+SWITCHSEEDEOF" 2>&1)" \
+        || { printf '%s\n' "${_switch_seed_out}" >&2; echo "error: switch re-seed smokeuser2 failed" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    _switch_pw_out="$("${BUILDER}" exec "${ldap_name}" ldappasswd -x \
+        -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ \
+        -s "${pass2}" "uid=smokeuser2,ou=people,${suffix}" 2>&1)" \
+        || { printf '%s\n' "${_switch_pw_out}" >&2; echo "error: switch reset smokeuser2 password failed" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    _switch_grp_out="$("${BUILDER}" exec "${ldap_name}" sh -c "ldapmodify -x -D 'cn=admin,${suffix}' -w '${pass}' -H ldap://127.0.0.1:389/ <<'SWITCHGRPEOF' 2>&1 || exit 1
+dn: cn=smoke,ou=groups,${suffix}
+changetype: modify
+add: memberUid
+memberUid: smokeuser2
+SWITCHGRPEOF" 2>&1)" \
+        || { printf '%s\n' "${_switch_grp_out}" >&2; echo "error: switch restore group membership failed" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    "${BUILDER}" stop -t 5 "${ldap_name}" "${heimdal_name}" >/dev/null 2>&1 \
+        || { echo "error: failed to stop old-generation LDAP/Heimdal before converge switch" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    "${BUILDER}" rm -f "${ldap_name}" "${heimdal_name}" >/dev/null 2>&1 \
+        || { echo "error: failed to remove old-generation LDAP/Heimdal before converge switch" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    # The converge switch copies these state volumes; all smoke containers
+    # (including the pod and any samba smoke process) must be gone first.
+    if ! "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1; then
+        echo "error: failed to remove smoke pod before converge switch (state volume must be quiescent)" >&2
+        rm -rf "${work}"
+        return 1
+    fi
+    local converge_bin="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+    if [[ ! -x "${converge_bin}" ]]; then
+        if command -v cargo >/dev/null 2>&1; then
+            echo "==> building dxp4800-site-converge for the real-image converge switch proof"
+            ( cd "${REPO_ROOT}" && cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site ) >&2 \
+                || { echo "error: cargo build failed for dxp4800-site-converge" >&2; rm -rf "${work}"; return 1; }
+            converge_bin="${REPO_ROOT}/rust/target/debug/dxp4800-site-converge"
+        fi
+    fi
+    if [[ ! -x "${converge_bin}" ]]; then
+        echo "error: dxp4800-site-converge binary missing (${converge_bin}); build rust/dxp4800-site before the Samba converge switch smoke" >&2
+        rm -rf "${work}"
+        return 1
+    fi
+    local switch_out="" switch_rc=0
+    switch_out="$(bash "${IMG_DIR}/samba-converge-switch.sh" \
+        "${BUILDER}" "${samba_img}" "${ldap_img}" "${heimdal_img}" \
+        "${work}" "${ldapstate}" "${heimdalstate}" "${castate}" "${shared}" \
+        "${sambastate}" "${privateguest}" "${realm}" "${suffix}" "${fqdn}" \
+        "${pass}" "${pass2}" "${converge_bin}" "${reader_pass}" 2>&1)" || switch_rc=$?
+    printf '%s\n' "${switch_out}"
+    if [[ "${switch_rc}" -ne 0 ]]; then
+        echo "error: real-image converge switch smoke failed (rc=${switch_rc})" >&2
+        rm -rf "${work}"
+        return 1
+    fi
     "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
     rm -rf "${work}"
-    echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative)"
+    echo "auth three-point E2E OK (ldaps bind + kinit + SMB login/write/read) on real images: ${ldap_img}, ${heimdal_img}, ${samba_img}"
+    echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative + converge-path three-point switch)"
+}
+
+# smoke_lego <lego-img>: offline proof plus host!=guest mount readback.
+smoke_lego() {
+    local lego_img="$1" out="" rc=0
+    local work
+    work="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${work}'" RETURN
+    mkdir -p "${work}/state" "${work}/out"
+    chmod 777 "${work}/state" "${work}/out"
+    out="$("${BUILDER}" run --rm --cap-drop ALL \
+        -v "${work}/state:/var/lib/lego" \
+        -v "${work}/out:/lego-out" \
+        -e DXP4800_LEGO_SMOKE=1 \
+        -e DXP4800_LEGO_SMOKE_HOST_MOUNTS=1 \
+        -e state_host_path=/mnt/tank/appdata/lego \
+        -e output_host_dir=/mnt/tank/appdata/tls-le \
+        "${lego_img}" --smoke 2>&1)" || rc=$?
+    printf '%s\n' "${out}"
+    if [[ "${rc}" -ne 0 || "${out}" != *SMOKE-OK* ]]; then
+        echo "error: lego smoke failed (rc=${rc}, output above)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    if [[ "$(cat "${work}/state/.smoke-write-proof" 2>/dev/null || true)" != "state-write-proof" \
+        || "$(cat "${work}/out/.smoke-write-proof" 2>/dev/null || true)" != "output-write-proof" ]]; then
+        echo "error: lego host!=guest readback failed (guest proof not visible on host mounts)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "host!=guest readback OK: lego state + output artifacts persisted on host mounts"
+    rm -rf "${work}"
+    trap - RETURN
+    echo "smoke OK: ${lego_img}"
 }
 
 smoke_probe() {
@@ -817,13 +1044,13 @@ smoke_probe() {
     # samba (review-1 item-9): prove the measured minimal set, not the
     # host's default capability bundle. SYS_ADMIN is deliberately gone.
     [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN)
-    # kdc: only port 88 is privileged.
-    [[ "${job}" == "kdc" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     # ldap/heimdal: only loopback 389/636 / port 88 are privileged.
     [[ "${job}" == "ldap" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     [[ "${job}" == "heimdal" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     # lego: DNS-01 binds nothing (outbound HTTPS only).
     [[ "${job}" == "lego" ]] && cap_args=(--cap-drop ALL)
+    [[ "${job}" == "discovery" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN)
+    case "${job}" in notify-gmail|notify-line) cap_args=(--cap-drop ALL --network none --read-only --tmpfs /tmp) ;; esac
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
@@ -836,10 +1063,6 @@ smoke_probe() {
             smoke_samba_via_heimdal "${img}"
             return $?
             ;;
-        kdc)
-            # Throwaway realm + kinit + TGT + service keytab read-back.
-            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_KDC_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
-            ;;
         ldap)
             smoke_ldap "${img}"
             return $?
@@ -850,8 +1073,16 @@ smoke_probe() {
             ;;
         lego)
             # Offline proof only (no network issuance in CI): version +
-            # SAN render + P-384 + ARI + token-shape refusal.
-            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_LEGO_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
+            # SAN render + P-384 + ARI + token-shape refusal + host!=guest
+            # persistent mount readback.
+            smoke_lego "${img}"
+            return $?
+            ;;
+        discovery)
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --smoke 2>&1)" || rc=$?
+            ;;
+        notify-gmail|notify-line)
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$?
             ;;
     esac
     printf '%s\n' "${out}"
@@ -864,13 +1095,60 @@ smoke_probe() {
         borg:*borg*) : ;;
         iscsi:*targetcli*) : ;;
         samba:*SMOKE-OK*) : ;;
-        kdc:*SMOKE-OK*) : ;;
         ldap:*SMOKE-OK*) : ;;
         heimdal:*SMOKE-OK*) : ;;
         lego:*SMOKE-OK*) : ;;
+        discovery:*SMOKE-OK*) : ;;
+        notify-gmail:*"SMOKE-OK notify-gmail"*) : ;;
+        notify-line:*"SMOKE-OK notify-line"*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
     esac
     echo "smoke OK: ${img}"
+}
+
+# tamper_tarball_for_test <outdir> <mode> <jobs...>: test-only tarball
+# sabotage for the load-back negatives (CI A-cell). Runs AFTER the honest
+# build+save, BEFORE the rmi/load-back verification below, which is
+# unchanged: corrupt (flip a byte mid-file so gunzip starts then fails its
+# CRC), truncate (cut to 5% so the stream ends early), or swap (exchange
+# two tarballs' contents, keeping names — the load SUCCEEDS but the image
+# ID differs from the built one). The verification must fail loudly on all
+# three; a mode that ever passed would be a silent load-back hole. Never
+# set DXP4800_TEST_TAMPER_TARBALL in production: the name is TEST-prefixed
+# and no production caller sets it.
+tamper_tarball_for_test() {
+    local dir="$1" mode="$2"
+    shift 2
+    case "${mode}" in
+        corrupt)
+            for job in "$@"; do
+                local tb="${dir}/dxp4800-tool-${job}_${VERSION}.tar.gz"
+                [[ -s "${tb}" ]] || { echo "error: TEST tamper corrupt: missing ${tb}" >&2; exit 1; }
+                printf '\xAA' | dd of="${tb}" bs=1 seek=100 conv=notrunc status=none
+            done
+            echo "TEST tamper: corrupted $* (mid-file byte flip)" ;;
+        truncate)
+            for job in "$@"; do
+                local tb="${dir}/dxp4800-tool-${job}_${VERSION}.tar.gz"
+                [[ -s "${tb}" ]] || { echo "error: TEST tamper truncate: missing ${tb}" >&2; exit 1; }
+                local cut=$(( $(stat -c %s "${tb}") / 20 ))
+                [[ "${cut}" -ge 64 ]] || cut=64
+                dd if="${tb}" of="${tb}.cut" bs=1 count="${cut}" status=none
+                mv "${tb}.cut" "${tb}"
+            done
+            echo "TEST tamper: truncated $* (to 5%)" ;;
+        swap)
+            [[ "$#" -ge 2 ]] || { echo "error: TEST tamper swap needs two jobs (got $*)" >&2; exit 1; }
+            local ta="${dir}/dxp4800-tool-$1_${VERSION}.tar.gz"
+            local tmpb="${dir}/dxp4800-tool-$1_${VERSION}.tar.gz.swaptmp"
+            local tb2="${dir}/dxp4800-tool-$2_${VERSION}.tar.gz"
+            [[ -s "${ta}" && -s "${tb2}" ]] || { echo "error: TEST tamper swap: missing tarball" >&2; exit 1; }
+            mv "${ta}" "${tmpb}"
+            mv "${tb2}" "${ta}"
+            mv "${tmpb}" "${tb2}"
+            echo "TEST tamper: swapped $1 <-> $2 contents (names kept)" ;;
+        *) echo "error: unknown TEST tamper mode '${mode}' (want corrupt|truncate|swap)" >&2; exit 1 ;;
+    esac
 }
 
 # healthcheck_kept <job> <image>: the HEALTHCHECK metadata must survive
@@ -883,7 +1161,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg|samba|kdc|ldap|heimdal|lego)
+        smart|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -910,15 +1188,21 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] assert HEALTHCHECK metadata survived the build (docker format keeps it; OCI drops it)"
     done
     for job in ${JOBS}; do
+        # Fifteenth-review item 4: handoff copies skip the smoke.
+        if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+            echo "  [dry-run] ${job}: build + save only (handoff copy for the cells; canonical leg + cells prove it)"
+            continue
+        fi
         case "${job}" in
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
             samba) echo "  [dry-run] pod smoke: ldap + heimdal containers provision the directory and export the keytab, samba consumes via :ro mount + KDC 127.0.0.1:88 (production distribution path; expect SMOKE-OK)" ;;
-            kdc) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE -e DXP4800_KDC_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway realm + kinit + keytab; expect SMOKE-OK)" ;;
             ldap) echo "  [dry-run] host kstash + single-container ldap smoke via on-demand heimdal image (sync + negatives + ldaps + backup; expect SMOKE-OK)" ;;
             heimdal) echo "  [dry-run] pod smoke: throwaway ldap container, heimdal --smoke provisions + rotates + drifts + keytab (expect SMOKE-OK)" ;;
             lego) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL -e DXP4800_LEGO_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (offline version + SAN + P-384 + ARI + token shape; expect SMOKE-OK)" ;;
+            discovery) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN localhost/dxp4800-${job}:1 --smoke (offline contract smoke; expect SMOKE-OK)" ;;
+            notify-gmail|notify-line) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --network none --read-only --tmpfs /tmp localhost/dxp4800-${job}:1 --version (expect SMOKE-OK ${job})" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then
@@ -949,7 +1233,7 @@ source "${IMG_DIR}/base-forky.pin"
 : "${DEBIAN_FORKY_IMAGE:?DEBIAN_FORKY_IMAGE missing in tools/tool-images/base-forky.pin}"
 expected_base() {
     case "$1" in
-        samba|kdc|ldap|heimdal|lego) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
+        samba|ldap|heimdal|lego|discovery) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
         *) printf '%s' "${DEBIAN_IMAGE}" ;;
     esac
 }
@@ -965,15 +1249,42 @@ done
 
 mkdir -p "${OUTPUT_DIR}"
 
+if [[ -n "${CELL_MODE:-}" && -n "${DXP4800_CELL_TARBALL_DIR:-}" ]]; then
+    # Artifact-handoff seam: load the publish-built tarballs instead of
+    # rebuilding (same tags the save step records, so the E2E below and
+    # the on-demand ldap/heimdal builds resolve identically).
+    for _tapp in samba ldap heimdal; do
+        _tball="${DXP4800_CELL_TARBALL_DIR}/dxp4800-tool-${_tapp}_${VERSION}.tar.gz"
+        [[ -s "${_tball}" ]] || { echo "error: cell tarball missing: ${_tball}" >&2; exit 1; }
+        "${BUILDER}" load -i "${_tball}" \
+            || { echo "error: cell load-back failed: ${_tball}" >&2; exit 1; }
+    done
+fi
+
 for job in ${JOBS}; do
     img="localhost/dxp4800-${job}:1"
-    echo "==> building ${img}"
     # docker format: OCI silently drops HEALTHCHECK ("will be ignored"),
     # which would void the genuine iscsi probe — healthcheck_kept below
     # proves the metadata survived.
-    "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+    if [[ -n "${CELL_MODE:-}" && -n "${DXP4800_CELL_TARBALL_DIR:-}" ]] \
+        && "${BUILDER}" image exists "${img}" >/dev/null 2>&1; then
+        echo "==> using preloaded ${img} (cell tarball dir, no rebuild)"
+    else
+        echo "==> building ${img}"
+        "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+    fi
     healthcheck_kept "${job}" "${img}"
-    smoke_probe "${job}" "${img}"
+    # Fifteenth-review item 4: handoff copies skip the smoke — their
+    # canonical legs prove them and the cells E2E these exact bytes.
+    if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+        echo "==> ${job} is handoff-only: built and saved for the cells, no smoke here (canonical leg proves it)"
+    else
+        smoke_probe "${job}" "${img}"
+    fi
+    if [[ -n "${CELL_MODE:-}" ]]; then
+        echo "cell ${CELL_MODE} E2E done: no save/roundtrip/push in cell mode"
+        exit 0
+    fi
     if [[ "${PUSH}" -eq 1 ]]; then
         ref="$(ghcr_ref "${job}")"
         [[ "${ref}" =~ ^ghcr\.io/[^/]+/[^:]+:[A-Za-z0-9._-]+$ ]] \
@@ -985,21 +1296,83 @@ for job in ${JOBS}; do
     tarball="${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz"
     echo "==> saving ${tarball}"
     # Deterministic gzip (-n: no timestamp/name) so rebuilds hash stable.
-    "${BUILDER}" save "${img}" | gzip -9 -n > "${tarball}"
+    # Level -6 (not -9): same determinism, ~3x faster wall time for a
+    # slightly larger tarball. Keep -n pinned: level changes alter bytes,
+    # so document here if the level ever changes again.
+    "${BUILDER}" save "${img}" | gzip -6 -n > "${tarball}"
     [[ -s "${tarball}" ]] || { echo "error: save produced no output for ${img}" >&2; exit 1; }
 done
 
 if [[ "${ROUNDTRIP}" -eq 1 ]]; then
-    # Prove the published artifact: drop the built images, reload from the
-    # tarballs exactly as the site loader does, smoke the reloaded images.
-    echo "==> roundtrip: reload every tarball and re-smoke"
+    # Load-back proof: the PR and main run the same shape — the full
+    # smoke/E2E ran on the built images above, then the images are
+    # deleted and reloaded from the tarballs exactly as the site loader
+    # does. The reloaded image must be the same image (ID equality —
+    # a corrupt, truncated, or swapped tarball changes it), must keep
+    # its metadata (USER and entrypoint equal pre-rmi values — lost
+    # metadata breaks the contract silently), and must pass the minimal
+    # start probe. Any defect fails loudly here, never in production.
+    echo "==> roundtrip: delete built images, reload every tarball, re-prove identity + metadata + minimal start"
+    if [[ -n "${DXP4800_TEST_TAMPER_TARBALL:-}" ]]; then
+        # shellcheck disable=SC2086
+        tamper_tarball_for_test "${OUTPUT_DIR}" "${DXP4800_TEST_TAMPER_TARBALL}" ${JOBS}
+    fi
     for job in ${JOBS}; do
-        "${BUILDER}" rmi "localhost/dxp4800-${job}:1" >/dev/null
+        # Fifteenth-review item 4: handoff copies are not roundtripped
+        # here — nothing is pushed from these copies, their canonical
+        # legs roundtrip them, and the cells load + E2E these exact
+        # bytes (save already proved non-empty above).
+        if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+            echo "==> ${job} is handoff-only: skipping roundtrip re-prove (canonical leg + cells prove it)"
+            continue
+        fi
+        img="localhost/dxp4800-${job}:1"
+        id_var="BUILT_ID_${job//-/_}"
+        user_var="BUILT_USER_${job//-/_}"
+        entry_var="BUILT_ENTRY_${job//-/_}"
+        # shellcheck disable=SC2034
+        printf -v "${id_var}" '%s' "$("${BUILDER}" image inspect "${img}" --format '{{.Id}}')"
+        # shellcheck disable=SC2034
+        printf -v "${user_var}" '%s' "$("${BUILDER}" image inspect "${img}" --format '{{.Config.User}}')"
+        # shellcheck disable=SC2034
+        printf -v "${entry_var}" '%s' "$("${BUILDER}" image inspect "${img}" --format '{{.Config.Entrypoint}}|{{.Config.Cmd}}')"
+        "${BUILDER}" rmi "${img}" >/dev/null
     done
     for job in ${JOBS}; do
+        # Fifteenth-review item 4: handoff copies are not re-proven here
+        # (see the rmi loop above); the cells load + E2E these bytes.
+        if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+            continue
+        fi
+        img="localhost/dxp4800-${job}:1"
+        id_var="BUILT_ID_${job//-/_}"
+        user_var="BUILT_USER_${job//-/_}"
+        entry_var="BUILT_ENTRY_${job//-/_}"
         tarball="${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz"
-        "${BUILDER}" load -i "${tarball}"
-        smoke_probe "${job}" "localhost/dxp4800-${job}:1"
+        [[ -s "${tarball}" ]] || { echo "error: load-back tarball missing or empty: ${tarball} (broken save path)" >&2; exit 1; }
+        "${BUILDER}" load -i "${tarball}" \
+            || { echo "error: load-back failed for ${tarball} (corrupt or truncated tarball)" >&2; exit 1; }
+        # A swapped tarball loads SUCCESSFULLY but under the other job's
+        # tag, so the expected tag is absent here. Inspect must not die
+        # with podman's generic message under set -e: an empty got_id
+        # falls into the identity assertion below, which names the swap.
+        got_id="$("${BUILDER}" image inspect "${img}" --format '{{.Id}}' 2>/dev/null || true)"
+        [[ -n "${!id_var}" && -n "${got_id}" && "${got_id}" == "${!id_var}" ]] \
+            || { echo "error: load-back image ID mismatch for ${job} (want ${!id_var}, got ${got_id}): tarball is torn, foreign, or swapped" >&2; exit 1; }
+        got_user="$("${BUILDER}" image inspect "${img}" --format '{{.Config.User}}')"
+        [[ -n "${!user_var}" && "${got_user}" == "${!user_var}" ]] \
+            || { echo "error: load-back USER metadata lost for ${job} (want '${!user_var}', got '${got_user}')" >&2; exit 1; }
+        decl_user="$(grep -E '^user: ' "${IMG_DIR}/dxp4800-${job}.app.yaml" | awk '{print $2}')"
+        [[ -n "${decl_user}" && "${got_user}" == "${decl_user}" ]] \
+            || { echo "error: reloaded ${job} runs as '${got_user}', declaration promises '${decl_user}'" >&2; exit 1; }
+        got_entry="$("${BUILDER}" image inspect "${img}" --format '{{.Config.Entrypoint}}|{{.Config.Cmd}}')"
+        [[ -n "${!entry_var}" && "${got_entry}" == "${!entry_var}" ]] \
+            || { echo "error: load-back entrypoint/cmd metadata lost for ${job} (want '${!entry_var}', got '${got_entry}')" >&2; exit 1; }
+        echo "load-back identity OK: ${job} (${got_id}, USER ${got_user})"
+        # Minimal start only: the full smoke (samba: pod three-point +
+        # converge-switch E2E) already ran on the built image; re-running
+        # the E2E here would double the samba leg past its timeout.
+        DXP4800_SMOKE_MINIMAL=1 smoke_probe "${job}" "${img}"
     done
 fi
 

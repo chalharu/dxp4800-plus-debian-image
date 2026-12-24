@@ -45,6 +45,7 @@ ZPOOL="${ZPOOL:-zpool}"
 SMART_CACHE="${SMART_CACHE:-/persist/dxp4800-smart/smart-summary.txt}"
 LED_SYSFS="${LED_SYSFS:-/sys/class/leds}"
 STATE_FILE="${STATE_FILE:-/persist/dxp4800-led/state}"
+BOOT_FILE="${BOOT_FILE:-${STATE_FILE}.boot}"
 MAINT_ENV="${MAINT_ENV:-/run/dxp4800/services/site-maintenance.env}"
 BY_ID_ROOT="${BY_ID_ROOT:-/dev/disk/by-id}"
 LED_SMART_STALE_HOURS="${LED_SMART_STALE_HOURS:-1080}"
@@ -59,7 +60,7 @@ if [[ -f "${MAINT_ENV}" ]]; then
     # shellcheck disable=SC1090
     source "${MAINT_ENV}"
 fi
-: "${SMART_WARN_PENDING:=1}"; : "${SMART_WARN_REALLOCATED:=1}"; : "${SMART_WARN_UNCORRECTABLE:=1}"
+: "${HEALTH_WARN_PENDING:=1}"; : "${HEALTH_WARN_REALLOCATED:=1}"; : "${HEALTH_WARN_UNCORRECTABLE:=1}"
 
 POOLS="${POOLS:-}"
 if [[ -z "${POOLS}" && -f /run/dxp4800/zfs-pools.conf ]]; then
@@ -74,18 +75,18 @@ POOL="${1:-tank}"
 led_write() { # <led> <color|"off"> <blink|steady|off>
     local led="$1" color="$2" mode="$3" base="${LED_SYSFS}/$1"
     base="${LED_SYSFS}/${led}"
-    [[ -d "${base}" ]] || return 0  # no device (QEMU): quiet no-op
+    [[ -d "${base}" ]] || { echo "led: expected device ${base} missing while another LED exists" >&2; return 1; }
     if [[ "${mode}" == "off" ]]; then
-        echo 0 > "${base}/brightness" 2>/dev/null || true
+        echo 0 > "${base}/brightness" || return 1
         return 0
     fi
-    echo "${color}" > "${base}/color" 2>/dev/null || true
+    echo "${color}" > "${base}/color" || return 1
     if [[ "${mode}" == "blink" ]]; then
-        echo "${BLINK_ON}" > "${base}/blink_type" 2>/dev/null || true
+        echo "${BLINK_ON}" > "${base}/blink_type" || return 1
     else
-        echo "${STEADY}" > "${base}/blink_type" 2>/dev/null || true
+        echo "${STEADY}" > "${base}/blink_type" || return 1
     fi
-    echo 255 > "${base}/brightness" 2>/dev/null || true
+    echo 255 > "${base}/brightness" || return 1
 }
 
 resolve_leaf_dev() { # <zpool leaf name> -> whole-disk kernel basename or ""
@@ -149,9 +150,9 @@ smart_attention() { # <zpool leaf name> -> 0/1 (missing/stale cache = 0)
     p="$(grep -oE 'pending [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
     r="$(grep -oE 'reallocated [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
     u="$(grep -oE 'uncorrectable [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
-    { [[ "${p:-0}" =~ ^[0-9]+$ && "${p}" -ge "${SMART_WARN_PENDING}" ]]; } \
-    || { [[ "${r:-0}" =~ ^[0-9]+$ && "${r}" -ge "${SMART_WARN_REALLOCATED}" ]]; } \
-    || { [[ "${u:-0}" =~ ^[0-9]+$ && "${u}" -ge "${SMART_WARN_UNCORRECTABLE}" ]]; }
+    { [[ "${p:-0}" =~ ^[0-9]+$ && "${p}" -ge "${HEALTH_WARN_PENDING}" ]]; } \
+    || { [[ "${r:-0}" =~ ^[0-9]+$ && "${r}" -ge "${HEALTH_WARN_REALLOCATED}" ]]; } \
+    || { [[ "${u:-0}" =~ ^[0-9]+$ && "${u}" -ge "${HEALTH_WARN_UNCORRECTABLE}" ]]; }
 }
 
 mkdir -p "$(dirname "${STATE_FILE}")"
@@ -210,32 +211,75 @@ else
     done
 fi
 
-# --- change-only write ---
+# --- change-only write, forced once per boot ---
+# sysfs LED state does not survive a reboot (driver defaults/rolling blink
+# return), so a persisted map equal to the previous boot must still be
+# rewritten after every boot. Within the same boot, unchanged maps skip
+# redundant I2C writes.
+current_boot="${DXP4800_BOOT_ID:-}"
+if [[ -z "${current_boot}" && -r /proc/sys/kernel/random/boot_id ]]; then
+    current_boot="$(tr -d ' \t\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+fi
+last_boot=""
+[[ -f "${BOOT_FILE}" ]] && last_boot="$(cat "${BOOT_FILE}" 2>/dev/null || true)"
 old_map=""
 [[ -f "${STATE_FILE}" ]] && old_map="$(cat "${STATE_FILE}" 2>/dev/null || true)"
-if [[ "${new_map}" == "${old_map}" ]]; then
+if [[ "${new_map}" == "${old_map}" && -n "${current_boot}" && "${current_boot}" == "${last_boot}" ]]; then
     echo "led: no change (${new_map})"
     exit 0
 fi
 
-if [[ ! -d "${LED_SYSFS}/power" && ! -d "${LED_SYSFS}/disk1" ]]; then
-    echo "led: no LED device under ${LED_SYSFS} (QEMU?) — recording map only"
-    printf '%s\n' "${new_map}" > "${STATE_FILE}"
+# Distinguish absent hardware (QEMU: no LED class at all under this
+# root) from a partial/misbound controller (some LEDs exist, expected
+# sysfs attributes missing => loud failure, never silent success).
+# Real /sys/class/leds entries are symlinks to device dirs: count any
+# child entry (including symlinks) as present hardware, and follow
+# symlinks when finding the attributes so a real controller can never be
+# mistaken for absent QEMU hardware (no silent bypass).
+led_dirs="$({ find "${LED_SYSFS}" -maxdepth 1 -mindepth 1 2>/dev/null || true; } | grep -c . || true)"
+led_attrs="$(find -L "${LED_SYSFS}" -maxdepth 2 \( -name brightness -o -name color -o -name blink_type \) 2>/dev/null | grep -c . || true)"
+if (( led_dirs == 0 )); then
+    # Record absence explicitly (never the applied map): if a controller
+    # appears later within the same boot, old_map != new_map so sysfs is
+    # written; keeping the applied map here would skip it as "no change".
+    echo "led: no LED device under ${LED_SYSFS} (QEMU?) — recording absent state"
+    printf 'absent\n' > "${STATE_FILE}"
+    printf '%s\n' "${current_boot}" > "${BOOT_FILE}"
     exit 0
 fi
+if (( led_attrs == 0 )); then
+    echo "led: ERROR: ${LED_SYSFS} has LED class directories but no writable attributes (broken/partial controller)" >&2
+    exit 1
+fi
+# Split hardware absent (all paths missing -> handled above) from a
+# present-but-partial controller: every expected LED and each required
+# sysfs attribute must exist before any write, otherwise name the exact
+# missing node and fail loud.
+expect_missing=()
+expect_nodes=(power disk1 disk2 disk3 disk4)
+for exp in "${expect_nodes[@]}"; do
+    for attr in brightness color blink_type; do
+        [[ -e "${LED_SYSFS}/${exp}/${attr}" ]] || expect_missing+=("${exp}/${attr}")
+    done
+done
+if (( ${#expect_missing[@]} > 0 )); then
+    echo "led: ERROR: partial LED controller missing expected nodes: ${expect_missing[*]}" >&2
+    exit 1
+fi
 
-led_write power "${WHITE}" steady
+led_write power "${WHITE}" steady || { echo "led: ERROR: power LED write failed" >&2; exit 1; }
 for b in 1 2 3 4; do
     entry="$(grep -oE "bay${b}=[a-z-]+" <<< "${new_map}" | cut -d= -f2)"
     case "${entry}" in
-        white-steady) led_write "disk${b}" "${WHITE}" steady ;;
-        yellow-steady) led_write "disk${b}" "${YELLOW}" steady ;;
-        white-blink) led_write "disk${b}" "${WHITE}" blink ;;
-        yellow-blink) led_write "disk${b}" "${YELLOW}" blink ;;
-        red-blink) led_write "disk${b}" "${RED}" blink ;;
-        red-steady) led_write "disk${b}" "${RED}" steady ;;
-        off) led_write "disk${b}" "" off ;;
+        white-steady) led_write "disk${b}" "${WHITE}" steady || exit 1 ;;
+        yellow-steady) led_write "disk${b}" "${YELLOW}" steady || exit 1 ;;
+        white-blink) led_write "disk${b}" "${WHITE}" blink || exit 1 ;;
+        yellow-blink) led_write "disk${b}" "${YELLOW}" blink || exit 1 ;;
+        red-blink) led_write "disk${b}" "${RED}" blink || exit 1 ;;
+        red-steady) led_write "disk${b}" "${RED}" steady || exit 1 ;;
+        off) led_write "disk${b}" "" off || exit 1 ;;
     esac
 done
 printf '%s\n' "${new_map}" > "${STATE_FILE}"
+printf '%s\n' "${current_boot}" > "${BOOT_FILE}"
 echo "led: applied (${new_map})"

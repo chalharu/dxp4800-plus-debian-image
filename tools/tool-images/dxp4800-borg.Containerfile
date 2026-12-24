@@ -30,6 +30,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV BORG_CONFIG_DIR=/home/borg/.config/borg \
     BORG_CACHE_DIR=/home/borg/.cache/borg
 # numeric uid: resolvable by the host, same identity as borg
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-borg.app.yaml /app-contract/app.yaml
+
 USER 1730
 HEALTHCHECK NONE
 ENTRYPOINT ["borg"]

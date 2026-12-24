@@ -6,7 +6,7 @@
 # cifs/<fqdn> service tickets from the mounted keytab; there is no LDAP,
 # AD DNS zone, SYSVOL or GPO. NTLM is disabled by default.
 #
-# Version: Debian forky packages Samba 4.25.3 (trixie has 4.22.11). The
+# Version: Debian forky packages Samba 4.25.4 (trixie has 4.22.11). The
 # Samba suite is pinned exactly. python3-samba is deliberately NOT
 # installed (it is only a Recommends): the member server does not use
 # samba-tool, so this image carries no Python interpreter.
@@ -28,8 +28,8 @@
 #   - DAC_OVERRIDE: root reads the 0600 KDC-owned samba.env (review-7:
 #     without it the pod smoke fails loud — root with a dropped
 #     DAC_OVERRIDE cannot read 1733-owned 0600).
-#   - NET_ADMIN: wsdd2's multicast discovery (Windows browsing). SMB and
-#     Kerberos themselves do not need it.
+#   - Discovery moved to the separate discovery app (alpha.16): no
+#     discovery daemons and no NET_ADMIN in this image.
 #   SYS_ADMIN/NET_RAW/FOWNER are NOT granted: dropping them
 #   still passed Kerberos login + share read/write with fruit and
 #   streams_xattr (capsh reproduction). The image runs as root because
@@ -41,25 +41,18 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        samba=2:4.25.3+dfsg-1 \
-        samba-common-bin=2:4.25.3+dfsg-1 \
-        smbclient=2:4.25.3+dfsg-1 \
+        samba=2:4.25.4+dfsg-1 \
+        samba-common-bin=2:4.25.4+dfsg-1 \
+        ctdb=2:4.25.4+dfsg-1 \
+        smbclient=2:4.25.4+dfsg-1 \
         krb5-user=1.22.3-1 \
         ldap-utils=2.6.14+dfsg-2+b1 \
         openssl \
-        avahi-daemon \
-        avahi-utils \
-        dbus \
         iproute2 \
         procps \
         acl \
         attr \
-        curl \
         ca-certificates \
-    && curl -fsSL -o /tmp/wsdd2.deb "https://deb.debian.org/debian/pool/main/w/wsdd2/wsdd2_1.8.7+dfsg-1.2_amd64.deb" \
-    && echo "409bb6849587b4aac4fe3ad7873ebebb79472f4d0a90cca451d115adfd0dbaa6  /tmp/wsdd2.deb" | sha256sum -c - \
-    && apt-get install -y --no-install-recommends /tmp/wsdd2.deb \
-    && rm -f /tmp/wsdd2.deb \
     && rm -rf /var/lib/apt/lists/*
 COPY dxp4800-samba.sh /usr/local/sbin/dxp4800-samba
 RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
@@ -67,6 +60,11 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
     && chmod 0700 /var/lib/samba
 # Samba's own privilege model: smbd must start as root to switch to each
 # share user's uid (a non-root start exits 1 even with SETUID/SETGID).
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-samba.app.yaml /app-contract/app.yaml
+COPY shares.conf.tmpl /app-contract/shares.conf.tmpl
+
 # hadolint ignore=DL3002
 USER 0
 EXPOSE 139 445

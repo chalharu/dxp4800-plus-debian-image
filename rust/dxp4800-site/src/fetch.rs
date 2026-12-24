@@ -10,6 +10,17 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+mod fetch_support;
+use fetch_support::{fetch_notify, tempfile_dir};
+
+mod txn;
+pub(crate) use txn::{acquire_converge_lock, fsync_dir, fsync_file, install_snapshot_transaction};
+pub use txn::{recover_interrupted_transaction, transaction_recovery_pending};
+mod snapshots;
+pub use snapshots::{
+    file_sha256, prune_snapshot_gone, read_manifest, snapshot_incomplete, write_manifest,
+};
+
 pub const API_DEFAULT: &str = "https://api.github.com";
 pub const MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
@@ -374,11 +385,10 @@ pub fn download_tarball(repo: &str, sha: &str, token: &str, dest: &Path) -> Resu
         fh.write_all(&buf[..n])
             .map_err(|_| "snapshot download failed".to_string())?;
     }
-    let _ = fh.sync_all();
+    fh.sync_all()
+        .map_err(|e| format!("snapshot download fsync failed: {e}"))?;
     drop(fh);
-    if let Ok(dir) = std::fs::File::open(dest.parent().unwrap_or(Path::new("."))) {
-        let _ = dir.sync_all();
-    }
+    fsync_dir(dest.parent().unwrap_or(Path::new(".")))?;
     Ok(())
 }
 
@@ -475,15 +485,12 @@ pub fn extract_allowlisted(tarball: &Path, staging: &Path) -> Result<Vec<String>
         }
         placed.push(dest_rel);
     }
-    // fsync the staging tree.
+    // fsync the staging tree; durability failures are loud (never accept
+    // an unconfirmed snapshot).
     for entry in walk_files(staging) {
-        if let Ok(fh) = std::fs::File::open(&entry) {
-            let _ = fh.sync_all();
-        }
+        fsync_file(&entry)?;
     }
-    if let Ok(dir) = std::fs::File::open(staging) {
-        let _ = dir.sync_all();
-    }
+    fsync_dir(staging)?;
     Ok(placed)
 }
 
@@ -505,121 +512,6 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn file_sha256(path: &Path) -> Option<String> {
-    let data = std::fs::read(path).ok()?;
-    Some(dxp4800_core::sha256_hex_bytes(&data))
-}
-
-pub fn read_manifest(manifest_file: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(manifest_file) else {
-        return BTreeMap::new();
-    };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
-        return BTreeMap::new();
-    };
-    match map.get("files") {
-        Some(Value::Object(files)) => files
-            .iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-            .collect(),
-        _ => BTreeMap::new(),
-    }
-}
-
-pub fn snapshot_incomplete(user_persist: &Path, manifest_file: &Path) -> bool {
-    let files = read_manifest(manifest_file);
-    if files.is_empty() {
-        return !user_persist.join("site.yaml").is_file();
-    }
-    for (rel, want) in &files {
-        // Python: `not isinstance(rel, str) or ("/" in rel and rel.startswith("/"))`
-        // (JSON object keys are always strings, so this is the starts-with-/ case).
-        if rel.starts_with('/') {
-            return true;
-        }
-        match file_sha256(&user_persist.join(rel)) {
-            Some(have) if have == *want => {}
-            _ => return true,
-        }
-    }
-    false
-}
-
-pub fn write_manifest(manifest_file: &Path, placed: &[String], user_persist: &Path) {
-    let mut files = BTreeMap::new();
-    for rel in placed {
-        if let Some(digest) = file_sha256(&user_persist.join(rel)) {
-            files.insert(rel.clone(), digest);
-        }
-    }
-    let mut map = serde_json::Map::new();
-    map.insert(
-        "files".to_string(),
-        Value::Object(
-            files
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect(),
-        ),
-    );
-    if dxp4800_core::fsync_write(
-        manifest_file,
-        dxp4800_core::json_sorted_string(&Value::Object(map)).as_bytes(),
-        0o644,
-    )
-    .is_err()
-    {
-        let _ = std::fs::remove_file(manifest_file.with_extension("tmp"));
-    }
-}
-
-pub fn prune_snapshot_gone(user_persist: &Path, manifest_file: &Path, placed: &BTreeSet<String>) {
-    let files = read_manifest(manifest_file);
-    let mut rels: Vec<&String> = files.keys().collect();
-    rels.sort();
-    for rel in rels {
-        if placed.contains(rel.as_str()) {
-            continue;
-        }
-        if allowed_member(&format!("x/{rel}")).is_none() {
-            continue;
-        }
-        if *rel == "site.yaml" {
-            continue;
-        }
-        if std::fs::remove_file(user_persist.join(rel)).is_ok() {
-            log(&format!("removed repo-deleted file: {rel}"));
-        }
-    }
-}
-
-/// Acquire the shared converge lock (fail fast after 30s, like the
-/// Python fetcher: a converge reading mid-install must never mix
-/// half-old/half-new snapshot files).
-fn acquire_converge_lock(state_dir: &Path) -> Option<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
-    let _ = std::fs::create_dir_all(state_dir);
-    // Lock file: never written, so truncation is irrelevant; state it
-    // explicitly instead of leaving the mode implicit.
-    let fh = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(state_dir.join("converge.lock"))
-        .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let rc = unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Some(fh);
-        }
-        if std::time::Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-}
-
 pub mod fetch_lock {
     //! Lock acquisition wrapper so the bin stays thin.
     use super::*;
@@ -636,12 +528,13 @@ pub mod fetch_lock {
     }
 }
 
-pub fn fetch_main(
-    site_yaml: &Path,
-    user_persist: &Path,
-    defaults: &Path,
-    _state_dir: &Path,
-) -> i32 {
+pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_dir: &Path) -> i32 {
+    if let Err(e) = recover_interrupted_transaction(user_persist) {
+        err(&format!(
+            "cannot recover interrupted snapshot transaction: {e} (nothing changed)"
+        ));
+        return 1;
+    }
     let params = match load_fetch_params(Some(site_yaml), defaults) {
         Ok(p) => p,
         Err(e) => {
@@ -714,6 +607,23 @@ pub fn fetch_main(
     let recorded = std::fs::read_to_string(&sha_file)
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let quarantine = state_dir.join(format!(
+        "quarantine-decl-{}.json",
+        &sha[..12.min(sha.len())]
+    ));
+    if quarantine.is_file() {
+        err(&format!(
+            "{repo}@{git_ref} -> {} is a quarantined declaration generation (full validation failed; not re-staged)",
+            &sha[..12.min(sha.len())]
+        ));
+        fetch_notify(
+            "dxp4800 fetch skipped quarantined declaration",
+            &format!("{repo}@{git_ref} -> {}", &sha[..12.min(sha.len())]),
+            &format!("quarantine-git:{}:{}", repo, &sha[..12.min(sha.len())]),
+            3,
+        );
+        return 1;
+    }
     if recorded == sha && !snapshot_incomplete(user_persist, &manifest_file) {
         log(&format!(
             "{repo}@{git_ref} unchanged ({}); nothing to do",
@@ -757,6 +667,32 @@ pub fn fetch_main(
         }
         let staged_yaml = staging.join("site.yaml");
         let staged_text = std::fs::read_to_string(&staged_yaml).unwrap_or_default();
+        let staged_yaml_sha = dxp4800_core::sha256_hex_bytes(staged_text.as_bytes());
+        let q_yaml = state_dir.join(format!(
+            "quarantine-decl-{}.json",
+            &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+        ));
+        if q_yaml.is_file() {
+            err(&format!(
+                "fetched site.yaml generation {} is quarantined (full validation failed on the running Base; not staged)",
+                &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+            ));
+            fetch_notify(
+                "dxp4800 fetch skipped quarantined declaration",
+                &format!(
+                    "{repo}@{git_ref} -> {} (declaration {} quarantined)",
+                    &sha[..12.min(sha.len())],
+                    &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+                ),
+                &format!(
+                    "quarantine-decl:{}:{}",
+                    repo,
+                    &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+                ),
+                3,
+            );
+            return 1;
+        }
         // Validate the fetched declaration before it replaces the live
         // one. A broken commit must never destroy the last-known-good.
         let staged_val = match super::yaml::load_yaml_no_dup(&staged_text) {
@@ -775,6 +711,8 @@ pub fn fetch_main(
                         "{repo}@{git_ref} -> {} duplicate key",
                         &sha[..12.min(sha.len())]
                     ),
+                    &format!("reject-duplicate:{}:{}", repo, &sha[..12.min(sha.len())]),
+                    3,
                 );
                 return 1;
             }
@@ -788,24 +726,100 @@ pub fn fetch_main(
                         "{repo}@{git_ref} -> {} does not parse",
                         &sha[..12.min(sha.len())]
                     ),
+                    &format!("reject-parse:{}:{}", repo, &sha[..12.min(sha.len())]),
+                    3,
                 );
                 return 1;
             }
         };
-        let schema_errors = super::schema::validate(&staged_val);
-        if !schema_errors.is_empty() {
-            for item in &schema_errors {
-                err(&format!("fetched site.yaml schema: {item}"));
+        // Release downgrade rejection against the live declaration (when
+        // the live file is readable): a fetch snapshot must not roll the
+        // declared Base backwards even if it carries unknown keys.
+        if let Some(Value::String(live_text)) =
+            std::fs::read_to_string(user_persist.join("site.yaml"))
+                .ok()
+                .map(Value::String)
+            && let Ok(Value::Object(live_map)) = super::yaml::load_yaml_no_dup(&live_text)
+        {
+            let live_release = live_map
+                .get("base_image")
+                .and_then(|b| b.get("release"))
+                .and_then(Value::as_str);
+            let staged_release = staged_val
+                .pointer("/base_image/release")
+                .and_then(Value::as_str);
+            if let (Some(live_rel), Some(staged_rel)) = (live_release, staged_release) {
+                match crate::schema::compare_releases(staged_rel, live_rel) {
+                    Some(std::cmp::Ordering::Less) => {
+                        err(&format!(
+                            "fetched base_image.release {staged_rel} is older than live {live_rel} (release downgrade rejected; keeping live declaration)"
+                        ));
+                        fetch_notify(
+                            "dxp4800 fetch rejected downgrade declaration",
+                            &format!(
+                                "{repo}@{git_ref} -> {} targets older base {staged_rel} < {live_rel}",
+                                &sha[..12.min(sha.len())]
+                            ),
+                            &format!("reject-downgrade:{}:{}", repo, &sha[..12.min(sha.len())]),
+                            3,
+                        );
+                        return 1;
+                    }
+                    None => {
+                        err(&format!(
+                            "fetched base_image.release {staged_rel} cannot be compared with live {live_rel} (release comparison unknown/downgrade-indeterminate rejected; keeping live declaration)"
+                        ));
+                        fetch_notify(
+                            "dxp4800 fetch rejected incomparable declaration",
+                            &format!(
+                                "{repo}@{git_ref} -> {} targets incomparable base {staged_rel} vs {live_rel}",
+                                &sha[..12.min(sha.len())]
+                            ),
+                            &format!("reject-downgrade:{}:{}", repo, &sha[..12.min(sha.len())]),
+                            3,
+                        );
+                        return 1;
+                    }
+                    Some(_) => {}
+                }
             }
-            err("fetched declaration invalid (keeping live declaration)");
+        }
+        // Alpha.16 fetch forward compatibility (2-stage validation):
+        // fetch verifies only the bootstrap subset (schema_version /
+        // base_image / fetch), preserves unknown fields verbatim, and
+        // raises a loud warning; the new Base validates the whole
+        // declaration after reboot.
+        let (bootstrap_errors, bootstrap_warnings) = super::schema::validate_bootstrap(&staged_val);
+        if !bootstrap_errors.is_empty() {
+            for item in &bootstrap_errors {
+                err(&format!("fetched site.yaml bootstrap schema: {item}"));
+            }
+            err("fetched declaration invalid bootstrap subset (keeping live declaration)");
             fetch_notify(
                 "dxp4800 fetch rejected invalid declaration",
                 &format!(
-                    "{repo}@{git_ref} -> {} failed schema validation",
+                    "{repo}@{git_ref} -> {} failed bootstrap validation",
                     &sha[..12.min(sha.len())]
                 ),
+                &format!("reject-bootstrap:{}:{}", repo, &sha[..12.min(sha.len())]),
+                3,
             );
             return 1;
+        }
+        for w in &bootstrap_warnings {
+            log(&format!("WARNING: {w}"));
+        }
+        if !bootstrap_warnings.is_empty() {
+            fetch_notify(
+                "dxp4800 fetch staged forward-compatible declaration",
+                &format!(
+                    "{repo}@{git_ref} -> {}: {} unknown field(s) preserved, full validation after reboot",
+                    &sha[..12.min(sha.len())],
+                    bootstrap_warnings.len()
+                ),
+                &format!("forward:{}:{}", repo, &sha[..12.min(sha.len())]),
+                2,
+            );
         }
         let mut ordered: Vec<String> = placed
             .iter()
@@ -816,39 +830,20 @@ pub fn fetch_main(
         if placed.iter().any(|r| r == "site.yaml") {
             ordered.push("site.yaml".to_string());
         }
-        for rel in &ordered {
-            let dest = user_persist.join(rel);
-            if let Some(dir) = dest.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::rename(staging.join(rel), &dest).is_err() {
-                err(&format!("install failed for {rel} (nothing changed)"));
-                return 1;
-            }
-        }
         let placed_set: std::collections::BTreeSet<String> = placed.into_iter().collect();
-        prune_snapshot_gone(user_persist, &manifest_file, &placed_set);
-        write_manifest(
-            &manifest_file,
-            &placed_set.into_iter().collect::<Vec<_>>(),
+        let backup_root = tmpdir.join("backup");
+        if let Err(e) = install_snapshot_transaction(
+            &staging,
             user_persist,
-        );
-        if let Ok(dir) = std::fs::File::open(user_persist) {
-            let _ = dir.sync_all();
-        }
-        let tmp_sha = user_persist.join(".site-sha.tmp");
-        if let Err(e) = std::fs::write(&tmp_sha, format!("{sha}\n")) {
+            &ordered,
+            &manifest_file,
+            &placed_set,
+            &backup_root,
+            &sha,
+            &sha_file,
+        ) {
             err(&format!(
-                ".site-sha write failed: {e} (snapshot installed, marker not advanced; next fetch re-verifies)"
-            ));
-            return 1;
-        }
-        if let Ok(fh) = std::fs::File::open(&tmp_sha) {
-            let _ = fh.sync_all();
-        }
-        if let Err(e) = std::fs::rename(&tmp_sha, &sha_file) {
-            err(&format!(
-                ".site-sha rename failed: {e} (snapshot installed, marker not advanced)"
+                "install failed: {e} (transaction rolled back; live snapshot unchanged)"
             ));
             return 1;
         }
@@ -861,32 +856,4 @@ pub fn fetch_main(
     })();
     let _ = std::fs::remove_dir_all(&tmpdir);
     code
-}
-
-fn tempfile_dir(parent: &Path) -> Option<PathBuf> {
-    let dir = parent.join(format!("site-fetch-{}.tmp", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
-
-fn fetch_notify(subject: &str, body: &str) {
-    let sender = "/usr/libexec/dxp4800/notify-send";
-    if !Path::new(sender).is_file() {
-        return;
-    }
-    use std::io::Write as _;
-    let mut child = match std::process::Command::new(sender)
-        .args(["send", "--subject", subject])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    if let Some(stdin) = child.stdin.as_mut() {
-        let _ = stdin.write_all(body.as_bytes());
-    }
-    let _ = child.wait();
 }

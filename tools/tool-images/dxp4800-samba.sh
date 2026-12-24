@@ -58,6 +58,13 @@ LDAP_TRUST_BUNDLE=""
 
 log() { printf 'dxp4800-samba: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+# All passdb/LDAP writer timeouts below run with --foreground: GNU timeout
+# otherwise places its child in a NEW process group, so the fence's group
+# kill would stop the timeout wrapper while smbpasswd/pdbedit/ldapsearch
+# survived orphaned and kept writing (split-brain after cluster lock
+# loss). With --foreground the writers stay in the sync loop's group and
+# die with it; the fence additionally pkill-fallbacks the writer names.
+kinit_t() { timeout --foreground -k 5 15 kinit "$@"; }
 need() { local n="$1" why="$2"; [ -n "${!n:-}" ] || die "${n} is required (${why})"; }
 
 samba_version() { smbd --version 2>/dev/null | head -n 1; }
@@ -67,11 +74,36 @@ samba_version() { smbd --version 2>/dev/null | head -n 1; }
 passdb_list_users() {
     local _out _err _tmp _rc=0
     _tmp="$(mktemp)" || { log "ERROR: mktemp failed (pdbedit list)"; return 1; }
-    _out="$(pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
+    _out="$(timeout --foreground -k 5 10 pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
     _err="$(cat "${_tmp}" 2>/dev/null || true)"
     rm -f "${_tmp}" 2>/dev/null || true
     if (( _rc != 0 )); then
         log "ERROR: pdbedit -L failed (rc=${_rc}): ${_err:-${_out:-no output}}"
+        log "--- ctdb cluster state at pdbedit failure (diagnostic-only) ---"
+        timeout -k 5 10 ctdb status 2>&1 | head -n 25 || true
+        if [[ -n "${CTDB_GEN_DIR:-}" && -f "${CTDB_GEN_DIR}/ctdb.log" ]]; then
+            log "--- ctdb.log tail at pdbedit failure ---"
+            tail -n 60 "${CTDB_GEN_DIR}/ctdb.log" >&2 || true
+        fi
+        if [[ -f /var/log/ctdb/log.ctdb ]]; then
+            log "--- /var/log/ctdb/log.ctdb tail at pdbedit failure ---"
+            tail -n 60 /var/log/ctdb/log.ctdb >&2 || true
+        fi
+        if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4379' 2>/dev/null; then
+            log "ctdb 4379 self-connect OK"
+        else
+            log "ctdb 4379 self-connect FAILED (local daemon not listening?)"
+        fi
+        if [[ -f /etc/ctdb/nodes ]]; then
+            while IFS= read -r _peer || [[ -n "${_peer}" ]]; do
+                case "${_peer}" in \#*|'') continue ;; esac
+                if timeout 3 bash -c "exec 3<>/dev/tcp/${_peer}/4379" 2>/dev/null; then
+                    log "ctdb peer ${_peer}:4379 REACHABLE"
+                else
+                    log "ctdb peer ${_peer}:4379 UNREACHABLE"
+                fi
+            done < /etc/ctdb/nodes || true
+        fi
         return 1
     fi
     printf '%s\n' "${_out}" | cut -d: -f1 | sed '/^$/d'
@@ -81,7 +113,7 @@ passdb_add_user() {
     local uname="$1" _pw _out _rc=0
     _pw="$(openssl rand -hex 24)"
     _out="$(printf '%s\n%s\n' "${_pw}" "${_pw}" \
-        | smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
+        | timeout --foreground -k 5 15 smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
     if (( _rc != 0 )); then
         log "ERROR: smbpasswd -a ${uname} failed (rc=${_rc}): ${_out:-no output}"
         return 1
@@ -95,11 +127,11 @@ passdb_remove_user() {
     if ! grep -qxF -- "${uname}" <<<"${_users}"; then
         return 0
     fi
-    _out="$(pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
+    _out="$(timeout --foreground -k 5 10 pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
     if (( _rc == 0 )); then
         return 0
     fi
-    _out2="$(smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
+    _out2="$(timeout --foreground -k 5 15 smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
     if (( _rc2 == 0 )); then
         return 0
     fi
@@ -116,6 +148,13 @@ require_site() {
     need WANT_REALM "apps[samba].params.realm"
     need WANT_DOMAIN "apps[samba].params.domain"
     need WANT_FQDN "apps[samba].params.server_fqdn"
+    # Production always renders the contract parameter into the Quadlet
+    # environment (AddHost maps it to Heimdal's stable entry VIP; never
+    # loopback). Direct smoke/E2E container invocations that omit the env
+    # fall back to their own server FQDN so the writeback still uses a
+    # concrete KDC name rather than an unbound variable.
+    KDC_FQDN="${kdc_fqdn:-${WANT_FQDN}}"
+    [[ "${KDC_FQDN}" == *.* ]] || die "kdc_fqdn must be an FQDN"
     PRIVATE_GUEST_PATH="${private_guest_path:-}"
     need PRIVATE_GUEST_PATH "apps[samba].params.private_guest_path"
     WANT_SUFFIX="${suffix:-}"
@@ -140,6 +179,35 @@ require_site() {
     [[ "${WANT_SUFFIX}" =~ ^dc=[a-z0-9-]+(,dc=[a-z0-9-]+)+$ ]] || die "suffix must look like dc=...,dc=... (got ${WANT_SUFFIX})"
     [[ "${WANT_PUBLIC_GROUP}" =~ ^[A-Za-z0-9_.-]+$ ]] || die "public_group must be a plain group name (no @; got ${WANT_PUBLIC_GROUP})"
     [[ "${WANT_TM_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "tm_user must be a safe account name"
+    CTDB_NODES_RAW="${ctdb_nodes:-}"
+    CTDB_CONFIGURED_NODES=()
+    validate_ctdb_ip() {
+        local _n="$1"
+        [[ "${_n}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+            || die "ctdb_nodes entry '${_n}' is not an IPv4 address"
+        IFS='.' read -r _o1 _o2 _o3 _o4 <<<"${_n}"
+        (( 10#${_o1} <= 255 && 10#${_o2} <= 255 && 10#${_o3} <= 255 && 10#${_o4} <= 255 )) \
+            || die "ctdb_nodes entry '${_n}' has an invalid octet"
+    }
+    for _n in ${CTDB_NODES_RAW}; do
+        # Quadlet joins string-list params with spaces.
+        validate_ctdb_ip "${_n}"
+        CTDB_CONFIGURED_NODES+=("${_n}")
+    done
+    CTDB_SELF_IP="${DXP4800_CTDB_SELF_IP:-}"
+    if [[ -z "${CTDB_SELF_IP}" ]]; then
+        CTDB_SELF_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)"
+    fi
+    [[ -n "${CTDB_SELF_IP}" ]] \
+        || die "cannot determine this generation's bridge IP for CTDB (set DXP4800_CTDB_SELF_IP or attach dxp4800-net)"
+    validate_ctdb_ip "${CTDB_SELF_IP}"
+    CTDB_GEN_ID="${DXP4800_CTDB_GEN_ID:-${CTDB_SELF_IP}}"
+    [[ "${CTDB_GEN_ID}" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "DXP4800_CTDB_GEN_ID '${CTDB_GEN_ID}' is not a safe generation id (allowed: A-Za-z0-9._-)"
+    CTDB_BASE="${STATE_DIR}/ctdb"
+    CTDB_GEN_DIR="${CTDB_BASE}/nodes/${CTDB_GEN_ID}"
+    CTDB_FENCE_FLAG="${CTDB_GEN_DIR}/fenced"
+    CTDB_NODES=("${CTDB_SELF_IP}")
     NETBIOS_NAME="${WANT_FQDN%%.*}"
     NETBIOS_NAME="${NETBIOS_NAME^^}"
     [[ "${NETBIOS_NAME}" =~ ^[A-Z0-9-]{1,15}$ ]] || die "server_fqdn's first label is not a valid NetBIOS name"
@@ -172,7 +240,7 @@ detect_network() {
 }
 
 write_smb_conf() {
-    mkdir -p "$(dirname "${SMB_CONF}")" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache" "${STATE_DIR}/ncalrpc"
+    mkdir -p "$(dirname "${SMB_CONF}")" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache" "${STATE_DIR}/ncalrpc" "${CTDB_GEN_DIR}/pid"
     chmod 700 "${STATE_DIR}" "${STATE_DIR}/private"
     local include_line=""
     [[ -f "${SHARES_CONF}" ]] && include_line="include = ${SHARES_CONF}"
@@ -194,17 +262,49 @@ write_smb_conf() {
 	smb ports = ${SMB_PORT}
 	log level = 1
 	private dir = ${STATE_DIR}/private
-	lock directory = ${STATE_DIR}/lock
+	# Node-local runtime IPC must never be shared across the blue/green
+	# PID namespaces: the messaging lockfile (msg.lock under the lock
+	# dir) is a per-PID single-owner mutex, and a newcomer smbd sharing
+	# the survivor's path dies with a messaging_dgm fcntl EAGAIN whenever
+	# its PID collides with a live lockfile. NCALRPC sockets have the
+	# same hazard. /run is container-private, so this isolates
+	# generations; lock/cache contents (brlock, gencache, serverid) are
+	# per-boot runtime state or regenerable caches, never cross-generation
+	# contracts (passdb/secrets stay shared via private/state dirs).
+	lock directory = /run/samba/lock
+	ncalrpc dir = /run/samba/ncalrpc
+	cache directory = /run/samba/cache
 	state directory = ${STATE_DIR}
-	cache directory = ${STATE_DIR}/cache
-	pid directory = ${STATE_DIR}
-	ncalrpc dir = ${STATE_DIR}/ncalrpc
+	# Ninth-review finding 7: the pid directory is per generation, not
+	# shared. A shared pid dir lets a new generation delete the
+	# survivor's smbd.pid at startup; per-generation pid files can only
+	# go stale on a same-generation restart (fence-cleared same-IP
+	# retry reuses the gen dir), which the startup cleanup below
+	# handles. Nothing signals via pid files (all stops are pkill /
+	# process-group based), so the move is behavior-preserving.
+	pid directory = ${CTDB_GEN_DIR}/pid
+	clustering = yes
+	ctdbd socket = /var/run/ctdb/ctdbd.socket
+	# CTDB blue/green overlap: explicitly opt into running two smbd
+	# generations at once. smbd refuses to start when another version is
+	# already in the cluster unless this global parameter is set (smb.conf
+	# (5)); AllowMixedVersions in ctdb.tunables covers ctdbd itself.
+	allow unsafe cluster upgrade = true
 ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
     local _testparm_out
-    _testparm_out="$(testparm -s "${SMB_CONF}" 2>&1)" \
+    _testparm_out="$(timeout -k 5 10 timeout -k 5 10 testparm -s "${SMB_CONF}" 2>&1)" \
         || die "generated smb.conf failed testparm: ${_testparm_out:-no output}"
+    # Ninth-review finding 7: read back the effective pid directory (a
+    # later-wins shadow would silently point it at a shared path). This
+    # lives here, not in start_ctdbd, because the ctdb smoke tests drive
+    # start_ctdbd with fake generation dirs while the smb.conf on disk
+    # belongs to the real generation.
+    local _eff_pid
+    _eff_pid="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "pid directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_eff_pid}" == "${CTDB_GEN_DIR}/pid" ]] \
+        || die "smb.conf effective pid directory is '${_eff_pid}' (want ${CTDB_GEN_DIR}/pid: a new generation must not delete the survivor's pid files)"
 }
 
 # --------------------------------------------- LDAP-canonical accounts --
@@ -244,7 +344,8 @@ load_secrets() {
 }
 
 ldap_search() { # pass-through to ldapsearch over demand-verified ldaps
-    LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no "$@"
+    LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 20 ldapsearch -x -D "${READER_DN}" \
+        -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no -o nettimeout=5 -l 10 "$@"
 }
 
 prepare_ldap_trust_bundle() {
@@ -559,66 +660,6 @@ reconcile_passdb_from_ldap() {
     done
 }
 
-# ------------------------------------------------------------- discovery --
-
-start_discovery() {
-    local _out _tmp
-    mkdir -p /run/dbus /run/avahi-daemon
-    if ! pgrep -x dbus-daemon >/dev/null 2>&1; then
-        # A stale pid from a previous container life blocks startup.
-        rm -f /run/dbus/pid 2>/dev/null || true
-        _tmp="$(mktemp)"
-        if dbus-daemon --system --fork >"${_tmp}" 2>&1; then
-            rm -f "${_tmp}"
-        else
-            _out="$(cat "${_tmp}" 2>/dev/null || true)"
-            rm -f "${_tmp}"
-            log "ERROR: dbus-daemon failed to start: ${_out:-no output}"
-        fi
-    fi
-    if ! cat >/etc/avahi/services/dxp4800-samba.service <<EOF
-<?xml version="1.0" standalone='no'?>
-<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
-<service-group>
-  <name replace-wildcards="yes">%h</name>
-  <service><type>_smb._tcp</type><port>${SMB_PORT}</port></service>
-  <service><type>_device-info._tcp</type><port>0</port>
-    <txt-record>model=Xserve</txt-record></service>
-  <service><type>_adisk._tcp</type>
-    <txt-record>sys=waMa=0,adVF=0x100</txt-record>
-    <txt-record>dk0=adVN=TimeMachine,adVF=0x82</txt-record></service>
-</service-group>
-EOF
-    then
-        log "ERROR: failed to write avahi service file (mDNS discovery unavailable; SMB continues)"
-    fi
-    if ! pgrep -x avahi-daemon >/dev/null 2>&1; then
-        # Drop to the avahi user (SETUID/SETGID/CHOWN are declared): the
-        # service then owns its runtime/pid files and survives restarts
-        # without needing DAC_OVERRIDE.
-        _tmp="$(mktemp)"
-        if avahi-daemon --no-chroot --daemonize >"${_tmp}" 2>&1; then
-            rm -f "${_tmp}"
-            log "avahi advertising _smb._tcp (model Xserve)"
-        else
-            _out="$(cat "${_tmp}" 2>/dev/null || true)"
-            rm -f "${_tmp}"
-            log "ERROR: avahi-daemon failed: ${_out:-no output}; mDNS discovery unavailable (SMB continues)"
-        fi
-    fi
-    if ! pgrep -x wsdd2 >/dev/null 2>&1; then
-        _tmp="$(mktemp)"
-        if wsdd2 -d >"${_tmp}" 2>&1; then
-            rm -f "${_tmp}"
-            log "wsdd2 advertising WS-Discovery (netbios ${NETBIOS_NAME})"
-        else
-            _out="$(cat "${_tmp}" 2>/dev/null || true)"
-            rm -f "${_tmp}"
-            log "ERROR: wsdd2 failed: ${_out:-no output}; Windows discovery unavailable (SMB continues)"
-        fi
-    fi
-}
-
 # ------------------------------------------------- private dirs --
 # Private/%U base: every LDAP person owns exactly one directory, 0700.
 # Declaration-fixed paths, kernel-enforced isolation: a session can only
@@ -659,7 +700,7 @@ write_krb5_conf() {
 	dns_lookup_kdc = false
 [realms]
 	${WANT_REALM} = {
-		kdc = 127.0.0.1:88
+		kdc = ${KDC_FQDN}:88
 	}
 EOF
     chmod 644 /etc/krb5.conf
@@ -672,6 +713,662 @@ sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decide
     ensure_unix_accounts_from_ldap || return 1
     ensure_private_dirs_from_ldap || return 1
     reconcile_passdb_from_ldap || return 1
+    return 0
+}
+
+desired_ctdb_nodes() {
+    # Order-preserving union: shared peers file order (old generation first,
+    # new appended by lifecycle) is authoritative so BOTH generations assign
+    # the same stable PNN (line index in /etc/ctdb/nodes). Never sort/reorder
+    # existing nodes — including tombstones, which keep their PNN slot
+    # position so a retry newcomer deriving its list AFTER a rollback
+    # agrees with the survivor (hoisting `# ip` lines first renumbers every
+    # later node and split-brains the retry join). Configured peers and
+    # self are appended only if absent. Removed peers stay in the file as
+    # `# ip` tombstones and are emitted here as PNN slots in file order:
+    # a newcomer deriving its node list from the shared file must assign
+    # the SAME PNNs as the survivor's acknowledged /etc/ctdb/nodes.
+    local ordered=() n seen=" " canon is_tomb
+    if [[ -f "${CTDB_BASE}/peers" ]]; then
+        while IFS= read -r n || [[ -n "${n}" ]]; do
+            case "${n}" in '') continue ;; esac
+            is_tomb=0
+            if [[ "${n}" =~ ^#[[:space:]]* ]]; then
+                canon="$(printf '%s' "${n}" | sed -E 's/^#[[:space:]]*//')"
+                [[ -n "${canon}" ]] || continue
+                is_tomb=1
+            else
+                canon="${n}"
+            fi
+            validate_ctdb_ip "${canon}"
+            case "${seen}" in *" ${canon} "*) continue ;; esac
+            seen="${seen}${canon} "
+            if (( is_tomb == 1 )) && [[ "${canon}" != "${CTDB_SELF_IP}" ]]; then
+                ordered+=("# ${canon}")
+            else
+                # Self-tombstone revival (ninth-review finding 6): a
+                # same-IP retry newcomer is alive, so its own slot must
+                # be active — otherwise write_ctdb_config's self-check
+                # (grep -qx) dies and the retry can never boot. The slot
+                # position is unchanged, so PNN order is preserved and
+                # both generations keep assigning identical PNNs.
+                ordered+=("${canon}")
+            fi
+        done <"${CTDB_BASE}/peers"
+    fi
+    for n in "${CTDB_CONFIGURED_NODES[@]}" "${CTDB_SELF_IP}"; do
+        [[ -n "${n}" ]] || continue
+        case "${seen}" in *" ${n} "*) continue ;; esac
+        seen="${seen}${n} "
+        ordered+=("${n}")
+    done
+    if (( ${#ordered[@]} > 0 )); then
+        printf '%s\n' "${ordered[@]}"
+    fi
+}
+
+write_ctdb_config() {
+    # Both generations run on the same host/state volume: every writable
+    # CTDB database/log directory is per generation (CTDB_GEN_ID) so
+    # simultaneous daemons never share TDB files. The recovery lock is
+    # the exception: CTDB requires all cluster nodes to arbitrate on the
+    # SAME lock file, so it lives next to the shared peers file (per
+    # generation locks make every recovery fail with "lock configuration
+    # inconsistent" and shut the joining daemon down).
+    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /run/samba/cache /run/samba/lock /run/samba/ncalrpc "${CTDB_GEN_DIR}/private" \
+        "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
+        "${CTDB_GEN_DIR}/pid" "${CTDB_GEN_DIR}" 2>/dev/null \
+        || die "cannot create CTDB runtime/state dirs for generation ${CTDB_GEN_ID}"
+    mapfile -t CTDB_NODES < <(desired_ctdb_nodes)
+    (( ${#CTDB_NODES[@]} > 0 )) || die "CTDB node list is empty"
+    [[ " ${CTDB_NODES[*]} " == *" ${CTDB_SELF_IP} "* ]] \
+        || die "CTDB node list lacks this generation's IP ${CTDB_SELF_IP}"
+    : > /etc/ctdb/nodes.tmp
+    local n
+    for n in "${CTDB_NODES[@]}"; do
+        printf '%s\n' "${n}" >> /etc/ctdb/nodes.tmp
+    done
+    mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes || die "cannot write /etc/ctdb/nodes"
+    chmod 644 /etc/ctdb/nodes
+    # Mixed-version blue/green policy: explicitly opt into mixed ctdbd
+    # versions (ctdb.tunables) and the smbd startup safety bypass (written
+    # into smb.conf [global] by write_smb_conf) before starting any daemon
+    # so a minor upgrade never silently lets the loser shut down. Both are
+    # read back in start/probe; docs retain the full-cluster-stop fallback
+    # whenever parallel mixed-version switch is not accepted.
+    cat > /etc/ctdb/ctdb.tunables <<EOF
+AllowMixedVersions=1
+EOF
+    chmod 644 /etc/ctdb/ctdb.tunables
+    cat > /etc/ctdb/ctdb.conf <<EOF
+[logging]
+ location = file:${CTDB_GEN_DIR}/ctdb.log
+ log level = NOTICE
+[cluster]
+ transport = tcp
+ nodes list = /etc/ctdb/nodes
+ node address = ${CTDB_SELF_IP}
+ cluster lock = ${CTDB_BASE}/cluster.lock
+[database]
+ persistent database directory = ${CTDB_GEN_DIR}/persistent
+ state database directory = ${CTDB_GEN_DIR}/state
+ volatile database directory = ${CTDB_GEN_DIR}/volatile
+[legacy]
+ # Containers run without CAP_SYS_NICE; CTDB must not abort on SCHED_FIFO.
+ realtime scheduling = false
+EOF
+    chmod 644 /etc/ctdb/ctdb.conf
+    # Read back the generated cluster definition (never start on stale/empty).
+    grep -q . /etc/ctdb/nodes || die "CTDB nodes file is empty"
+    grep -qx "${CTDB_SELF_IP}" /etc/ctdb/nodes \
+        || die "CTDB nodes file lacks this generation IP ${CTDB_SELF_IP}"
+    grep -q '^ nodes list = /etc/ctdb/nodes$' /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks nodes list"
+    grep -q "^ node address = ${CTDB_SELF_IP}$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks generation node address"
+    grep -q "^ cluster lock = ${CTDB_BASE}/cluster.lock$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks shared cluster lock"
+    grep -q "^ persistent database directory = ${CTDB_GEN_DIR}/persistent$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation persistent TDB dir"
+    grep -q "^ state database directory = ${CTDB_GEN_DIR}/state$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation state TDB dir"
+    grep -q "^ volatile database directory = ${CTDB_GEN_DIR}/volatile$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation volatile TDB dir"
+    grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables \
+        || die "CTDB tunables readback lacks AllowMixedVersions=1"
+}
+
+# Merge the last acknowledged nodes file content with the desired
+# active set without deleting or reordering lines: `ctdb reloadnodes`
+# rejects node files that delete lines (PNN positions must stay
+# stable), so removed peers are kept as '#'-comments and added peers
+# appended at the end, per the documented remove-nodes procedure.
+merge_ctdb_nodes() { # $1 = last acknowledged file content, $2 = desired active set
+    # `known` carries a leading space so the ` ${ip} ` membership
+    # patterns match the first entry too.
+    local prev="$1" want="$2" line canon wcanon out="" known=" "
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -n "${line}" ]] || continue
+        canon="$(printf '%s' "${line}" | sed -E 's/^#[[:space:]]*//')"
+        case "${known}" in *" ${canon} "*) continue ;; esac
+        known="${known}${canon} "
+        if grep -qxF "${canon}" <<<"${want}"; then
+            out+="${canon}"$'\n'
+        else
+            out+="# ${canon}"$'\n'
+        fi
+    done <<<"${prev}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -n "${line}" ]] || continue
+        # The desired set may itself carry `# ip` tombstones (PNN slots
+        # from the shared file); match them canonically so they are not
+        # appended a second time.
+        wcanon="$(printf '%s' "${line}" | sed -E 's/^#[[:space:]]*//')"
+        [[ -n "${wcanon}" ]] || continue
+        case "${known}" in *" ${wcanon} "*) continue ;; esac
+        known="${known}${wcanon} "
+        out+="${line}"$'\n'
+    done <<<"${want}"
+    printf '%s' "${out%$'\n'}"
+}
+
+watch_ctdb_peers() {
+    # A generation started earlier must learn about the new peer through
+    # the shared state volume without being restarted; reloadnodes makes
+    # both CTDB daemons see the two-node cluster for the blue/green window.
+    local last="" cur merged="" reload_out=""
+    # Seed from the on-disk nodes file (what the daemon last
+    # acknowledged): a reloadnodes failure below reverts the file to
+    # this so the mismatch — and the retry — survives the next poll.
+    last="$(cat /etc/ctdb/nodes 2>/dev/null || true)"
+    while true; do
+        sleep 2
+        cur="$(desired_ctdb_nodes 2>/dev/null || true)"
+        [[ -n "${cur}" ]] || continue
+        merged="$(merge_ctdb_nodes "${last}" "${cur}")"
+        if ! cmp -s <(printf '%s\n' "${merged}") /etc/ctdb/nodes 2>/dev/null; then
+            if ! { printf '%s\n' "${merged}" > /etc/ctdb/nodes.tmp \
+                && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                log "ERROR: CTDB peer node update write failed (shared peers file)"
+                continue
+            fi
+            if reload_out="$(timeout -k 5 10 ctdb reloadnodes 2>&1)"; then
+                log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < /etc/ctdb/nodes)"
+                last="${merged}"
+            else
+                log "ERROR: CTDB reloadnodes failed after shared peers update (will retry): $(printf '%s' "${reload_out}" | head -c 300)"
+                # Revert the on-disk file to the last reloaded
+                # content: without this the next poll sees the file
+                # already matching (via cmp) and concludes the update
+                # is done, so the daemon keeps the stale list
+                # forever and the retry never happens.
+                if ! { printf '%s\n' "${last}" > /etc/ctdb/nodes.tmp \
+                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                    log "ERROR: CTDB peer node revert failed (shared peers file)"
+                fi
+                continue
+            fi
+        else
+            last="${merged}"
+        fi
+    done
+}
+
+start_ctdbd() {
+    if pgrep -x ctdbd >/dev/null 2>&1; then
+        log "ctdbd already running"
+        return 0
+    fi
+    command -v ctdbd >/dev/null 2>&1 || die "ctdbd missing from image (cluster lock cannot be enforced)"
+    # ctdbd has no command-line cluster options in modern CTDB: it
+    # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
+    timeout -k 5 15 ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
+    local ok=0 _st_err=""
+    for _ in $(seq 1 20); do
+        if timeout -k 5 10 ctdb status >/dev/null 2>&1; then ok=1; break; fi
+        _st_err="$(timeout -k 5 10 ctdb status 2>&1 || true)"
+        sleep 0.5
+    done
+    if (( ok != 1 )); then
+        log "ctdb status probe error: ${_st_err:-<none>}"
+        if [[ -f "${CTDB_GEN_DIR}/ctdb.log" ]]; then
+            log "--- ctdb.log tail ---"
+            tail -30 "${CTDB_GEN_DIR}/ctdb.log" >&2 || true
+        fi
+        if [[ -f /var/log/ctdb/log.ctdb ]]; then
+            log "--- /var/log/ctdb/log.ctdb tail ---"
+            tail -30 /var/log/ctdb/log.ctdb >&2 || true
+        fi
+        die "ctdbd did not become ready (no status/socket readback)"
+    fi
+    local st
+    # Mixed-version blue/green tunable read-back (ctdb.tunables is loaded
+    # at daemon start; ensure and verify the running value explicitly).
+    timeout -k 5 10 ctdb setvar AllowMixedVersions 1 >/dev/null 2>&1 || true
+    local mixed
+    mixed="$(timeout -k 5 10 ctdb getvar AllowMixedVersions 2>&1 || true)"
+    grep -Eq 'AllowMixedVersions[[:space:]]*=[[:space:]]*1' <<<"${mixed}" \
+        || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
+    grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
+        || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
+    local _eff_lock _eff_ncalrpc _eff_cache
+    _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_eff_lock}" == "/run/samba/lock" ]] \
+        || die "smb.conf effective lock directory is '${_eff_lock}' (want /run/samba/lock: node-local IPC must not be shared)"
+    [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
+        || die "smb.conf effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc: node-local sockets must not be shared)"
+    [[ "${_eff_cache}" == "/run/samba/cache" ]] \
+        || die "smb.conf effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
+    # The pid readback lives in write_smb_conf (per-generation value),
+    # not here: these ctdb smoke paths drive start_ctdbd with fake
+    # generation dirs.
+    log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
+    st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
+    grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
+    # ctdbd counts `# ip` tombstone slots as deleted nodes (observed:
+    # `Number of nodes:3 (including 1 deleted nodes)` for a two-active
+    # nodes file), so the slot total — every non-blank nodes-file line —
+    # is compared against the leading status count, and the live set
+    # (`Size:`) against the active (non-comment) lines. Comparing the
+    # active lines against the raw count bricks every second switch.
+    # Writers (desired_ctdb_nodes, merge_ctdb_nodes, Rust merge_ctdb_peers)
+    # emit col-0 `# ip`/`ip` lines with no blanks, so `^[^#[:space:]]`
+    # is exactly the active set.
+    local got_nodes expected_nodes got_active expected_active
+    got_nodes="$(sed -nE 's/^Number of nodes:[[:space:]]*([0-9]+).*/\1/p' <<<"${st}" | head -n 1)"
+    expected_nodes="$(grep -c '[^[:space:]]' /etc/ctdb/nodes)"
+    [[ "${got_nodes}" =~ ^[0-9]+$ && "${got_nodes}" -eq "${expected_nodes}" ]] \
+        || die "ctdb status node slots (${got_nodes:-missing}) differ from /etc/ctdb/nodes lines (${expected_nodes}); refusing partial cluster view: ${st}"
+    got_active="$(sed -nE 's/^Size:[[:space:]]*([0-9]+).*/\1/p' <<<"${st}" | head -n 1)"
+    expected_active="$(grep -c '^[^#[:space:]]' /etc/ctdb/nodes)"
+    grep -q '^Size:' <<<"${st}" || die "ctdb status lacks Size (cannot verify the live set): ${st}"
+    [[ "${got_active}" =~ ^[0-9]+$ && "${got_active}" -eq "${expected_active}" ]] \
+        || die "ctdb status active nodes (${got_active:-missing}) differ from /etc/ctdb/nodes active lines (${expected_active}); refusing partial cluster view: ${st}"
+    # Before smbd starts the Samba event script may legitimately report
+    # UNHEALTHY; the convergence probe and the background monitor require
+    # healthy status once the service is running.
+    log "ctdbd started (slots=${expected_nodes} active=${expected_active}: ${CTDB_NODES[*]})"
+}
+
+# Monitor cluster lock health. On lock loss/unhealthy status, fence BOTH
+# generations by terminating the local smbd immediately (no writes) and
+# exiting the container loudly; every samba generation runs this monitor
+# against the shared cluster.
+# Thirteenth-review finding 4 readback helpers: kill -0 and pgrep both
+# report reaped-but-unwaited zombies as alive, but a zombie writes
+# nothing — for fencing purposes it is dead. These helpers read /proc
+# directly (pure bash, no awk/procps parsing quirks) so a zombie never
+# blocks a fence that already stopped its writers, while any really
+# running survivor is named loudly. Unparseable-but-present reads bias
+# loud (a fence must not call live writers dead); the bounded settle in
+# the caller absorbs transient races.
+_fence_proc_live() { # $1 = pid; 0 = present and not provably reaped
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1
+    [[ -e "/proc/$1" ]] || return 1
+    local _stat _state
+    _stat="$(cat "/proc/$1/stat" 2>/dev/null || true)"
+    _stat="${_stat##*) }"
+    _state="${_stat%% *}"
+    [[ "${_state}" != "Z" && "${_state}" != "X" ]]
+}
+_fence_group_live() { # $1 = pgid; 0 = a non-reaped member exists
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1
+    local _st _pid _rest _state _ppid _pgrp
+    for _st in /proc/[0-9]*/stat; do
+        _pid="${_st%/stat}"
+        _pid="${_pid#/proc/}"
+        _rest="$(cat "${_st}" 2>/dev/null || true)"
+        [[ -n "${_rest}" ]] || continue
+        _rest="${_rest##*) }"
+        _state="${_rest%% *}"
+        _rest="${_rest#* }"
+        _ppid="${_rest%% *}"
+        _rest="${_rest#* }"
+        _pgrp="${_rest%% *}"
+        if [[ "${_state}" != "Z" && "${_state}" != "X" && "${_pgrp}" == "$1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+fence_local_samba_writes() {
+    # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
+    # alone would leave the sync loop writing passdb.tdb against the shared
+    # state after the cluster lock is lost.
+    # Eleventh-review finding 1, hardened by twelfth-review finding 2:
+    # the writers stop FIRST, before ANY fallible setup — including the
+    # generation-dir mkdir. A fence that cannot record its flag or even
+    # create its dir must still leave the writers stopped: dying before
+    # the stop would leave smbd and the sync loop writing with no flag
+    # for the restart gate to observe. The pid-file read below works
+    # with or without the dir existing, so stopping first loses nothing.
+    local _sync_pid_file="${CTDB_GEN_DIR}/sync-loop.pid" _p
+    if [[ -s "${_sync_pid_file}" ]]; then
+        _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
+        if [[ "${_p}" =~ ^[0-9]+$ ]]; then
+            # The sync loop runs in its own process group (scoped job
+            # control at launch): stop the whole group so an in-flight
+            # sync_cycle child is stopped together with the loop parent.
+            # Killing the recorded parent PID alone would orphan the
+            # child and let it keep writing passdb after lock loss.
+            # Fall back to the parent PID when the group is already gone.
+            kill -TERM -- -"${_p}" 2>/dev/null \
+                || kill -TERM "${_p}" 2>/dev/null || true
+            sleep 0.5
+            kill -KILL -- -"${_p}" 2>/dev/null \
+                || kill -KILL "${_p}" 2>/dev/null || true
+        fi
+    fi
+    # Belt-and-suspenders for the writer binaries themselves: with
+    # --foreground above they already die with the loop's group, but a
+    # future non---foreground timeout (or a writer that double-forks)
+    # must not survive the fence. Names are matched exactly (-x) inside
+    # this container's PID namespace, so nothing outside can match.
+    pkill -TERM -x smbpasswd 2>/dev/null || true
+    pkill -TERM -x pdbedit 2>/dev/null || true
+    pkill -TERM -x ldapsearch 2>/dev/null || true
+    pkill -TERM -x smbd 2>/dev/null || true
+    sleep 1
+    pkill -KILL -x smbpasswd 2>/dev/null || true
+    pkill -KILL -x pdbedit 2>/dev/null || true
+    pkill -KILL -x ldapsearch 2>/dev/null || true
+    pkill -KILL -x smbd 2>/dev/null || true
+    # Thirteenth-review finding 4, readback: never report fenced success
+    # while a writer may still run. The recorded sync loop (pid AND its
+    # process group) and every writer name must be gone; reap lag gets a
+    # bounded settle, then any survivor dies loud WITHOUT the flag (a
+    # fenced flag with live writers is the split-brain cell). pkill
+    # failures (suppressed above by || true) surface here as survivors.
+    # Zombies read dead via the helpers above (kill -0/pgrep alone would
+    # block the fence on already-reaped children).
+    local _fence_wait_until="" _fence_left="" _w=""
+    _fence_wait_until=$(( SECONDS + 5 ))
+    _fence_left=""
+    while :; do
+        _fence_left=""
+        if [[ -n "${_p:-}" ]] && _fence_proc_live "${_p}"; then
+            _fence_left="${_fence_left} sync-loop pid ${_p}"
+        fi
+        if [[ -n "${_p:-}" ]] && _fence_group_live "${_p}"; then
+            _fence_left="${_fence_left} sync-loop group ${_p}"
+        fi
+        for _w in smbd smbpasswd pdbedit ldapsearch; do
+            if [[ -n "$(pgrep -x "${_w}" 2>/dev/null || true)" ]]; then
+                _fence_left="${_fence_left} ${_w}"
+            fi
+        done
+        if [[ -z "${_fence_left}" ]]; then
+            break
+        fi
+        if (( SECONDS >= _fence_wait_until )); then
+            break
+        fi
+        sleep 1
+    done
+    if [[ -n "${_fence_left}" ]]; then
+        die "fence could not stop writers (survivors:${_fence_left}); refusing fenced success"
+    fi
+    # Tenth-review finding 5: a fence that cannot record itself is not a
+    # fence — swallowing this write would leave no flag for the restart
+    # gate to observe. Fail loud instead. The writers above are already
+    # stopped at this point (eleventh-review finding 1), so the loud exit
+    # never leaves them running.
+    # Twelfth-review finding 2: the generation dir is created only now,
+    # AFTER the writers are stopped — a mkdir failure still dies loud,
+    # but never before the stops above have run.
+    mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null \
+        || die "fence cannot create its generation dir ${CTDB_GEN_DIR}; writers stopped, refusing unfenced writes after lock loss"
+    : > "${CTDB_FENCE_FLAG}" 2>/dev/null \
+        || die "fence cannot write the fence flag ${CTDB_FENCE_FLAG}; writers stopped, refusing unfenced restart after lock loss"
+}
+
+# The fence arming predicate, shared with the startup gate below: the
+# cluster reads fully healthy on this node (ctdbd answering, node count
+# present, none of the degraded/partition flags). During a switch overlap
+# the joining peer legitimately reads UNHEALTHY, so this is strictly
+# stronger than "alive and answering".
+ctdb_cluster_fully_healthy() {
+    pgrep -x ctdbd >/dev/null 2>&1 || return 1
+    local _st
+    _st="$(timeout -k 5 10 ctdb status 2>&1)" || return 1
+    grep -q '^Number of nodes:' <<<"${_st}" || return 1
+    # Tenth-review finding 2: same bar as the Rust solo gate — merged
+    # recovery, the live set equal to the active nodes, and this node
+    # itself OK. A restarting daemon in RECOVERY, a shrunk Size, or a
+    # self line without OK never reads fully healthy, so the fence flag
+    # cannot clear mid-merge.
+    grep -q 'Recovery mode:NORMAL' <<<"${_st}" || return 1
+    local _total _size _deleted
+    _total="$(grep -o '^Number of nodes:[[:space:]]*[0-9][0-9]*' <<<"${_st}" | grep -o '[0-9][0-9]*$' || true)"
+    _size="$(grep -o '^Size:[[:space:]]*[0-9][0-9]*' <<<"${_st}" | grep -o '[0-9][0-9]*$' || true)"
+    _deleted="$(grep -o 'including [0-9][0-9]*' <<<"${_st}" | grep -o '[0-9][0-9]*$' || true)"
+    [[ "${_total}" =~ ^[0-9]+$ && "${_size}" =~ ^[0-9]+$ ]] || return 1
+    (( _size == _total - ${_deleted:-0} )) || return 1
+    grep -Eq 'OK.*\(THIS NODE\)' <<<"${_st}" || return 1
+    ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"
+}
+
+# Gate the first (startup) passdb write on a responsive cluster lock AND on
+# fence state: the fence monitor starts only afterwards, so an
+# unconditional startup sync could write against a dead cluster. A failing
+# ctdb status refuses startup loudly instead of syncing blind. A fence
+# flag left by a previous lock-loss fence in this generation's dir has a
+# documented way back (ninth-review finding 2, bar raised by tenth-review
+# finding 2): when the cluster reads FULLY healthy above — Recovery
+# mode:NORMAL (merge complete), Size equal to the active nodes, this
+# node itself OK, no split flags — resuming is safe, so the flag is
+# cleared loudly (audit copy kept beside it) and startup proceeds to
+# the normal lock check + LDAP re-sync, which heals any diverged local
+# passdb from the authoritative ledger. Anything less than full health
+# still refuses loudly: a fenced generation never resumes writes against
+# a dead, partitioned, or still-merging cluster, and clearing is never
+# unconditional (the flag's meaning is preserved). Full health is NOT
+# required for the unfenced path (UNHEALTHY before smbd serves is
+# legitimate); the daemon must simply be alive and answering.
+require_ctdb_lock_for_first_sync() {
+    if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
+        # Bounded patience for post-restart startup transients: ctdbd
+        # was just (re)started and may still be recovering when the
+        # gate first probes, so a single shot would refuse a
+        # healthy-soon cluster (B1 restart flaked this way). A
+        # persistently unhealthy cluster still refuses loudly after
+        # the bound (fail-closed); only the verdict is delayed, never
+        # weakened. ctdbd absence fails fast (no lock to wait for).
+        if ! pgrep -x ctdbd >/dev/null 2>&1; then
+            die "CTDB fence flag present at startup and ctdbd is not running (no cluster lock to rejoin; refusing first passdb write without a fresh switch)"
+        fi
+        local _t=0
+        while ! ctdb_cluster_fully_healthy && (( _t < 60 )); do
+            sleep 1
+            _t=$((_t + 1))
+        done
+        if ctdb_cluster_fully_healthy; then
+            local _cleared
+            _cleared="${CTDB_FENCE_FLAG}.cleared.$(date +%s 2>/dev/null || echo 0)"
+            mv "${CTDB_FENCE_FLAG}" "${_cleared}" 2>/dev/null \
+                || die "CTDB fence flag present at startup and the healthy-cluster clear failed to retire it (refusing to proceed with the flag in an unknown state)"
+            log "CTDB fence flag cleared after fully-healthy cluster readback (audit copy ${_cleared}); proceeding to the startup passdb sync"
+        else
+            die "CTDB fence flag present at startup (previous lock-loss fence in this generation); refusing first passdb write without a fresh switch"
+        fi
+    fi
+    pgrep -x ctdbd >/dev/null 2>&1 \
+        || die "ctdbd is not running before the startup passdb sync; refusing to write without the cluster lock"
+    timeout -k 5 10 ctdb status >/dev/null 2>&1 \
+        || die "ctdb status failed before the startup passdb sync; refusing to write without the cluster lock"
+}
+
+# Blue/green overlap: the lifecycle writes ${CTDB_BASE}/switch_active
+# while both generations run. A joining peer looks exactly like a dead
+# cluster (UNHEALTHY/DISCONNECTED) until the joint recovery merges, so
+# fencing during the overlap would kill a generation mid-join and
+# guarantee the split-brain the fence is meant to prevent. Suppress
+# fencing while the marker is fresh (15min bound: a crashed switch
+# cannot suppress fencing forever; afterwards fencing resumes loudly).
+ctdb_switch_overlap() {
+    local marker="${CTDB_BASE}/switch_active" now start age content old new overlap_re
+    [[ -f "${marker}" ]] || return 1
+    # Content (switch start epoch + overlapping generation IPs, written by
+    # the lifecycle) decides, not mtime: a touched, garbage, or
+    # UNRELATED-generation marker must not suppress fencing. The marker is
+    # honored only for the generations named in it, so a leftover marker
+    # from a crashed switch cannot suppress this generation's fence.
+    content="$(cat "${marker}" 2>/dev/null || echo)"
+    overlap_re='^[0-9]+ [A-Za-z0-9._-]+ [A-Za-z0-9._-]+$'
+    [[ "${content}" =~ ${overlap_re} ]] || return 1
+    read -r start old new <<<"${content}"
+    [[ "${CTDB_GEN_ID:-}" == "${old}" || "${CTDB_GEN_ID:-}" == "${new}" ]] || return 1
+    now="$(date +%s 2>/dev/null || echo 0)"
+    [[ "${now}" =~ ^[0-9]+$ ]] || return 1
+    age=$((now - start))
+    [[ "${age}" -ge 0 && "${age}" -lt 900 ]]
+}
+
+fence_on_ctdb_lock_loss() {
+    local st unhealthy=0 armed=0 tries=0 overlap_logged=0
+    # Wait for the first healthy status after smbd starts (Samba's event
+    # script legitimately reports UNHEALTHY during startup). Only then
+    # arm the fence; persistent lock loss still fences loudly. A switch
+    # overlap defers arming instead of fencing the join.
+    while [[ "${tries}" -lt 60 ]]; do
+        sleep 1
+        if ctdb_switch_overlap; then
+            if [[ "${overlap_logged}" -eq 0 ]]; then
+                log "CTDB switch overlap active; deferring fence arming until the join settles (15min bound)"
+                overlap_logged=1
+            fi
+            continue
+        fi
+        tries=$((tries + 1))
+        if pgrep -x ctdbd >/dev/null 2>&1 \
+            && st="$(timeout -k 5 10 ctdb status 2>&1)" \
+            && grep -q '^Number of nodes:' <<<"${st}" \
+            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
+            armed=1
+            break
+        fi
+    done
+    if [[ "${armed}" != 1 ]]; then
+        log "ERROR: CTDB did not reach healthy status within 60s; fencing local Samba writes + passdb sync"
+        fence_local_samba_writes
+        exit 1
+    fi
+    while true; do
+        sleep 5
+        if ! pgrep -x ctdbd >/dev/null 2>&1; then
+            log "ERROR: CTDB cluster lock loss (ctdbd gone); fencing local Samba writes + passdb sync and exiting loud"
+            fence_local_samba_writes
+            exit 1
+        fi
+        if ctdb_switch_overlap; then
+            log "CTDB switch overlap active; suppressing fence while the join settles (unhealthy=${st:-unknown}, 15min bound)"
+            unhealthy=0
+            continue
+        fi
+        if ! st="$(timeout -k 5 10 ctdb status 2>&1)"; then
+            unhealthy=$((unhealthy + 1))
+        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
+            unhealthy=$((unhealthy + 1))
+        else
+            unhealthy=0
+        fi
+        if [[ "${unhealthy}" -ge 3 ]]; then
+            log "ERROR: CTDB cluster unhealthy/lock loss persisted (${st}); fencing local Samba writes + passdb sync"
+            fence_local_samba_writes
+            exit 1
+        fi
+    done
+}
+
+# Supervisor backstop for smbd death (tenth-review finding 5): the fence
+# poller is a background job of this container, so a lock-loss-shaped
+# smbd exit that takes the container down would otherwise fence nothing.
+# Fences when ctdbd is gone, or when ctdbd answers degraded (the
+# ctdbd-alive-UNHEALTHY cell) outside a switch overlap; a healthy answer
+# means smbd died for another reason (killer/watchdog/operator stop) and
+# propagates without fencing, preserving the abort/rollback path. A
+# fenced exit never reports success, even when smbd itself exited 0 —
+# silent success would hide the lock loss from the restart gate.
+supervise_smbd_exit() { # $1 = smbd child pid, $2 = smbd wait rc
+    local _child="$1" _rc="$2" _fenced=0 _st
+    if ! pgrep -x ctdbd >/dev/null 2>&1; then
+        log "ERROR: smbd exited while ctdbd is gone (cluster lock loss observed by the supervisor; fencing local writes)"
+        fence_local_samba_writes
+        _fenced=1
+    elif ! ctdb_switch_overlap; then
+        # Eleventh-review finding 5: the fence condition is the absence
+        # of a PROVEN healthy answer, not the presence of a degraded
+        # word. A status that cannot be read (timeout/empty/malformed)
+        # and a cluster still in RECOVERY are both unproven — smbd died
+        # against an unknown or merging lock, so fence.
+        _st=""; _st_rc=0
+        _st="$(timeout -k 5 10 ctdb status 2>&1)" || _st_rc=$?
+        _fence_reason=""
+        if (( _st_rc != 0 )); then
+            _fence_reason="ctdb status unreachable (rc=${_st_rc})"
+        elif ! grep -q '^Number of nodes:' <<<"${_st}"; then
+            _fence_reason="ctdb status unreadable (no node count)"
+        elif ! grep -q 'Recovery mode:NORMAL' <<<"${_st}"; then
+            _fence_reason="cluster still merging (Recovery mode not NORMAL)"
+        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"; then
+            _fence_reason="ctdbd answers degraded"
+        fi
+        if [[ -n "${_fence_reason}" ]]; then
+            log "ERROR: smbd exited while ${_fence_reason} outside a switch overlap (lock loss observed by the supervisor; fencing local writes)"
+            fence_local_samba_writes
+            _fenced=1
+        fi
+    fi
+    kill "${_child}" 2>/dev/null || true
+    if (( _fenced )); then
+        log "ERROR: fenced smbd exit (smbd rc=${_rc}); refusing success terminal after lock loss"
+        return 1
+    fi
+    return "${_rc}"
+}
+
+# Fourteenth-review finding 2: serving supervision shared by the
+# entrypoint and the smoke. Waits for EITHER the supervised smbd or the
+# lock-loss monitor: when the monitor dies first, writers are fenced,
+# serving is stopped, and the function returns 1 (loud terminal, never
+# success) — an unwatched monitor death must never leave smbd and the
+# sync loop writing with no fence and no flag. When smbd dies first, the
+# function reaps it, sets _SUP_SMBD_RC, and returns 0 so the caller takes
+# the smbd supervisor path (the monitor keeps running until the container
+# stops). Callers under `set -e` must guard the call (`|| rc=$?`).
+_SUP_SMBD_RC=0
+supervise_serving_with_fence() { # $1 = smbd pid, $2 = fence-monitor pid
+    local _smbd="$1" _mon="$2"
+    set +e
+    wait -n "${_smbd}" "${_mon}"
+    set -e
+    if kill -0 "${_smbd}" 2>/dev/null; then
+        local _mon_rc=0
+        wait "${_mon}" 2>/dev/null || _mon_rc=$?
+        log "ERROR: CTDB lock-loss monitor exited (rc=${_mon_rc}) while smbd still serves; fencing writers and stopping serving (no unfenced writes without the monitor)"
+        # Fence first: stops the sync loop plus the writer names and
+        # records the flag. Run it in a subshell: a fence failure (a
+        # surviving writer, an unwritable flag — see the 4i/4k cells)
+        # must end loud, never success, and the subshell keeps that loud
+        # death observable (rc) so the supervisor can still stop smbd
+        # and return loud instead of exiting mid-function. Production
+        # behavior is unchanged: the container still stops non-zero.
+        if ( fence_local_samba_writes ); then
+            :
+        else
+            log "ERROR: fence failed after lock-loss monitor death (writers may survive pkill); stopping serving loud anyway"
+        fi
+        kill -TERM "${_smbd}" 2>/dev/null || true
+        sleep 1
+        kill -KILL "${_smbd}" 2>/dev/null || true
+        wait "${_smbd}" 2>/dev/null || true
+        log "ERROR: serving stopped after lock-loss monitor death (loud terminal, never success)"
+        return 1
+    fi
+    wait "${_smbd}" 2>/dev/null || _SUP_SMBD_RC=$?
     return 0
 }
 
@@ -691,12 +1388,36 @@ run_member() {
     # fails to open private/secrets.tdb). This also keeps the first sync
     # off Debian's stock smb.conf.
     write_krb5_conf
+    write_ctdb_config
+    # No rm -f of ${CTDB_FENCE_FLAG} here: a flag left by a previous
+    # lock-loss fence must reach require_ctdb_lock_for_first_sync below,
+    # which clears it only on a fully-healthy cluster readback (loud,
+    # audit-kept) and otherwise refuses startup loudly.
     write_smb_conf
+    # The pid directory is per generation (ninth-review finding 7), so a
+    # pid file found here can only be stale from a same-generation
+    # restart (a fence-cleared same-IP retry reuses the gen dir): it
+    # would refuse our startup, and its PID belongs to another PID
+    # namespace so any liveness check on it lies. A fresh container never
+    # has a live smbd yet, so a pid file found here is stale by
+    # construction. Nothing signals via pid files (all stops are pkill /
+    # process-group based), so no live generation depends on them.
+    for _pidf in smbd.pid nmbd.pid winbindd.pid; do
+        if [[ -e "${CTDB_GEN_DIR}/pid/${_pidf}" ]]; then
+            log "removing stale same-generation pid file ${CTDB_GEN_DIR}/pid/${_pidf}"
+            rm -f "${CTDB_GEN_DIR}/pid/${_pidf}" \
+                || die "cannot remove stale pid file ${CTDB_GEN_DIR}/pid/${_pidf}"
+        fi
+    done
+    start_ctdbd
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
+    # The fence monitor starts only below, so verify the cluster lock is
+    # responsive before the first write (never sync blind against a dead
+    # cluster at boot).
+    require_ctdb_lock_for_first_sync
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
-    start_discovery
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
     # Periodic LDAP sync in the background (the LDAP-first immediacy):
     # additions, group changes, disables and removals take effect within
@@ -704,8 +1425,16 @@ run_member() {
     # iteration warns loud and keeps serving. smbd stays the foreground
     # process (exec) so the supervisor PID is smbd itself (the smoke
     # proves the bad conf via the live cmdline).
+    # The loop runs in its own process group (scoped job control) so the
+    # fence can stop an in-flight sync_cycle child together with the loop
+    # parent; killing the parent PID alone would orphan the child.
+    set -m
     ( while true; do
         sleep "${ldap_sync_interval}"
+        if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
+            log "ERROR: CTDB fence flag present; stopping periodic passdb sync"
+            break
+        fi
         # Each iteration runs in its own subshell with errexit active
         # (the outer `set +e` allows capturing the status instead of
         # exiting the loop): a die/exit or unguarded failure kills only
@@ -720,11 +1449,49 @@ run_member() {
             log "ERROR: periodic LDAP sync failed (keeping previous state; will retry in ${ldap_sync_interval}s)"
         fi
     done ) &
-    # Track the sync loop so the smoke can reap it with the bad cell
-    # (an orphaned bad loop would otherwise keep rewriting Unix state
-    # after its smbd is killed).
-    echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
-    exec smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout
+    local _sync_loop_pgid=$!
+    set +m
+    # Track the sync loop process group so the smoke can reap it with the
+    # bad cell (an orphaned bad loop would otherwise keep rewriting Unix
+    # state after its smbd is killed).
+    echo "${_sync_loop_pgid}" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
+    local _fence_pid=""
+    if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
+        watch_ctdb_peers &
+        echo "$!" >"${CTDB_GEN_DIR}/ctdb-peers.pid" 2>/dev/null || true
+        fence_on_ctdb_lock_loss &
+        _fence_pid=$!
+        echo "${_fence_pid}" >"${CTDB_GEN_DIR}/ctdb-fence.pid" 2>/dev/null || true
+    fi
+    # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
+    # terminate smbd and exit non-zero loudly (container stops; both
+    # generations observe the shared cluster and fence).
+    smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout &
+    local smbd_child=$!
+    # A bare `wait` under `set -e` kills the entrypoint on ANY smbd
+    # death before the lines below run (the old `local smbd_rc=$?`
+    # never executed on failure either); guard it so the fence hook
+    # and the rc propagation always run.
+    local smbd_rc=0
+    if [[ -n "${_fence_pid}" ]]; then
+        # Fourteenth-review finding 2: the lock-loss monitor IS the fence —
+        # its death must end serving (see supervise_serving_with_fence).
+        _SUP_SMBD_RC=0
+        if supervise_serving_with_fence "${smbd_child}" "${_fence_pid}"; then
+            smbd_rc="${_SUP_SMBD_RC}"
+        else
+            return 1
+        fi
+    else
+        wait "${smbd_child}" || smbd_rc=$?
+    fi
+    # smbd suicides immediately when its ctdbd socket dies (cluster
+    # fatal event), beating the 5s fence poller and taking the
+    # container -- and the poller -- down with it (proven by the B1
+    # cell: no flag without this hook). The supervisor backstop below
+    # fences that cell plus the ctdbd-alive-but-degraded cell, and
+    # never reports success after fencing.
+    supervise_smbd_exit "${smbd_child}" "${smbd_rc}"
 }
 
 # ------------------------------------------------------------- self-test --
@@ -774,6 +1541,855 @@ smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
     die "smoke: LDAP operator ${op} timed out (no response from host proxy)"
 }
 
+# CTDB blue/green script contract fixture (runs inside the throwaway smoke
+# container): PNN order stability, per-generation state separation, the
+# explicit smb.conf/tunables opt-ins, expected-node-count mismatch
+# rejection, and the fence stopping the passdb sync loop.
+smoke_ctdb_contract_checks() { # $1 = tmp dir
+    local tmp="$1" base out cfg20 cfg21 ip fakebin syncpid dead
+    local orig="${tmp}/orig-ctdb"
+    # Establish the production globals (validate_ctdb_ip, CONFIGURED_NODES,
+    # STATE_DIR/CTDB_BASE...) in this shell; run_member ran in a child.
+    require_site
+    mkdir -p "${orig}"
+    for _f in ctdb.conf nodes ctdb.tunables; do
+        [[ -e "/etc/ctdb/${_f}" ]] && cp -a "/etc/ctdb/${_f}" "${orig}/${_f}"
+    done
+
+    log "smoke: entering CTDB contract checks"
+    # DIAGNOSTIC (exit-143 chase): trace every command through the
+    # historical death window (sections 1-3). A short-lived in-container
+    # killer would appear here with its arguments; a clean trace ending in
+    # SIGTERM proves the killer is outside the container.
+    set -x
+    # DIAGNOSTIC-TRACE-ON (moved): kept on through the gate tests below.
+    # 1) PNN order: peers file order first (never sorted), then configured,
+    # then self, deduplicated while preserving first occurrence.
+    base="${tmp}/ctdb-order"
+    mkdir -p "${base}/ctdb"
+    printf '10.89.200.30\n10.89.200.10\n' >"${base}/ctdb/peers"
+    out="$(CTDB_BASE="${base}/ctdb"
+        CTDB_CONFIGURED_NODES=("10.89.200.20" "10.89.200.30")
+        CTDB_SELF_IP="10.89.200.20"
+        desired_ctdb_nodes)"
+    [[ "${out}" == $'10.89.200.30\n10.89.200.10\n10.89.200.20' ]] \
+        || die "smoke: desired_ctdb_nodes reordered/dropped peers (${out//$'\n'/,})"
+
+    # 1b) Rollback-retry order: a middle tombstone keeps its PNN slot
+    # position (never hoisted first), so a retry newcomer deriving its
+    # list after a rollback agrees with the survivor. Hoisting renumbered
+    # every later node and split-brained the retry join.
+    printf '10.89.200.11\n# 10.89.200.12\n10.89.200.13\n' >"${base}/ctdb/peers"
+    out="$(CTDB_BASE="${base}/ctdb"
+        CTDB_CONFIGURED_NODES=()
+        CTDB_SELF_IP="10.89.200.13"
+        desired_ctdb_nodes)"
+    [[ "${out}" == $'10.89.200.11\n# 10.89.200.12\n10.89.200.13' ]] \
+        || die "smoke: desired_ctdb_nodes hoisted the retry tombstone (${out//$'\n'/,})"
+    log "smoke: contract checks PNN order proven"
+
+    # 2) Both-generation state separation + stable shared nodes file.
+    base="${tmp}/ctdb-state"
+    mkdir -p "${base}/ctdb"
+    printf '10.89.200.20\n10.89.200.21\n' >"${base}/ctdb/peers"
+    for ip in 10.89.200.20 10.89.200.21; do
+        (
+            CTDB_BASE="${base}/ctdb"
+            CTDB_GEN_ID="${ip}"
+            CTDB_GEN_DIR="${base}/ctdb/nodes/${ip}"
+            CTDB_SELF_IP="${ip}"
+            CTDB_CONFIGURED_NODES=()
+            write_ctdb_config
+        ) || die "smoke: write_ctdb_config failed for generation ${ip}"
+        [[ "$(cat /etc/ctdb/nodes)" == $'10.89.200.20\n10.89.200.21' ]] \
+            || die "smoke: /etc/ctdb/nodes order changed for generation ${ip}"
+        for _d in private persistent state volatile; do
+            [[ -d "${base}/ctdb/nodes/${ip}/${_d}" ]] \
+                || die "smoke: generation ${ip} missing CTDB dir ${_d}"
+        done
+        grep -q "^ node address = ${ip}$" /etc/ctdb/ctdb.conf \
+            || die "smoke: ctdb.conf lacks node address for ${ip}"
+        grep -q "^ persistent database directory = ${base}/ctdb/nodes/${ip}/persistent$" /etc/ctdb/ctdb.conf \
+            || die "smoke: ctdb.conf persistent dir not per-generation for ${ip}"
+        if grep -q 'unsafe cluster upgrade' /etc/ctdb/ctdb.conf; then
+            die "smoke: allow unsafe cluster upgrade must be in smb.conf [global], not ctdb.conf"
+        fi
+        [[ "$(cat /etc/ctdb/ctdb.tunables)" == "AllowMixedVersions=1" ]] \
+            || die "smoke: ctdb.tunables missing AllowMixedVersions=1"
+        cp -a /etc/ctdb/ctdb.conf "${tmp}/ctdb-${ip}.conf"
+    done
+    cfg20="$(cat "${tmp}/ctdb-10.89.200.20.conf")"
+    cfg21="$(cat "${tmp}/ctdb-10.89.200.21.conf")"
+    [[ "${cfg20}" != "${cfg21}" ]] \
+        || die "smoke: generation ctdb.conf files are identical"
+    grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
+        || die "smoke: production smb.conf lacks allow unsafe cluster upgrade = true"
+    log "smoke: contract checks state separation proven"
+
+    # 3) Node slot/active mismatch is loud; matching counts succeed.
+    # ctdbd counts `# ip` tombstones as deleted slots, so the gate
+    # compares slots (Number of nodes leading count vs every nodes-file
+    # line) and the live set (Size vs active lines) separately.
+    printf '10.89.200.20\n10.89.200.21\n' >/etc/ctdb/nodes
+    fakebin="${tmp}/fake-ctdb-bin"
+    mkdir -p "${fakebin}"
+    cat >"${fakebin}/pgrep" <<'PGREP_EOF'
+#!/usr/bin/env bash
+exit 1
+PGREP_EOF
+    cat >"${fakebin}/ctdbd" <<'CTDBD_EOF'
+#!/usr/bin/env bash
+exit 0
+CTDBD_EOF
+    cat >"${fakebin}/ctdb" <<'CTDB_EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    status) printf 'Number of nodes:%s\nSize:%s\nRecovery mode:NORMAL (0)\n' "${FAKE_CTDB_NODES:-1}" "${FAKE_CTDB_SIZE:-1}" ;;
+    getvar) printf 'AllowMixedVersions = 1\n' ;;
+    setvar) exit 0 ;;
+    *) exit 1 ;;
+esac
+CTDB_EOF
+    chmod 0755 "${fakebin}/pgrep" "${fakebin}/ctdbd" "${fakebin}/ctdb"
+    if ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=1 FAKE_CTDB_SIZE=1 \
+        CTDB_GEN_ID="10.89.200.20" CTDB_GEN_DIR="${tmp}/ctdb-mismatch" \
+        CTDB_SELF_IP="10.89.200.20" start_ctdbd ) \
+        >"${tmp}/ctdb-mismatch.out" 2>&1; then
+        die "smoke: start_ctdbd accepted ctdb status node slots != /etc/ctdb/nodes"
+    fi
+    grep -q 'differ from /etc/ctdb/nodes' "${tmp}/ctdb-mismatch.out" \
+        || { cat "${tmp}/ctdb-mismatch.out" >&2; die "smoke: node-slot mismatch failed for the wrong reason"; }
+    if ! ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=2 FAKE_CTDB_SIZE=2 \
+        CTDB_GEN_ID="10.89.200.20" CTDB_GEN_DIR="${tmp}/ctdb-match" \
+        CTDB_SELF_IP="10.89.200.20" start_ctdbd ) \
+        >"${tmp}/ctdb-match.out" 2>&1; then
+        cat "${tmp}/ctdb-match.out" >&2
+        die "smoke: start_ctdbd rejected matching ctdb status node slots"
+    fi
+    grep -q 'ctdbd started (slots=2 active=2:' "${tmp}/ctdb-match.out" \
+        || { cat "${tmp}/ctdb-match.out" >&2; die "smoke: matching node-slot start lacked readback log"; }
+    # 3b) Tombstone file from a second switch: the `# ip` line is a
+    # deleted slot (real gen3 status shape), so slots=3/active=2 must
+    # start. The pre-tombstone gate died here and bricked the switch.
+    printf '# 10.89.200.19\n10.89.200.20\n10.89.200.21\n' >/etc/ctdb/nodes
+    if ! ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES='3 (including 1 deleted nodes)' FAKE_CTDB_SIZE=2 \
+        CTDB_GEN_ID="10.89.200.21" CTDB_GEN_DIR="${tmp}/ctdb-tombstone" \
+        CTDB_SELF_IP="10.89.200.21" start_ctdbd ) \
+        >"${tmp}/ctdb-tombstone.out" 2>&1; then
+        cat "${tmp}/ctdb-tombstone.out" >&2
+        die "smoke: start_ctdbd rejected tombstone node slots (second-switch shape)"
+    fi
+    grep -q 'ctdbd started (slots=3 active=2:' "${tmp}/ctdb-tombstone.out" \
+        || { cat "${tmp}/ctdb-tombstone.out" >&2; die "smoke: tombstone start lacked readback log"; }
+    # 3c) Live set smaller than the file's active lines is loud (a peer
+    # the file declares is missing from the daemon's view).
+    if ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES='3 (including 1 deleted nodes)' FAKE_CTDB_SIZE=1 \
+        CTDB_GEN_ID="10.89.200.21" CTDB_GEN_DIR="${tmp}/ctdb-partial" \
+        CTDB_SELF_IP="10.89.200.21" start_ctdbd ) \
+        >"${tmp}/ctdb-partial.out" 2>&1; then
+        die "smoke: start_ctdbd accepted a partial live set (Size < active lines)"
+    fi
+    grep -q 'active nodes.*differ from /etc/ctdb/nodes active lines' "${tmp}/ctdb-partial.out" \
+        || { cat "${tmp}/ctdb-partial.out" >&2; die "smoke: partial live set failed for the wrong reason"; }
+
+    # 4) Fence stops the periodic passdb sync loop and sets the fence flag.
+    fakebin="${tmp}/fake-fence-bin"
+    mkdir -p "${fakebin}" "${tmp}/ctdb-fence"
+    cat >"${fakebin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/fence-pkill.log"
+exit 0
+PKILL_EOF
+    chmod 0755 "${fakebin}/pkill"
+    # Thirteenth-review finding 4: the product stop-readback queries
+    # `pgrep -x <writer>`, so the fixture pgrep must answer for the
+    # SCOPE of this cell — exactly like 4h (empty pgrep) and 4i
+    # (standin oracle) already do. No in-scope writer exists here (the
+    # sync standin is a sleep, and the smoke's own production smbd is
+    # deliberately out of scope — the stubbed pkill must never touch
+    # it), so writer-name queries report absent while every other query
+    # delegates to the real pgrep. Without this scope the readback
+    # would (correctly, per F4) refuse the fence on the live
+    # production smbd and this cell could never pass.
+    _real_pgrep_4="$(command -v pgrep)"
+    [[ -n "${_real_pgrep_4}" ]] || die "smoke: no real pgrep for the scoped cell-4 fixture"
+    cat >"${fakebin}/pgrep" <<PGREP_EOF
+#!/usr/bin/env bash
+if [[ "\$1" == -x ]]; then
+  case "\${2:-}" in
+    smbd|smbpasswd|pdbedit|ldapsearch) exit 1 ;;
+  esac
+fi
+exec "${_real_pgrep_4}" "\$@"
+PGREP_EOF
+    chmod 0755 "${fakebin}/pgrep"
+    # The production smbd this fixture protects: it must still be alive
+    # after both fence runs below (4 and 4b).
+    _4_prod_smbd="$(pgrep -x smbd 2>/dev/null | head -n 1 || true)"
+    [[ -n "${_4_prod_smbd}" ]] || die "smoke: no production smbd to protect in cell 4"
+    sleep 60 &
+    syncpid=$!
+    printf '%s\n' "${syncpid}" >"${tmp}/ctdb-fence/sync-loop.pid"
+    ( PATH="${fakebin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-fence" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-fence/fenced" fence_local_samba_writes )
+    dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${syncpid}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${syncpid}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${dead}" == "1" ]] \
+        || die "smoke: fence did not terminate the periodic passdb sync loop"
+    wait "${syncpid}" 2>/dev/null || true
+    [[ -e "${tmp}/ctdb-fence/fenced" ]] \
+        || die "smoke: fence did not write the fence flag"
+    grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
+        || die "smoke: fence did not signal smbd"
+    kill -0 "${_4_prod_smbd}" 2>/dev/null \
+        || die "smoke: cell-4 fence signalled the smoke's own production smbd"
+    # 4b) Fence stops the whole sync process group INCLUDING timeout-wrapped
+    # writer children: production runs every passdb/LDAP writer under
+    # `timeout --foreground`, so the writers stay in the loop's group (a
+    # bare GNU timeout would move them to a new pgid where the group kill
+    # cannot reach them). The fixture reproduces the production topology
+    # exactly — loop (own pgid) running a foreground `timeout
+    # --foreground` writer — and then requires the topology proof (child
+    # shares the loop pgid; a bare-timeout child would not) plus the death
+    # of every member. Killing the parent PID alone would orphan the child
+    # and let it keep writing passdb after lock loss.
+    mkdir -p "${tmp}/ctdb-fence2"
+    set -m
+    ( timeout --foreground -k 5 300 sleep 300 ) &
+    _fence2_pgid=$!
+    set +m
+    printf '%s\n' "${_fence2_pgid}" >"${tmp}/ctdb-fence2/sync-loop.pid"
+    _fence2_child="$(pgrep -P "${_fence2_pgid}" 2>/dev/null | head -n 1 || true)"
+    [[ -n "${_fence2_child}" ]] \
+        || die "smoke: sync loop test topology produced no writer child"
+    # /proc/PID/stat field 5 is the process group: the writer child must
+    # share the loop's group (the --foreground form), otherwise the group
+    # kill below proves nothing about the production topology.
+    [[ "$(awk '{print $5}' "/proc/${_fence2_child}/stat" 2>/dev/null || true)" == "${_fence2_pgid}" ]] \
+        || die "smoke: writer child escaped to its own pgid (bare-timeout topology)"
+    ( PATH="${fakebin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-fence2" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced" fence_local_samba_writes )
+    for _p in "${_fence2_pgid}" "${_fence2_child}"; do
+        dead=0
+        for _try in $(seq 1 40); do
+            if [[ ! -e "/proc/${_p}" ]] \
+                || [[ "$(awk '{print $3}' "/proc/${_p}/stat" 2>/dev/null || true)" == "Z" ]]; then
+                dead=1
+                break
+            fi
+            sleep 0.1
+        done
+        [[ "${dead}" == "1" ]] \
+            || die "smoke: fence left a sync process-group member alive (${_p})"
+    done
+    wait "${_fence2_pgid}" 2>/dev/null || true
+    kill -0 "${_4_prod_smbd}" 2>/dev/null \
+        || die "smoke: cell-4b fence signalled the smoke's own production smbd"
+    # 4c) The startup gate refuses the first passdb write without a
+    # responsive cluster lock, and passes when ctdbd answers.
+    gatebin="${tmp}/fake-gate-bin"
+    mkdir -p "${gatebin}"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${gatebin}/pgrep"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/ctdb"
+    # Fixture-clock fast-forward: the gate's 60-iteration patience loop
+    # (production B1-restart tolerance, default unchanged) would burn 60s
+    # of wall time in every refusal test below (4d/4f/4g) and blow the
+    # smoke's 300s harness budget (exit 143). The loop still runs all 60
+    # iterations against the fake status — only the wall clock is
+    # collapsed — so the refusal verdict, loudness, and flag-kept
+    # assertions below prove the same path.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/sleep"
+    chmod 0755 "${gatebin}/pgrep" "${gatebin}/ctdb" "${gatebin}/sleep"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed without ctdbd"
+    grep -q "refusing to write without the cluster lock" <<<"${out}" \
+        || die "smoke: startup gate refusal was not loud: ${out}"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/pgrep"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${gatebin}/ctdb"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed with failing ctdb status"
+    grep -q "refusing to write without the cluster lock" <<<"${out}" \
+        || die "smoke: startup gate refusal was not loud: ${out}"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/ctdb"
+    PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
+        require_ctdb_lock_for_first_sync \
+        || die "smoke: startup gate refused a responsive cluster lock"
+    # 4d) A fence flag left by a previous lock-loss fence refuses startup:
+    # a fenced generation comes back only via a fresh switch, never by
+    # silently resuming writes on restart.
+    : >"${tmp}/ctdb-fence2/fenced-present"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-present" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed with a fence flag present"
+    grep -q "fresh switch" <<<"${out}" \
+        || die "smoke: startup gate fence refusal was not loud: ${out}"
+    # 4e) Ninth-review finding 2: a fence flag HAS a documented way back.
+    # When the cluster reads fully healthy, the gate clears the flag
+    # loudly (audit copy kept) and proceeds — same-IP restart,
+    # rollback-to-fenced-old, and same-IP retry all re-enter through
+    # this gate, so the clear condition decides every cell.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/pgrep"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:NORMAL\\nThe cluster is healthy\\n"\n' >"${gatebin}/ctdb"
+    : >"${tmp}/ctdb-fence2/fenced-clearable"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-clearable" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        || die "smoke: startup gate refused a fence flag under a fully-healthy cluster: ${out}"
+    grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${out}" \
+        || die "smoke: healthy-cluster fence clear was not loud: ${out}"
+    if [[ -e "${tmp}/ctdb-fence2/fenced-clearable" ]]; then
+        die "smoke: cleared fence flag must be retired"
+    fi
+    [[ -n "$(ls "${tmp}"/ctdb-fence2/fenced-clearable.cleared.* 2>/dev/null)" ]] \
+        || die "smoke: cleared fence flag must keep an audit copy"
+    # 4f) The same flag with an unhealthy cluster still refuses loudly
+    # and the flag is kept (no unconditional clear).
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\nSize:1\\nRecovery mode:NORMAL\\nNode:0:0.0.0.0:UNHEALTHY\\n"\n' >"${gatebin}/ctdb"
+    : >"${tmp}/ctdb-fence2/fenced-stays"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-stays" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed a fence flag under an unhealthy cluster"
+    grep -q "fresh switch" <<<"${out}" \
+        || die "smoke: unhealthy-cluster fence refusal was not loud: ${out}"
+    if [[ ! -e "${tmp}/ctdb-fence2/fenced-stays" ]]; then
+        die "smoke: refused fence flag must be kept (never cleared blind)"
+    fi
+    # 4g) Tenth-review finding 2: a cluster mid-merge (Recovery mode
+    # RECOVERY, both nodes answering OK) is NOT fully healthy — the
+    # flag stays and startup refuses loudly instead of clearing
+    # mid-recovery and running the first passdb sync too early.
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:RECOVERY\\nThe cluster is unhealthy\\n"\n' >"${gatebin}/ctdb"
+    : >"${tmp}/ctdb-fence2/fenced-recovering"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-recovering" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate cleared a fence flag during recovery"
+    grep -q "fresh switch" <<<"${out}" \
+        || die "smoke: recovery-time fence refusal was not loud: ${out}"
+    if [[ ! -e "${tmp}/ctdb-fence2/fenced-recovering" ]]; then
+        die "smoke: recovery-time refused fence flag must be kept (never cleared mid-merge)"
+    fi
+    # 4h) Tenth-review finding 5: the supervisor backstop fences the
+    # ctdbd-alive-but-degraded cell (smbd exits against a partitioned
+    # cluster outside a switch overlap), preserves a healthy smbd death
+    # without fencing (abort/rollback path), and never reports success
+    # after fencing even when smbd itself exited 0.
+    # DIAGNOSTIC-TRACE-OFF: gate-test trace window ends here.
+    set +x
+    supbin="${tmp}/fake-sup-bin"
+    mkdir -p "${supbin}"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
+    chmod 0755 "${supbin}/pgrep"
+    # The supervisor fence below must never signal the smoke's own
+    # production smbd: record the live smbd pid first, stub pkill in the
+    # fixture bin (calls are logged so the test still proves the fence
+    # engaged its smbd stop), and assert liveness afterwards.
+    _prod_smbd="$(pgrep -x smbd 2>/dev/null | head -n 1)"
+    [[ -n "${_prod_smbd}" ]] || die "smoke: no production smbd to protect before the supervisor fence test"
+    cat >"${supbin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
+exit 0
+PKILL_EOF
+    chmod 0755 "${supbin}/pkill"
+    (exit 0) &
+    _dead_smbd=$!
+    wait "${_dead_smbd}" 2>/dev/null || true
+    # UNHEALTHY, no overlap: fence, flag, loud non-zero (rc 0 is not success).
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 DISCONNECTED\\nSize:1\\nRecovery mode:NORMAL\\nThe cluster is unhealthy\\n"\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-unhealthy"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-unhealthy" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-unhealthy/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed a degraded-cluster smbd death"
+    grep -q "fencing local writes" <<<"${out}" \
+        || die "smoke: degraded-cluster fence was not loud: ${out}"
+    grep -q "refusing success terminal" <<<"${out}" \
+        || die "smoke: fenced exit must refuse success terminal: ${out}"
+    [[ -e "${tmp}/ctdb-sup-unhealthy/fenced" ]] \
+        || die "smoke: degraded-cluster smbd death must set the fence flag"
+    grep -q -- "smbd" "${tmp}/sup-pkill.log" \
+        || die "smoke: degraded-cluster fence never attempted its smbd stop"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: supervisor fence signalled the smoke's own production smbd"
+    # Healthy cluster: no fence, smbd rc propagates unchanged.
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:NORMAL\\nThe cluster is healthy\\n"\n' >"${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-healthy"
+    if PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-healthy" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-healthy/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 3 >"${tmp}/ctdb-sup-healthy.out" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    out="$(cat "${tmp}/ctdb-sup-healthy.out" 2>/dev/null || true)"
+    [[ "${rc}" == "3" ]] \
+        || die "smoke: healthy smbd death must propagate smbd rc (got ${rc}): ${out}"
+    [[ ! -e "${tmp}/ctdb-sup-healthy/fenced" ]] \
+        || die "smoke: healthy smbd death must not set the fence flag"
+    # ctdbd gone with smbd rc 0: fence and refuse success (fail-before:
+    # the old hook fenced but returned smbd rc 0, a silent success).
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${supbin}/pgrep"
+    mkdir -p "${tmp}/ctdb-sup-gone"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-gone" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-gone/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed a ctdbd-gone smbd death with rc 0"
+    [[ -e "${tmp}/ctdb-sup-gone/fenced" ]] \
+        || die "smoke: ctdbd-gone smbd death must set the fence flag"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: ctdbd-gone fence signalled the smoke's own production smbd"
+    # Eleventh-review finding 5: a status that cannot be READ (timeout /
+    # failure / empty output) and a RECOVERY-only status (no degraded
+    # word, merge still in flight) are both unproven lock states —
+    # smbd rc 0 must still fence, flag, and refuse success. Fail-before:
+    # the old grep-only condition fenced neither cell and returned
+    # smbd rc 0 as success.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
+    chmod 0755 "${supbin}/pgrep"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-nostatus"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nostatus" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nostatus/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed an unreadable-status smbd death with rc 0"
+    grep -q "ctdb status unreachable" <<<"${out}" \
+        || die "smoke: unreachable-status fence was not loud about its reason: ${out}"
+    grep -q "refusing success terminal" <<<"${out}" \
+        || die "smoke: unreachable-status fenced exit must refuse success terminal: ${out}"
+    [[ -e "${tmp}/ctdb-sup-nostatus/fenced" ]] \
+        || die "smoke: unreadable-status smbd death must set the fence flag"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-empty"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-empty" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-empty/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed an empty-status smbd death with rc 0"
+    grep -q "status unreadable" <<<"${out}" \
+        || die "smoke: empty-status fence was not loud about its reason: ${out}"
+    [[ -e "${tmp}/ctdb-sup-empty/fenced" ]] \
+        || die "smoke: empty-status smbd death must set the fence flag"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:RECOVERY\\n"\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-recovery"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-recovery" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-recovery/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed a RECOVERY-mode smbd death with rc 0"
+    grep -q "still merging" <<<"${out}" \
+        || die "smoke: RECOVERY-mode fence was not loud about its reason: ${out}"
+    grep -q "refusing success terminal" <<<"${out}" \
+        || die "smoke: RECOVERY-mode fenced exit must refuse success terminal: ${out}"
+    [[ -e "${tmp}/ctdb-sup-recovery/fenced" ]] \
+        || die "smoke: RECOVERY-mode smbd death must set the fence flag"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: finding-5 fence cells signalled the smoke's own production smbd"
+    # Switch overlap suppresses the UNHEALTHY fence (the join may read
+    # UNHEALTHY while settling): no flag, rc propagates.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 DISCONNECTED\\nSize:1\\nRecovery mode:NORMAL\\nThe cluster is unhealthy\\n"\n' >"${supbin}/ctdb"
+    _ovbase="${tmp}/ctdb-sup-overlap"
+    mkdir -p "${_ovbase}/ctdb" "${tmp}/ctdb-sup-ov"
+    printf '%s 10.89.200.20 10.89.200.21\n' "$(date +%s)" >"${_ovbase}/ctdb/switch_active"
+    if PATH="${supbin}:${PATH}" CTDB_BASE="${_ovbase}/ctdb" CTDB_GEN_ID=10.89.200.20 \
+        CTDB_GEN_DIR="${tmp}/ctdb-sup-ov" CTDB_FENCE_FLAG="${tmp}/ctdb-sup-ov/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 5 >"${tmp}/ctdb-sup-ov.out" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    out="$(cat "${tmp}/ctdb-sup-ov.out" 2>/dev/null || true)"
+    [[ "${rc}" == "5" ]] \
+        || die "smoke: overlap smbd death must propagate smbd rc (got ${rc}): ${out}"
+    [[ ! -e "${tmp}/ctdb-sup-ov/fenced" ]] \
+        || die "smoke: overlap smbd death must not set the fence flag"
+    # 4i) Tenth-review finding 5: a fence that cannot record itself is
+    # loud, never swallowed. A directory at the flag path fails the
+    # write, so fence_local_samba_writes must die instead of fencing
+    # silently (fail-before: the old `|| true` swallowed it).
+    mkdir -p "${tmp}/ctdb-sup-nodir/fenced"
+    # Eleventh-review finding 1: the loud exit must still leave the
+    # writers stopped, so run a sync-loop writer under the failing fence.
+    sleep 60 &
+    _4i_sync=$!
+    printf '%s\n' "${_4i_sync}" >"${tmp}/ctdb-sup-nodir/sync-loop.pid"
+    # Twelfth-review finding 2: 4i must also read back the smbd stop, not
+    # just the sync-writer stop. The fence's `pkill -x smbd` stays
+    # stub-shadowed (the production smbd must survive this cell), but the
+    # stub now resolves the exact name FOR REAL and delivers ONLY to a
+    # recorded standin pid — never to production. The standin is a copied
+    # sleep binary executed as `smbd`, so its comm really is `smbd`
+    # (read back from /proc/PID/comm before the fence): the logged
+    # `-x smbd` argv would match it under a real pkill too.
+    mkdir -p "${tmp}/smbd-standin"
+    cp "$(command -v sleep)" "${tmp}/smbd-standin/smbd"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4i_smbd=$!
+    [[ "$(cat "/proc/${_4i_smbd}/comm" 2>/dev/null || true)" == "smbd" ]] \
+        || die "smoke: smbd standin does not read back as comm=smbd"
+    printf '%s\n' "${_4i_smbd}" >"${tmp}/standin-smbd.pid"
+    _4i_real_pgrep="$(command -v pgrep)"
+    [[ -n "${_4i_real_pgrep}" ]] || die "smoke: no real pgrep for the scoped 4i pkill stub"
+    # Thirteenth-review finding 4 oracle: the product stop-readback
+    # queries pgrep -x <writer>. The fixture pgrep must answer truthfully
+    # from the recorded standin pids (kill -0 plus the zombie check on the
+    # real processes), never from host-namespace matches and never empty
+    # by default — otherwise the readback would pass vacuously on the
+    # success cell or miss a real survivor on the pkill-failure cell.
+    # (Unrecorded writer names report absent: none is ever started here.)
+    _4i_saved_pgrep="$(cat "${supbin}/pgrep")"
+    cat >"${supbin}/pgrep" <<PGREP_EOF
+#!/usr/bin/env bash
+# 4i oracle: report the recorded smbd standin iff it is really alive
+# (non-zombie). Mirrors real pgrep exit semantics: 0 with output,
+# 1 without. Inner $ are backslash-escaped: only ${tmp} expands at
+# generation time (outer scope); everything else belongs to the stub.
+_found=0
+if [[ "\$1" == -x && "\${2:-}" == smbd ]]; then
+    _o="\$(cat "${tmp}/standin-smbd.pid" 2>/dev/null || true)"
+    if [[ "\${_o}" =~ ^[0-9]+$ ]] && kill -0 "\${_o}" 2>/dev/null && [[ -e "/proc/\${_o}/stat" ]]; then
+        _r="\$(cat "/proc/\${_o}/stat" 2>/dev/null || true)"
+        _r="\${_r##*) }"
+        if [[ "\${_r%% *}" != "Z" && "\${_r%% *}" != "X" ]]; then
+            printf '%s\n' "\${_o}"
+            _found=1
+        fi
+    fi
+fi
+if (( _found )); then
+    exit 0
+else
+    exit 1
+fi
+PGREP_EOF
+    chmod 0755 "${supbin}/pgrep"
+    cat >"${supbin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
+# Scoped 4i delivery: resolve exact names with the REAL pgrep and signal
+# only the recorded standin pid. Production smbd (a different pid, and
+# its children) is never touched.
+_spid="\$(cat "${tmp}/standin-smbd.pid" 2>/dev/null || true)"
+if [[ "\${_spid}" =~ ^[0-9]+\$ && "\$*" == *"-x"* ]]; then
+  _nm=""; _sig="TERM"; _next=0
+  for _a in "\$@"; do
+    if (( _next )); then _nm="\${_a}"; _next=0
+    elif [[ "\${_a}" == "-x" ]]; then _next=1
+    elif [[ "\${_a}" =~ ^-[A-Z]+\$ ]]; then _sig="\${_a#-}"
+    fi
+  done
+  if [[ -n "\${_nm}" ]] && "${_4i_real_pgrep}" -x "\${_nm}" 2>/dev/null | grep -qx "\${_spid}"; then
+    kill "-\${_sig}" "\${_spid}" 2>/dev/null || true
+  fi
+fi
+exit 0
+PKILL_EOF
+    chmod 0755 "${supbin}/pkill"
+    _4i_pkills_before="$(wc -l <"${tmp}/sup-pkill.log")"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nodir" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nodir/fenced" \
+        fence_local_samba_writes 2>&1)" \
+        && die "smoke: fence passed with an unwritable flag path"
+    grep -q "cannot write the fence flag" <<<"${out}" \
+        || die "smoke: unwritable-flag fence failure was not loud: ${out}"
+    _4i_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4i_sync}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4i_sync}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4i_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4i_dead}" == "1" ]] \
+        || die "smoke: unwritable-flag fence died loud but left the sync writer running"
+    wait "${_4i_sync}" 2>/dev/null || true
+    # The smbd standin must be dead too — read back from /proc, not from
+    # the stub log. The fence's exact-name stop for THIS cell is proven
+    # by the new stub-log lines (not the earlier 4h entries).
+    _4i_smbd_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4i_smbd}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4i_smbd}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4i_smbd_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4i_smbd_dead}" == "1" ]] \
+        || die "smoke: unwritable-flag fence died loud but left the smbd standin running"
+    grep -q -- "-x smbd" < <(sed -n "$((_4i_pkills_before + 1)),\$p" "${tmp}/sup-pkill.log") \
+        || die "smoke: 4i fence never issued its exact-name smbd stop"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: 4i fence signalled the smoke's own production smbd"
+    [[ ! -f "${tmp}/ctdb-sup-nodir/fenced" ]] \
+        || die "smoke: unwritable-flag fence must not record a flag"
+    wait "${_4i_smbd}" 2>/dev/null || true
+    # Thirteenth-review finding 4, mkdir-failure cell: the generation dir
+    # itself is unusable (a file blocks it), so no pid file can exist —
+    # but the dir-independent smbd stop must still run before the loud
+    # mkdir death. Fail-before: the old order died at mkdir before any
+    # stop. The sync standin is deliberately absent here: without a pid
+    # record the fence cannot address a plain sleep, and the writer-name
+    # kills must never match arbitrary sleeps (documented limit: the
+    # readback polices recorded pids and writer names only).
+    : >"${tmp}/ctdb-sup-nomkdir"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4i_smbd_b=$!
+    printf '%s\n' "${_4i_smbd_b}" >"${tmp}/standin-smbd.pid"
+    _4i_pkills_before_b="$(wc -l <"${tmp}/sup-pkill.log")"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nomkdir" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nomkdir/fenced" \
+        fence_local_samba_writes 2>&1)" \
+        && die "smoke: fence passed with an unusable generation dir"
+    grep -q "cannot create its generation dir" <<<"${out}" \
+        || die "smoke: mkdir-failure fence death was not loud: ${out}"
+    _4i_smbd_b_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4i_smbd_b}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4i_smbd_b}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4i_smbd_b_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4i_smbd_b_dead}" == "1" ]] \
+        || die "smoke: mkdir-failure fence died loud but never stopped smbd (stops must precede the mkdir gate)"
+    grep -q -- "-x smbd" < <(sed -n "$((_4i_pkills_before_b + 1)),\$p" "${tmp}/sup-pkill.log") \
+        || die "smoke: mkdir-failure fence never issued its exact-name smbd stop"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: mkdir-failure fence signalled the smoke's own production smbd"
+    wait "${_4i_smbd_b}" 2>/dev/null || true
+    # Thirteenth-review finding 4, pkill-failure cell: the writer stop
+    # itself fails (pkill delivers nothing), so the readback must catch
+    # the surviving smbd standin and die loud WITHOUT the flag.
+    # Fail-before: the old code swallowed pkill failures with || true,
+    # wrote the flag, and reported fenced success while smbd kept
+    # serving writes after lock loss.
+    _4i_saved_pkill="$(cat "${supbin}/pkill")"
+    cat >"${supbin}/pkill" <<PKILL_FAIL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
+exit 1
+PKILL_FAIL_EOF
+    chmod 0755 "${supbin}/pkill"
+    mkdir -p "${tmp}/ctdb-sup-pkillfail"
+    sleep 60 &
+    _4i_sync_c=$!
+    printf '%s\n' "${_4i_sync_c}" >"${tmp}/ctdb-sup-pkillfail/sync-loop.pid"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4i_smbd_c=$!
+    printf '%s\n' "${_4i_smbd_c}" >"${tmp}/standin-smbd.pid"
+    _4i_pkills_before_c="$(wc -l <"${tmp}/sup-pkill.log")"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-pkillfail" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-pkillfail/fenced" \
+        fence_local_samba_writes 2>&1)" \
+        && die "smoke: fence passed while pkill delivered nothing (smbd survives)"
+    grep -q "could not stop writers" <<<"${out}" \
+        || die "smoke: pkill-failure fence death was not loud: ${out}"
+    grep -q "smbd" <<<"${out}" \
+        || die "smoke: pkill-failure fence death must name the surviving smbd: ${out}"
+    [[ ! -e "${tmp}/ctdb-sup-pkillfail/fenced" ]] \
+        || die "smoke: pkill-failure fence must not record a flag while writers survive"
+    grep -q -- "-x smbd" < <(sed -n "$((_4i_pkills_before_c + 1)),\$p" "${tmp}/sup-pkill.log") \
+        || die "smoke: pkill-failure fence never attempted its exact-name smbd stop"
+    if [[ ! -e "/proc/${_4i_smbd_c}" ]] \
+        || [[ "$(awk '{print $3}' "/proc/${_4i_smbd_c}/stat" 2>/dev/null || true)" == "Z" ]]; then
+        die "smoke: pkill-failure standin died on its own; the cell proves nothing (the standin must survive to trip the readback)"
+    fi
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: pkill-failure fence signalled the smoke's own production smbd"
+    # Reap the survivors the failing fence could not stop, then restore
+    # the working pkill stub and the pre-4i pgrep for the cells below.
+    kill -KILL "${_4i_sync_c}" "${_4i_smbd_c}" 2>/dev/null || true
+    wait "${_4i_sync_c}" "${_4i_smbd_c}" 2>/dev/null || true
+    printf '%s' "${_4i_saved_pkill}" >"${supbin}/pkill"
+    chmod 0755 "${supbin}/pkill"
+    printf '%s' "${_4i_saved_pgrep}" >"${supbin}/pgrep"
+    chmod 0755 "${supbin}/pgrep"
+    # 4j) Fourteenth-review finding 2: a dead lock-loss monitor ends
+    # serving. The entrypoint supervises BOTH the smbd child and the
+    # monitor: when the monitor dies first, the supervision fences the
+    # writers, stops serving, and returns loud — never success.
+    # Acceptance shape (fifteenth review): the monitor IS the real
+    # fence with a FAILING pkill injected, so the smbd standin survives
+    # the fence readback and the monitor dies loud without the flag —
+    # the exact monitor-path pkill-failure death of the finding. The
+    # supervision must still end loud (serving stopped, never success)
+    # instead of writing with no fence and no flag. Fail-before: the
+    # old entrypoint only waited on the smbd child, so a dead monitor
+    # left smbd and the sync loop writing with no fence and no flag —
+    # and this cell fails there because the rc/loud-declaration asserts
+    # below never hold.
+    mkdir -p "${tmp}/ctdb-sup-mondead"
+    sleep 60 &
+    _4j_sync=$!
+    printf '%s\n' "${_4j_sync}" >"${tmp}/ctdb-sup-mondead/sync-loop.pid"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4j_smbd=$!
+    printf '%s\n' "${_4j_smbd}" >"${tmp}/mon-standin-smbd.pid"
+    [[ "$(cat "/proc/${_4j_smbd}/comm" 2>/dev/null || true)" == "smbd" ]] \
+        || die "smoke: 4j smbd standin does not read back as comm=smbd"
+    monbin="${tmp}/fake-mon-bin"
+    mkdir -p "${monbin}"
+    cat >"${monbin}/pgrep" <<PGREP_EOF
+#!/usr/bin/env bash
+_found=0
+if [[ "\$1" == -x && "\${2:-}" == smbd ]]; then
+    _o="\$(cat "${tmp}/mon-standin-smbd.pid" 2>/dev/null || true)"
+    if [[ "\${_o}" =~ ^[0-9]+$ ]] && kill -0 "\${_o}" 2>/dev/null && [[ -e "/proc/\${_o}/stat" ]]; then
+        _r="\$(cat "/proc/\${_o}/stat" 2>/dev/null || true)"
+        _r="\${_r##*) }"
+        if [[ "\${_r%% *}" != "Z" && "\${_r%% *}" != "X" ]]; then
+            printf '%s\n' "\${_o}"
+            _found=1
+        fi
+    fi
+fi
+if (( _found )); then
+    exit 0
+else
+    exit 1
+fi
+PGREP_EOF
+    chmod 0755 "${monbin}/pgrep"
+    # The monitor runs the REAL fence with a failing pkill injected via
+    # monbin (its pkill logs and exits 1, so nothing can die by name).
+    # The smbd standin survives the fence readback, so the monitor dies
+    # loud without the flag; serving (sync plus smbd standins) is still
+    # up when supervision starts — exactly the unwatched-monitor cell.
+    cat >"${monbin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/mon-pkill.log"
+exit 1
+PKILL_EOF
+    chmod 0755 "${monbin}/pkill"
+    ( PATH="${monbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-mondead" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-mondead/fenced" \
+        fence_local_samba_writes ) >"${tmp}/mon-fence.log" 2>&1 &
+    _4j_mon=$!
+    _4j_rc=0
+    : >"${tmp}/mon-pkill.log"
+    PATH="${monbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-mondead" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-mondead/fenced" \
+        supervise_serving_with_fence "${_4j_smbd}" "${_4j_mon}" \
+        >"${tmp}/mon-out.log" 2>&1 || _4j_rc=$?
+    [[ "${_4j_rc}" == "1" ]] \
+        || die "smoke: monitor-death supervision reported success (rc=${_4j_rc}); serving must end loud"
+    grep -q "lock-loss monitor exited" "${tmp}/mon-out.log" \
+        || die "smoke: monitor-death supervision was not loud about the monitor"
+    grep -q "fence could not stop writers" "${tmp}/mon-fence.log" \
+        || die "smoke: monitor-path fence never proved the pkill failure (no survivor readback)"
+    grep -q "survivors:.*smbd" "${tmp}/mon-fence.log" \
+        || die "smoke: monitor-path fence did not name the surviving smbd writer"
+    [[ ! -e "${tmp}/ctdb-sup-mondead/fenced" ]] \
+        || die "smoke: monitor-path fence recorded fenced success with a live writer (split-brain cell)"
+    grep -q "fence failed after lock-loss monitor death" "${tmp}/mon-out.log" \
+        || die "smoke: supervision hid the fence failure instead of ending loud about it"
+    grep -q "serving stopped after lock-loss monitor death" "${tmp}/mon-out.log" \
+        || die "smoke: monitor-death supervision never declared the serving stop"
+    _4j_sync_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4j_sync}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4j_sync}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4j_sync_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4j_sync_dead}" == "1" ]] \
+        || die "smoke: monitor-death supervision left the sync writer running (unfenced writes)"
+    _4j_smbd_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4j_smbd}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4j_smbd}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4j_smbd_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4j_smbd_dead}" == "1" ]] \
+        || die "smoke: monitor-death supervision left smbd serving (unfenced writes)"
+    grep -q -- "-x smbd" "${tmp}/mon-pkill.log" \
+        || die "smoke: monitor-path fence never attempted its exact-name smbd stop (injection unverified)"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: monitor-death supervision signalled the smoke's own production smbd"
+    wait "${_4j_sync}" "${_4j_smbd}" "${_4j_mon}" 2>/dev/null || true
+    # The other branch: smbd dies first while the monitor lives. The
+    # supervision must reap smbd, report its rc via _SUP_SMBD_RC, and
+    # return success WITHOUT fencing (no flag) so the caller takes the
+    # smbd supervisor path.
+    mkdir -p "${tmp}/ctdb-sup-smbddied"
+    ( sleep 0.2; exit 7 ) &
+    _4j_smbd2=$!
+    sleep 60 &
+    _4j_mon2=$!
+    _4j_rc2=0
+    _SUP_SMBD_RC=0
+    PATH="${monbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-smbddied" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-smbddied/fenced" \
+        supervise_serving_with_fence "${_4j_smbd2}" "${_4j_mon2}" \
+        >"${tmp}/mon-out2.log" 2>&1 || _4j_rc2=$?
+    [[ "${_4j_rc2}" == "0" ]] \
+        || die "smoke: smbd-first supervision must return success for the supervisor path (rc=${_4j_rc2})"
+    [[ "${_SUP_SMBD_RC}" == "7" ]] \
+        || die "smoke: smbd-first supervision lost the smbd rc (want 7, got ${_SUP_SMBD_RC})"
+    [[ ! -e "${tmp}/ctdb-sup-smbddied/fenced" ]] \
+        || die "smoke: smbd-first supervision must not fence a live monitor's cluster"
+    kill -KILL "${_4j_mon2}" 2>/dev/null || true
+    wait "${_4j_smbd2}" "${_4j_mon2}" 2>/dev/null || true
+    # 5) Switch-overlap marker suppresses the fence only while fresh AND
+    # bound to this generation: missing/stale/unrelated markers fence as
+    # before, so a crashed switch cannot suppress fencing forever or for
+    # an unrelated generation.
+    base="${tmp}/ctdb-overlap"
+    mkdir -p "${base}/ctdb"
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: overlap without marker must not suppress the fence"
+    fi
+    printf '%s 10.89.0.21 10.89.0.22\n' "$(date +%s)" >"${base}/ctdb/switch_active"
+    if ! CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker bound to this generation must suppress the fence"
+    fi
+    if ! CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.21 ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker bound to the sibling generation must suppress the fence"
+    fi
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.99 ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker for unrelated generations must not suppress this generation's fence"
+    fi
+    printf '%s 10.89.0.21 10.89.0.22\n' "$(date -d '30 minutes ago' +%s)" >"${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: stale overlap marker must not suppress the fence"
+    fi
+    printf 'not-a-switch\n' >"${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: garbage overlap marker must not suppress the fence"
+    fi
+    date +%s >"${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: unbound (bare timestamp) overlap marker must not suppress the fence"
+    fi
+    log "smoke: CTDB PNN order/state separation/node-count/fence/overlap fixture OK"
+
+    for _f in ctdb.conf nodes ctdb.tunables; do
+        if [[ -e "${orig}/${_f}" ]]; then
+            cp -a "${orig}/${_f}" "/etc/ctdb/${_f}"
+        else
+            rm -f "/etc/ctdb/${_f}"
+        fi
+    done
+}
+
 smoke() {
     # Consume-only smoke (review3 item-3, review4 item-3): the production
     # distribution path is KDC export -> shared keytab_host_dir ->
@@ -801,7 +2417,14 @@ smoke() {
     local tmp realm fqdn pass
     tmp="$(mktemp -d)"
     trap 'if [[ "${DXP4800_SMOKE_KEEP:-0}" != "1" && -n "${tmp:-}" ]]; then rm -rf "${tmp}"; fi; smoke_cleanup' EXIT
+    # Loud-TERM discriminator (CI exit-143 diagnosis): PID 1 dying of an
+    # external SIGTERM and `set -e` propagating a TERM'd child's 143 look
+    # identical from the outside. This trap fires only when the smoke
+    # shell itself is signalled, so its presence/absence in the log tells
+    # which of the two killed the container.
+    trap 'log "FATAL: smoke shell received SIGTERM (external kill of the container, not a script error)"; ps -ef >&2 || true; jobs -l >&2 || true; exit 143' TERM
     smoke_cleanup
+
     # Test identity comes from LDAP (the pod smoke ldapadds the users;
     # passwords ride SMOKE_PASS/SMOKE_PASS2). A manual run wires an
     # external LDAP the same way (reader bind + CA).
@@ -833,7 +2456,7 @@ smoke() {
         || { printf '%s\n' "${keytab_list}" >&2; ls -l "${KEYTAB}" "$(dirname "${KEYTAB}")" >&2; die "smoke: distributed keytab lacks cifs/${fqdn} (KDC export did not arrive via the mount)"; }
     export realm domain="${domain:-SMOKE}" server_fqdn="${fqdn}" ntlm_auth="${ntlm_auth:-disabled}"
     export suffix="${suffix:-dc=smoke,dc=test}" public_group="${public_group:-smoke}" tm_user="${tm_user:-smokeuser}"
-    export ldap_sync_interval="${ldap_sync_interval:-10}" ca_host_dir="${ca_host_dir:-/mnt/tank/appdata/ldap-ca}"
+    export ldap_sync_interval="${ldap_sync_interval:-10}"
     export private_guest_path="${private_guest_path:-/srv/smoke-private}"
     # Share for the throwaway session (same shape as production, but under
     # the smoke port and tmp secrets file).
@@ -861,22 +2484,41 @@ smoke() {
     # volume is empty (no private dir), unlike the image layer's
     # package-created /var/lib/samba/private. Assert the smoke really
     # starts from an empty state; startup must create private/passdb.
-    [[ ! -e "${STATE_DIR}/private" && ! -e "${STATE_DIR}/passdb.tdb" ]] \
-        || die "smoke: STATE_DIR is not empty (fresh-state regression requires an empty state volume with no private dir/passdb)"
+    # The real-image three-point switch leg sets REUSE_STATE=1 to prove
+    # the next generation starts on the retained production state volume
+    # (existing passdb) instead of silently returning to image defaults.
+    local reuse_state="${DXP4800_SAMBA_SMOKE_REUSE_STATE:-0}"
+    if [[ "${reuse_state}" == "1" ]]; then
+        passdb_pre="$(find "${STATE_DIR}" -type f -name 'passdb.tdb*' -size +0c 2>/dev/null | head -n 1 || true)"
+        [[ -n "${passdb_pre}" ]] \
+            || die "smoke: REUSE_STATE=1 requires an existing non-empty passdb.tdb in ${STATE_DIR}"
+    else
+        [[ ! -e "${STATE_DIR}/private" && ! -e "${STATE_DIR}/passdb.tdb" ]] \
+            || die "smoke: STATE_DIR is not empty (fresh-state regression requires an empty state volume with no private dir/passdb)"
+    fi
     # Start Samba through the run_member正経路 (backgrounded subshell; it
     # execs smbd). A duplicated inline startup would hide entrypoint drift.
     ( run_member ) >"${tmp}/smbd.log" 2>&1 &
     local smbd_pid=$!
     local ok=0
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 60); do
         if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
         kill -0 "${smbd_pid}" 2>/dev/null || break
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
-    [[ -s "${STATE_DIR}/private/passdb.tdb" ]] \
-        || { cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create STATE_DIR/private/passdb.tdb"; }
-    log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    # With clustering = yes Samba's persistent databases live in the
+    # CTDB persistent directory (inside the state volume); accept either
+    # the clustered location or the legacy private dir, but it must be a
+    # non-empty file inside STATE_DIR.
+    passdb_file="$(find "${STATE_DIR}" -type f -name 'passdb.tdb*' -size +0c 2>/dev/null | head -n 1 || true)"
+    [[ -n "${passdb_file}" ]] \
+        || { ls -laR "${STATE_DIR}" >&2 || true; cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create a non-empty passdb.tdb in STATE_DIR"; }
+    if [[ "${reuse_state}" == "1" ]]; then
+        log "smoke: existing-state startup retained private/passdb and bound SMB"
+    else
+        log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    fi
     _conf_ca="$(awk '$1 == "TLS_CACERT" {print $2}' "${STATE_DIR}/ldap.conf")"
     [[ -n "${_conf_ca}" && "${_conf_ca}" != "${CA_FILE}" && -s "${_conf_ca}" ]] \
         || die "smoke: TLS_CACERT does not point at the temporary trust bundle (${_conf_ca:-empty})"
@@ -914,9 +2556,31 @@ smoke() {
     fi
     log "smoke: host!=guest Private paths separated (guest path mounted; host path untouched in container)"
     # Review6 item-2: good-conf read-back of what smbd actually serves.
-    _good_eff_keytab="$(testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _good_eff_keytab="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
         || die "smoke: good conf effective keytab is '${_good_eff_keytab}' (want ${KEYTAB})"
+    # Review9 item-1: node-local IPC dirs must resolve per-generation.
+    local _eff_lock _eff_ncalrpc _eff_cache _eff_pid
+    _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_pid="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "pid directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_eff_lock}" == "/run/samba/lock" ]] \
+        || die "smoke: effective lock directory is '${_eff_lock}' (want /run/samba/lock)"
+    [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
+        || die "smoke: effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc)"
+    [[ "${_eff_cache}" == "/run/samba/cache" ]] \
+        || die "smoke: effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
+    # run_member boots in a background subshell, so the CTDB generation
+    # variables it derives are not visible in this shell. Mirror the
+    # production derivation exactly (same commands, same defaults) to
+    # compute the expected per-generation pid dir for the readback.
+    _smoke_self_ip="${DXP4800_CTDB_SELF_IP:-$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)}"
+    _smoke_gen_id="${DXP4800_CTDB_GEN_ID:-${_smoke_self_ip}}"
+    [[ -n "${_smoke_gen_id}" ]] \
+        || die "smoke: cannot determine the CTDB generation id for the pid readback"
+    [[ "${_eff_pid}" == "${STATE_DIR}/ctdb/nodes/${_smoke_gen_id}/pid" ]] \
+        || die "smoke: effective pid directory is '${_eff_pid}' (want ${STATE_DIR}/ctdb/nodes/${_smoke_gen_id}/pid)"
     # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
     # starts root-owned but the share must be writable by smokeuser.
     # Production shares live on operator-owned mounts; here the port bind
@@ -926,7 +2590,7 @@ smoke() {
 
     local ok=0
     for _ in $(seq 1 30); do
-        if printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1; then
+        if printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1; then
             ok=1
             break
         fi
@@ -936,15 +2600,24 @@ smoke() {
     tgt_list="$(klist)"
     grep -q "krbtgt/${realm}@${realm}" <<<"${tgt_list}" || die "smoke: no TGT after kinit"
 
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb.out" 2>&1 \
         || { cat "${tmp}/smb.out" >&2; die "smoke: Kerberos SMB session failed"; }
     printf 'smoke-share-probe\n' >"${tmp}/probe"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" \
         -c "put ${tmp}/probe probe.txt; get probe.txt ${tmp}/probe.out" >"${tmp}/smb-rw.out" 2>&1 \
         || { cat "${tmp}/smb-rw.out" >&2; die "smoke: Kerberos share write/read failed"; }
     cmp -s "${tmp}/probe" "${tmp}/probe.out" || die "smoke: share read-back differs"
+    # Explicit three-point authentication E2E on real built images:
+    # 1) LDAP ldaps reader bind (demand-verified CA/chain), 2) kinit TGT
+    # above, 3) Kerberos SMB login/write/read above.
+    if ! ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+        timeout -k 5 20 ldapwhoami -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+        -H "${LDAP_URI}" ) >/dev/null 2>&1; then
+        die "smoke: ldaps reader bind failed (auth three-point point 1)"
+    fi
+    log "smoke: auth three-point E2E OK (ldaps bind + kinit TGT + Kerberos SMB login/write/read)"
 
-    if smbclient -p "${SMB_PORT}" -s "${SMB_CONF}" -U "SMOKE\\smokeuser%${pass}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/ntlm.out" 2>&1; then
+    if timeout -k 5 20 smbclient -p "${SMB_PORT}" -s "${SMB_CONF}" -U "SMOKE\\smokeuser%${pass}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/ntlm.out" 2>&1; then
         die "smoke: NTLM session SUCCEEDED although ntlm auth = disabled"
     fi
     grep -q 'NT_STATUS_NTLM_BLOCKED' "${tmp}/ntlm.out" \
@@ -952,7 +2625,7 @@ smoke() {
 
     # Guest negative: map to guest = Never + guest ok = no on every
     # share. An unauthenticated session must fail, never map to guest.
-    if smbclient -N -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/guest.out" 2>&1; then
+    if timeout -k 5 20 smbclient -N -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/guest.out" 2>&1; then
         die "smoke: guest session SUCCEEDED although guests are denied"
     fi
     guest_out="$(cat "${tmp}/guest.out" 2>/dev/null || true)"
@@ -985,24 +2658,24 @@ smoke() {
     done
     log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership on the guest mount"
     printf 'private-probe\n' >"${tmp}/pprobe"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" \
         -c "put ${tmp}/pprobe probe.txt" >"${tmp}/priv-put.out" 2>&1 \
         || { cat "${tmp}/priv-put.out" >&2; die "smoke: Private write as smokeuser failed"; }
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: Private ls as smokeuser failed"; }
     grep -q "probe.txt" "${tmp}/priv-ls1.out" \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: %U did not resolve to smokeuser's dir"; }
     log "smoke: Private %U resolves for smokeuser"
     ok=0
     for _ in $(seq 1 30); do
-        if printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+        if printf '%s\n' "${SMOKE_PASS2}" | kinit_t "smokeuser2@${realm}" >/dev/null 2>&1; then
             ok=1
             break
         fi
         sleep 1
     done
     (( ok == 1 )) || die "smoke: kinit failed for smokeuser2"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
         || { cat "${tmp}/priv-ls2.out" >&2; die "smoke: Private ls as smokeuser2 failed"; }
     if grep -q "probe.txt" "${tmp}/priv-ls2.out"; then
         cat "${tmp}/priv-ls2.out" >&2
@@ -1054,7 +2727,17 @@ smoke() {
 printf 'smoke-injected smbpasswd failure reason\n' >&2
 exit 1
 EOF
-    chmod 755 "${tmp}/failbin-smbpasswd/smbpasswd"
+    # With clustering=yes the passdb is shared via CTDB, so the throwaway
+    # state dir still sees the good instance's users; present an empty
+    # listing here so the reconciliation path reaches smbpasswd -a.
+    cat >"${tmp}/failbin-smbpasswd/pdbedit" <<'EOF'
+#!/bin/sh
+case " $* " in
+    *" -L "*) exit 0 ;;
+esac
+exit 1
+EOF
+    chmod 755 "${tmp}/failbin-smbpasswd/smbpasswd" "${tmp}/failbin-smbpasswd/pdbedit"
     if ( PATH="${tmp}/failbin-smbpasswd:${PATH}" \
             STATE_DIR="${tmp}/failstate-smbpasswd" \
             DXP4800_SAMBA_STATE_DIR="${tmp}/failstate-smbpasswd" \
@@ -1124,7 +2807,7 @@ EOF
         || die "smoke: bad conf does not isolate the state directory"
     grep -q "ncalrpc dir = ${BAD_STATE}/ncalrpc" "${BAD_CONF}" \
         || die "smoke: bad conf does not isolate the ncalrpc directory"
-    testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
+    timeout -k 5 10 testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
         || die "smoke: bad conf failed testparm"
     # Counterfactual anchor: the wrong-service keytab must NOT carry the
     # good cifs/fqdn (otherwise the NT_STATUS failure below could come
@@ -1136,6 +2819,20 @@ EOF
         die "smoke: wrong-service keytab unexpectedly carries cifs/${fqdn} (counterfactual broken: regressing to the good keytab would not change the outcome)"
     fi
     log "smoke: counterfactual anchored (bad keytab lacks cifs/${fqdn}; good keytab carries it)"
+    bad_smbd_pid=""
+    bad_cleanup() {
+        # SIGKILL only: a graceful smbd shutdown can signal its whole
+        # process group (the smoke shares it), which would kill the
+        # smoke shell itself.
+        if [[ -n "${bad_smbd_pid}" ]]; then
+            kill -KILL "${bad_smbd_pid}" 2>/dev/null || true
+        fi
+        kill -KILL "${bad_pid}" 2>/dev/null || true
+        wait "${bad_pid}" 2>/dev/null || true
+        while IFS= read -r _pidf; do
+            [[ -n "${_pidf}" ]] && kill -KILL "$(cat "${_pidf}")" 2>/dev/null || true
+        done < <(find "${BAD_STATE}" -name sync-loop.pid -type f 2>/dev/null)
+    }
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
         STATE_DIR="${BAD_STATE}" DXP4800_SAMBA_STATE_DIR="${BAD_STATE}" \
         KEYTAB="${BAD_KEYTAB}" DXP4800_SAMBA_KEYTAB="${BAD_KEYTAB}" \
@@ -1149,14 +2846,22 @@ EOF
         sleep 1
     done
     if [[ "${bad_bound}" == "1" ]]; then
-        # Prove the bad conf actually reached smbd (not the good default).
-        # Capture-then-grep, never `producer | grep -q` (SC2337).
-        _bad_cmdline="$(tr '\0' ' ' <"/proc/${bad_pid}/cmdline" 2>/dev/null || true)"
-        if grep -qF -- "-s ${BAD_CONF}" <<<"${_bad_cmdline}"; then
+        # run_member supervises smbd now (no exec), so prove the actual
+        # bad smbd child carries -s BAD_CONF, not the supervising shell.
+        for _proc in /proc/[0-9]*; do
+            _pid="${_proc##*/}"
+            _cmdline="$(tr '\0' ' ' <"${_proc}/cmdline" 2>/dev/null || true)"
+            if grep -qF -- "smbd" <<<"${_cmdline}" \
+                && grep -qF -- "-s ${BAD_CONF}" <<<"${_cmdline}"; then
+                bad_smbd_pid="${_pid}"
+                break
+            fi
+        done
+        _bad_cmdline="$(tr '\0' ' ' <"/proc/${bad_smbd_pid:-none}/cmdline" 2>/dev/null || true)"
+        if [[ -n "${bad_smbd_pid}" ]] && grep -qF -- "-s ${BAD_CONF}" <<<"${_bad_cmdline}"; then
             log "smoke: bad smbd runs with -s ${BAD_CONF} (conf path proven)"
         else
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: bad smbd cmdline lacks '-s ${BAD_CONF}' (bad conf never reached smbd)"
         fi
         # Review7 item-5: effective read-back AFTER startup (not just the
@@ -1164,29 +2869,26 @@ EOF
         # serve the wrong-service keytab on the throwaway port. A sed that
         # silently missed would still pass a byte grep on a continuation
         # line, and a pre-start read-back would not prove the live server.
-        _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        _bad_eff_keytab="$(timeout -k 5 10 testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
         [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
-            || { kill -KILL "${bad_pid}" 2>/dev/null || true; wait "${bad_pid}" 2>/dev/null || true; die "smoke: live bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"; }
-        _bad_eff_port="$(testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+            || { bad_cleanup; die "smoke: live bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"; }
+        _bad_eff_port="$(timeout -k 5 10 testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
         [[ "${_bad_eff_port}" == "${BAD_PORT}" ]] \
-            || { kill -KILL "${bad_pid}" 2>/dev/null || true; wait "${bad_pid}" 2>/dev/null || true; die "smoke: live bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"; }
+            || { bad_cleanup; die "smoke: live bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"; }
         log "smoke: bad conf effective settings read back from the running instance"
         # Bound despite the wrong keytab: the session itself must fail
         # with Kerberos auth evidence (never any transport failure).
-        if smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+        if timeout -k 5 20 smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
+            bad_cleanup
             die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (must fail authentication)"
         fi
         bad_out="$(cat "${tmp}/badkt.out" 2>/dev/null || true)"
         if ! grep -qE 'NT_STATUS_(LOGON_FAILURE|ACCESS_DENIED|WRONG_PASSWORD|NO_SUCH_USER|UNSUCCESSFUL|NETWORK_SESSION_EXPIRED|NOT_SUPPORTED|INVALID_PARAMETER|ACCOUNT_(DISABLED|LOCKED_OUT|EXPIRED))' <<<"${bad_out}"; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: wrong-service smbclient failed without Kerberos auth evidence (want NT_STATUS auth failure, got: ${bad_out:0:300})"
         fi
         if grep -qiE 'NT_STATUS_(CONNECTION_REFUSED|CONNECTION_RESET|HOST_UNREACHABLE|NETWORK_UNREACHABLE|IO_TIMEOUT|TIMEDOUT)' <<<"${bad_out}"; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: wrong-service smbclient hit a transport error, not an auth refusal (got: ${bad_out:0:300})"
         fi
         bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
@@ -1195,23 +2897,15 @@ EOF
         # word, and never the broad `auth|logon|session setup` which would
         # also match unrelated authentication chatter).
         if ! grep -qiE 'NT_STATUS|kerberos|krb5|keytab|spnego|KDC|cifs/' <<<"${bad_log}"; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: bad smbd log carries no server-side auth-failure evidence"
         fi
         log "smoke: wrong-service keytab fails Kerberos authentication (NT_STATUS + server log proven, not listed)"
-        kill -KILL "${bad_pid}" 2>/dev/null || true
-        wait "${bad_pid}" 2>/dev/null || true
-        # Reap the orphaned bad sync loop (it outlives its exec'd smbd
-        # and would otherwise keep rewriting Unix state every interval).
-        if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
-            kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
-        fi
+        bad_cleanup
     else
         # Never bound: refusal (exited non-zero with log evidence) or hang.
         if kill -0 "${bad_pid}" 2>/dev/null; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: wrong-service smbd hung (bound nothing, exited nothing)"
         fi
         bad_rc=0; wait "${bad_pid}" 2>/dev/null || bad_rc=$?
@@ -1228,14 +2922,14 @@ EOF
         # The dead instance was started with this conf: read back what it
         # effectively served (post-startup read-back, same gate as the
         # bound branch).
-        _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        _bad_eff_keytab="$(timeout -k 5 10 testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
         [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
             || die "smoke: dead bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"
         log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, keytab/auth log evidence proven)"
     fi
     # Restore proof: the untouched good run_member instance still
     # authenticates after the wrong-service failure.
-    if ! smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1; then
+    if ! timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1; then
         cat "${tmp}/smb-restored.out" >&2
         echo "--- good smbd log tail (restore diagnosis) ---" >&2
         tail -30 "${tmp}/smbd.log" 2>/dev/null >&2 || true
@@ -1290,9 +2984,9 @@ EOF
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: periodic sync did not recover after the LDAP outage returned"
     fi
-    printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1 \
+    printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser failed after LDAP recovered"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
         || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
     log "smoke: periodic sync loop survived the failure and recovered"
 
@@ -1312,9 +3006,9 @@ memberUid: smokeuser2"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: group removal (memberUid) was not reflected in Unix groups"
     fi
-    printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+    printf '%s\n' "${SMOKE_PASS2}" | kinit_t "smokeuser2@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser2 failed before the group-denial proof"
-    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-deny.out" 2>&1; then
+    if timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-deny.out" 2>&1; then
         die "smoke: smokeuser2 still reached //${fqdn}/smoke after removal from @smoke"
     fi
     _grp_deny_out="$(cat "${tmp}/grp-deny.out" 2>/dev/null || true)"
@@ -1337,7 +3031,7 @@ memberUid: smokeuser2"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: group restore (memberUid add) was not reflected in Unix groups"
     fi
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-allow.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-allow.out" 2>&1 \
         || { cat "${tmp}/grp-allow.out" >&2; die "smoke: smokeuser2 lost //${fqdn}/smoke after group restore"; }
     log "smoke: group membership change reflected without restart (deny + restore proven)"
 
@@ -1371,7 +3065,7 @@ sambaAcctFlags: [DU         ]"
         || die "smoke: disabled user's Private dir/data was removed (must be kept)"
     # Use the TGT already in the ccache (the KDC may itself refuse a
     # disabled sambaAcctFlags user; Samba passdb removal must deny SMB).
-    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/disabled.out" 2>&1; then
+    if timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/disabled.out" 2>&1; then
         die "smoke: disabled LDAP user smokeuser2 still logged in over SMB"
     fi
     _disabled_out="$(cat "${tmp}/disabled.out" 2>/dev/null || true)"
@@ -1380,7 +3074,7 @@ sambaAcctFlags: [DU         ]"
         cat "${tmp}/disabled.out" >&2
         die "smoke: disabled-user SMB denial failed for an unexpected reason"
     fi
-    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/disabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/disabled.ccache" kinit_t "smokeuser2@${realm}" >/dev/null 2>&1; then
         log "smoke: KDC still issues a TGT for the disabled user (Samba passdb is the gate)"
     else
         log "smoke: KDC also refuses a TGT for the disabled user (defense in depth)"
@@ -1401,9 +3095,9 @@ sambaAcctFlags: [U          ]"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: re-enabled LDAP user smokeuser2 did not get a passdb entry back"
     fi
-    printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/reenabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+    printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/reenabled.ccache" kinit_t "smokeuser2@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser2 failed after re-enable"
-    KRB5CCNAME="${tmp}/reenabled.ccache" smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
+    KRB5CCNAME="${tmp}/reenabled.ccache" timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
         "//${fqdn}/smoke" -c 'ls' >"${tmp}/reenabled.out" 2>&1 \
         || { cat "${tmp}/reenabled.out" >&2; die "smoke: re-enabled smokeuser2 SMB login failed"; }
     log "smoke: LDAP re-enable restores SMB access (periodic sync proven)"
@@ -1427,7 +3121,7 @@ memberUid: smokeuser2"
     fi
     [[ -d "${PRIV_BASE}/smokeuser2" && -f "${PRIV_BASE}/smokeuser2/keep.txt" ]] \
         || die "smoke: departed user's Private dir/data was removed (must be kept)"
-    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/departed.out" 2>&1; then
+    if timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/departed.out" 2>&1; then
         die "smoke: departed LDAP user smokeuser2 still authenticated over SMB"
     fi
     _departed_out="$(cat "${tmp}/departed.out" 2>/dev/null || true)"
@@ -1436,17 +3130,23 @@ memberUid: smokeuser2"
         cat "${tmp}/departed.out" >&2
         die "smoke: departed-user SMB denial failed for an unexpected reason"
     fi
-    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/departed.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/departed.ccache" kinit_t "smokeuser2@${realm}" >/dev/null 2>&1; then
         die "smoke: kinit succeeded for the deleted LDAP user (KDC still has the entry)"
     fi
     log "smoke: LDAP deletion sweeps Unix+passdb, keeps Private, and KDC/SMB deny"
 
-    start_discovery
-    sleep 2
-    grep -q ':5353 ' <<<"$(ss -lun 2>/dev/null)" || die "smoke: avahi did not bind mDNS 5353"
-    grep -q ':3702 ' <<<"$(ss -lun 2>/dev/null)" || die "smoke: wsdd2 did not bind WS-Discovery 3702"
+    # DIAGNOSTIC (exit-143 chase): stream smbd's last words plus a 1s
+    # process-table heartbeat across the historical death window. Both
+    # self-terminate (tail via timeout, heartbeat via bounded loop) so a
+    # healthy smoke run is unaffected.
+    ( timeout -s KILL 150 tail -n 30 -F "${tmp}/smbd.log" 2>/dev/null || true ) &
+    ( for _i in $(seq 1 25); do echo "--- ps heartbeat ${_i} ---" >&2; ps -eo pid,ppid,pgid,etime,comm 2>/dev/null | head -22 >&2; sleep 1; done ) &
 
-    log "Kerberos-only SMB + NTLM refusal + share read/write + discovery proven (production mount path)"
+    sleep 2
+    # Discovery moved to the separate contract-driven discovery app.
+    smoke_ctdb_contract_checks "${tmp}"
+
+    log "Kerberos-only SMB + NTLM refusal + share read/write proven (production mount path)"
     printf 'SMOKE-OK samba %s\n' "$(samba_version)"
 }
 

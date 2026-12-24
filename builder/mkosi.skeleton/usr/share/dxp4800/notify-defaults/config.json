@@ -1,0 +1,1 @@
+{"critical_severity":4,"expiry_secs":{"0":86400,"1":259200,"2":604800,"3":2592000},"rate_limit":{"critical_per_minute":10,"global_per_minute":120,"per_severity_per_minute":60,"per_source_per_minute":30},"spool_max_bytes":67108864,"spool_max_messages":5000}

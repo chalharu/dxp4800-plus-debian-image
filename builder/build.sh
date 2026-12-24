@@ -334,8 +334,7 @@ trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; clean
 
 echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"
-mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services" \
-    "${SITE_PAYLOAD}/tools/tool-images"
+mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services"
 cp -a "${SCRIPT_DIR}/../updater/update.sh" \
    "${SCRIPT_DIR}/../updater/provision-admin.sh" \
    "${SITE_PAYLOAD}/updater/"
@@ -354,16 +353,14 @@ done
 [[ -x "${SITE_BINS}/dxp4800-json" ]] \
     || { echo "error: missing Rust bin ${SITE_BINS}/dxp4800-json (build the workspace first)" >&2; exit 1; }
 cp -a "${SITE_BINS}/dxp4800-json" "${SITE_PAYLOAD}/updater/dxp4800-json"
-cp -a "${SCRIPT_DIR}/../tools/tool-images"/dxp4800-*.app.yaml \
-   "${SITE_PAYLOAD}/tools/tool-images/"
 # cp -a (not cp -r): defined metadata behavior across implementations.
 # The tree copy runs BEFORE the Rust bin copies below: the payload's
-# notify-send/gate-watch/gmail-auth ARE the compiled binaries, never a
+# gate-watch/gmail-auth ARE the compiled binaries, never a
 # tree copy of a script that happens to share the name.
 cp -a "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
 # Service binaries ride the same payload under their unit ExecStart
 # names (extensionless, matching the deployed /usr/libexec paths).
-for svc_bin in "notify/notify-send:notify-send" "notify/gate-watch:gate-watch" "notify/gmail-auth:gmail-auth"; do
+for svc_bin in "notify/gate-watch:gate-watch" "notify/gmail-auth:gmail-auth" "notify/notify-core:dxp4800-notify-core" "notify/notify-enqueue:notify-enqueue"; do
     svc="${svc_bin%%:*}"
     bin="${svc_bin##*:}"
     [[ -x "${SITE_BINS}/${bin}" ]] \
@@ -373,7 +370,7 @@ done
 # The staged updater payload is binaries + shell now (no python on
 # the image): prove every staged binary is an executable ELF with the
 # expected name instead of compiling anything.
-for staged in "${SITE_PAYLOAD}"/updater/dx* "${SITE_PAYLOAD}"/site-services/notify/notify-send "${SITE_PAYLOAD}"/site-services/notify/gate-watch "${SITE_PAYLOAD}"/site-services/notify/gmail-auth; do
+for staged in "${SITE_PAYLOAD}"/updater/dx* "${SITE_PAYLOAD}"/site-services/notify/gate-watch "${SITE_PAYLOAD}"/site-services/notify/gmail-auth "${SITE_PAYLOAD}"/site-services/notify/notify-core "${SITE_PAYLOAD}"/site-services/notify/notify-enqueue; do
     [[ -x "${staged}" ]] || { echo "error: staged updater payload not executable: ${staged}" >&2; exit 1; }
     [[ "$(head -c 4 "${staged}")" == "$(printf '\177ELF')" ]] \
         || { echo "error: staged updater payload not an ELF binary: ${staged}" >&2; exit 1; }

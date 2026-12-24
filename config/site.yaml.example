@@ -44,6 +44,9 @@ base_image:
   # converge warns while it is unset). Either mismatch aborts the deploy.
   release: v0.1.0-alpha.13
   # sha256: <64 lowercase hex>  # operator writes back post-release
+# Mandatory external dead-man heartbeat (RFC 5737/dummy UUID shape here):
+# site-converge pings <url>/0 on success and <url>/fail on failure.
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 # Base-image reboot policy: manual | maintenance-window | immediate.
 # manual/maintenance-window record a pending-reboot receipt and notify;
 # immediate reboots after a successful slot deploy.
@@ -75,7 +78,7 @@ apps:
     image: ghcr.io/chalharu/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
     # No params: devices/network/caps are declaration-fixed; thresholds
-    # live under maintenance.smart.
+    # live under maintenance.disk.
   - name: iscsi
     image: ghcr.io/chalharu/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
@@ -103,7 +106,6 @@ apps:
       suffix: dc=home,dc=arpa
       server_fqdn: nas.home.arpa
       alt_fqdn: ldap.home.arpa
-      listen: loopback
       tls_source: site-ca
       state_host_path: /mnt/tank/appdata/ldap
       ca_host_dir: /mnt/tank/appdata/ldap-ca
@@ -134,15 +136,6 @@ apps:
       state_host_path: /mnt/tank/appdata/lego
       output_host_dir: /mnt/tank/appdata/tls-le
     secrets_ref: secrets/lego.sops.yaml
-  - name: kdc
-    image: ghcr.io/chalharu/dxp4800-kdc@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    enabled: false
-    params:
-      realm: HOME.ARPA
-      server_fqdn: nas.home.arpa
-      state_host_path: /mnt/tank/appdata/krb5kdc
-      keytab_host_dir: /mnt/tank/appdata/krb5
-    secrets_ref: secrets/samba.sops.yaml
   - name: samba
     image: ghcr.io/chalharu/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
@@ -166,9 +159,20 @@ apps:
       tm_max_size: 1024G
       ldap_sync_interval: 60
     secrets_ref: secrets/samba.sops.yaml
+  # Notification channel plugin images (disabled until the channel images
+  # are published and their digests are pinned; enable both to deliver
+  # through the contract-pinned non-root gmail/LINE senders using the
+  # per-channel secret files split from notify.sops.yaml). Plugin apps take
+  # no secrets_ref (the global `notify.secrets_ref` owns the envelope).
+  - name: notify-gmail
+    image: ghcr.io/chalharu/dxp4800-notify-gmail@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+  - name: notify-line
+    image: ghcr.io/chalharu/dxp4800-notify-line@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
 maintenance:
   # Absorbs maintenance.conf (all items).
-  smart:
+  disk:
     on_calendar: daily
     on_boot: true
     # Alert when ANY of these is >= 1 (a single pending/reallocated sector

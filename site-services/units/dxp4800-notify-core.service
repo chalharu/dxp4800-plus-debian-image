@@ -1,0 +1,23 @@
+[Unit]
+Description=DXP4800 notification core (durable spool + dedup + routing)
+Documentation=file:/etc/dxp4800/README
+Requires=dxp4800-notify-core.socket
+After=dxp4800-notify-core.socket persist.mount dxp4800-early-config.service
+# Durable spool lives on @persist: only run when /persist is a real mount
+# point (the core independently refuses ingress with ack:false if it is
+# not). ConditionPathIsMountPoint keeps the persist-less single-disk QEMU
+# image from pulling a failing persist.mount into the boot transaction;
+# on hardware the mount is up before multi-user, and the runtime mountinfo
+# check covers a later unmount. Socket activation starts the service on
+# demand; early-config ordering keeps seeded degraded-boot defaults first.
+ConditionPathIsMountPoint=/persist
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/dxp4800/notify-core serve --config /run/dxp4800/notify/config.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

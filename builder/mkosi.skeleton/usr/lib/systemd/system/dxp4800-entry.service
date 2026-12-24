@@ -1,0 +1,13 @@
+[Unit]
+Description=DXP4800 boot-time entry nftables apply (blue/green DNAT)
+Documentation=file:/etc/dxp4800/README
+After=local-fs.target persist.mount dxp4800-early-config.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/entry-apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

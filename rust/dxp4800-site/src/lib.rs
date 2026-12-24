@@ -5,9 +5,15 @@
 //! binaries (`dxp4800-site-converge`, `dxp4800-site-fetch`) are thin
 //! CLI wrappers over them.
 
+pub mod advertisements;
 pub mod app_contract;
+pub mod certmon;
 pub mod converge;
+pub mod datasets;
+pub mod entry;
 pub mod fetch;
 pub mod generate;
+pub mod lifecycle;
+mod quadlet_util;
 pub mod schema;
 pub mod yaml;

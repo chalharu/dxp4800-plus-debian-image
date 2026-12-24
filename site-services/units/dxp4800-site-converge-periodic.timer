@@ -1,0 +1,11 @@
+[Unit]
+Description=DXP4800 periodic re-converge (drift + unattended recovery re-trigger)
+Documentation=file:/etc/dxp4800/README
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=dxp4800-site-converge.service
+
+[Install]
+WantedBy=timers.target

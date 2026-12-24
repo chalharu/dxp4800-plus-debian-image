@@ -27,6 +27,7 @@ pub const REJECTED_BASE_FILE: &str = "rejected-base.json";
 pub const MOUNTPOINTS_APPLIED_FILE: &str = "mountpoints-applied.json";
 pub const TZ_REZONE_PENDING_FILE: &str = "tz-rezone-pending.json";
 pub const NTLM_NOTIFY_FAILED_FILE: &str = "ntlm-notify-failed.json";
+pub const DEGRADED_MARKER_FILE: &str = "last-converge-degraded.json";
 
 pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
     "zfs-snapshot-hourly.timer",
@@ -35,6 +36,8 @@ pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
     "zfs-snapshot-monthly.timer",
     "monthly-report.timer",
     "dxp4800-led.timer",
+    "dxp4800-notify-deliver.timer",
+    "dxp4800-site-converge-periodic.timer",
 ];
 
 pub const TZ_MONOTONIC_ONLY_TIMERS: &[(&str, &str)] = &[
@@ -71,23 +74,23 @@ pub const TZ_DISTRO_WALLCLOCK_TARGETS: &[&str] = &[
 pub const TZ_DISTRO_WALLCLOCK_KNOWN: &[(&str, &str)] = &[
     (
         "zfs-scrub-weekly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "zfs-scrub-monthly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "zfs-trim-weekly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "zfs-trim-monthly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "mdadm-last-resort@.timer",
-        "mdadm companion template: no instance enabled by default; an enabled instance is nudged via runtime discovery",
+        "mdadm companion template: no instance enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "logrotate.timer",
@@ -206,34 +209,7 @@ fn env_path(key: &str, fallback: &str) -> PathBuf {
 }
 
 pub fn default_paths() -> Paths {
-    let notify_send = match std::env::var("DXP4800_NOTIFY_SEND")
-        .ok()
-        .filter(|v| !v.is_empty())
-    {
-        Some(v) if allow_env() => v,
-        _ => {
-            let p = "/usr/libexec/dxp4800/notify-send";
-            if allow_env() {
-                if let Ok(v) = std::env::var("DXP4800_NOTIFY_SEND") {
-                    if !v.is_empty() {
-                        v
-                    } else if Path::new(p).is_file() && is_executable(p) {
-                        p.to_string()
-                    } else {
-                        String::new()
-                    }
-                } else if Path::new(p).is_file() && is_executable(p) {
-                    p.to_string()
-                } else {
-                    String::new()
-                }
-            } else if Path::new(p).is_file() && is_executable(p) {
-                p.to_string()
-            } else {
-                String::new()
-            }
-        }
-    };
+    let notify_send = String::new();
     Paths {
         user_persist: env_path("DXP4800_USER_PERSIST", "/persist/user-persist"),
         system_persist: env_path("DXP4800_SYSTEM_PERSIST", "/persist/system-persist"),
@@ -258,21 +234,13 @@ pub fn default_paths() -> Paths {
             None
         },
         notify_override: if allow_env() {
-            std::env::var("DXP4800_NOTIFY_SEND").ok()
+            std::env::var("DXP4800_NOTIFY_ENQUEUE").ok()
         } else {
             None
         },
         no_reboot: std::env::var("DXP4800_NO_REBOOT").as_deref() == Ok("1"),
         notify_send,
     }
-}
-
-#[cfg(unix)]
-fn is_executable(path: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
@@ -371,32 +339,45 @@ pub fn norm_release(value: Option<&str>) -> Option<String> {
 }
 
 pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
-    if paths.notify_send.is_empty() || !Path::new(&paths.notify_send).is_file() {
-        return "notify skipped (no sender configured)".to_string();
+    // Notification queue via notify-enqueue only (durable ack, dedup).
+    // The legacy notify-send sender route is removed.
+    let enqueue = if allow_env() {
+        std::env::var("DXP4800_NOTIFY_ENQUEUE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+    } else {
+        "/usr/libexec/dxp4800/notify-enqueue".to_string()
+    };
+    if Path::new(&enqueue).is_file() {
+        let out = std::process::Command::new(&enqueue)
+            .args([
+                "--socket",
+                &format!("{}/dxp4800/notify.sock", paths.run_dir.display()),
+                "--subject",
+                subject,
+                "--body",
+                body,
+                "--severity",
+                "3",
+                "--dedup-key",
+            ])
+            .arg(format!("converge:{subject}"))
+            .args(["--ack-timeout", "180"])
+            .output();
+        return match out {
+            Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),
+            Ok(o) if o.status.success() => "notify queued (durable ack)".to_string(),
+            Ok(o) => format!(
+                "notify FAILED (exit {}; recorded, converge unaffected)",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            ),
+        };
     }
-    let out = std::process::Command::new(&paths.notify_send)
-        .args(["send", "--subject", subject])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .and_then(|mut child| {
-            use std::io::Write as _;
-            child.stdin.as_mut().unwrap().write_all(body.as_bytes())?;
-            child.wait_with_output()
-        });
-    match out {
-        Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),
-        Ok(o) if o.status.code() == Some(0) => "notify sent".to_string(),
-        Ok(o) if o.status.code() == Some(1) => "notify queued (outbox owns redelivery)".to_string(),
-        Ok(o) => format!(
-            "notify FAILED (exit {}; recorded, converge unaffected)",
-            o.status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_string())
-        ),
-    }
+    "notify FAILED (notify-enqueue helper missing; no legacy notify-send fallback)".to_string()
 }
 
 pub fn write_receipt(paths: &Paths, name: &str, receipt: &Map<String, Value>) -> PathBuf {
@@ -516,10 +497,63 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
         return 1;
     };
     let _hold = lockfh;
+    // Dry-run is read-only: refuse loudly when a recovery write is pending
+    // instead of silently recovering (which would mutate live state).
+    // Pending rollback covers both the marker and marker-less orphans: a
+    // failed marker write still leaves running units behind, and dry-run
+    // must refuse loudly instead of reporting a clean read-only surface.
+    let mut pending_rollback = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+    if !pending_rollback {
+        // Ninth-review finding 5: liveness fail-closed. A failed probe is
+        // NOT "no pending rollback": unknown liveness (or an unreadable
+        // link directory) counts as pending so dry-run refuses loudly
+        // instead of reporting a clean read-only surface.
+        let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+        let live = base::candidate_link_liveness(&paths.systemctl, &paths.run_dir, &cand_prefix);
+        pending_rollback =
+            !live.dir_readable || !live.active.is_empty() || !live.unknown.is_empty();
+    }
+    let pending_fetch = crate::fetch::transaction_recovery_pending(&paths.user_persist);
+    if dry_run {
+        if pending_fetch || pending_rollback {
+            err(&format!(
+                "dry-run is read-only: pending recovery requires a real converge (fetch transaction pending={pending_fetch}, incomplete rollback pending={pending_rollback}); nothing changed"
+            ));
+            return 1;
+        }
+    } else {
+        // An incomplete rollback must be recovered before any switch/read:
+        // stop retained new units first, then restore candidate/production
+        // links (never remove links of a still-running unit).
+        if let Err(e) = recover_incomplete_rollback(&paths) {
+            // Ninth-review finding 5: a failed recovery (including unknown
+            // liveness) ends loud + degraded with links retained, never a
+            // silent success; the next converge retries the recovery.
+            let msg = format!(
+                "cannot recover incomplete rollback before converge: {e} (nothing changed)"
+            );
+            err(&msg);
+            write_state(
+                &paths,
+                DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[("reason".to_string(), Value::String(msg))]),
+            );
+            return 1;
+        }
+        // A crash-interrupted fetch transaction must be recovered BEFORE any
+        // converge read of the live snapshot: never parse a partial old/new
+        // mix of site.yaml/.site-files/.site-sha.
+        if let Err(e) = crate::fetch::recover_interrupted_transaction(&paths.user_persist) {
+            err(&format!(
+                "cannot recover interrupted snapshot transaction before read: {e} (nothing changed)"
+            ));
+            return 1;
+        }
+    }
     converge(&paths, config, dry_run, &mut receipt, &stamp)
 }
 
-fn note(receipt: &mut Map<String, Value>, text: &str) {
+pub(crate) fn note(receipt: &mut Map<String, Value>, text: &str) {
     if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
         notes.push(Value::String(text.to_string()));
     }
@@ -529,6 +563,273 @@ fn refuse(receipt: &mut Map<String, Value>, text: &str) {
     if let Some(Value::Array(v)) = receipt.get_mut("refused") {
         v.push(Value::String(text.to_string()));
     }
+}
+
+/// Record a rejected declaration generation (both the YAML sha and the
+/// fetched git source sha when available) so fetch forward-compat option C
+/// quarantines it instead of silently re-staging the same generation.
+fn quarantine_declaration(paths: &Paths, yaml_sha: &str, reason: &str, stamp: &str) {
+    let source_sha = std::fs::read_to_string(paths.user_persist.join(".site-sha"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()));
+    let mut hashes = vec![yaml_sha.to_string()];
+    if let Some(s) = source_sha {
+        hashes.push(s);
+    }
+    for h in hashes {
+        if h.len() < 12 {
+            continue;
+        }
+        let q = json_obj_owned(&[
+            ("sha".to_string(), Value::String(h.clone())),
+            ("reason".to_string(), Value::String(reason.to_string())),
+            (
+                "quarantined_at".to_string(),
+                Value::String(stamp.to_string()),
+            ),
+        ]);
+        write_state(paths, &format!("quarantine-decl-{}.json", &h[..12]), &q);
+    }
+}
+
+/// Preserve the old generation's artifacts for enabled apps whose contract
+/// resolution failed or whose lifecycle preconditions are blocked on this
+/// run. The new generation must not silently drop the old quadlet/entry or
+/// advertise a new-generation entry IP for an app that is not going to
+/// start. Uses the old `apps-manifest.json` plus a filename fallback, and
+/// records the preserved manifest entry in the new generation so repeated
+/// degraded converges keep the app intact across generations.
+fn preserve_failed_app_artifacts(
+    paths: &Paths,
+    preserve_apps: &BTreeSet<String>,
+    entry_closed_apps: &BTreeSet<String>,
+    files: &mut crate::generate::GenFiles,
+    data: &Value,
+) -> Result<(), String> {
+    if preserve_apps.is_empty() {
+        return Ok(());
+    }
+    let old_gen = current_generation(paths);
+    let old_snap = old_gen
+        .as_ref()
+        .map(|g| snapshot_generation(g))
+        .unwrap_or_default();
+    let old_manifest: Map<String, Value> = match old_snap.get("apps-manifest.json") {
+        Some(bytes) => serde_json::from_slice::<Value>(bytes)
+            .map_err(|e| format!("old generation apps-manifest.json is corrupt: {e}"))?
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        None => Map::new(),
+    };
+    // Current (new) manifest: remove files owned by a preserved app before
+    // re-inserting its old files, and restore the manifest entry afterwards.
+    let mut new_manifest: Map<String, Value> = match files.get("apps-manifest.json") {
+        Some((bytes, _)) => serde_json::from_slice::<Value>(bytes)
+            .map_err(|e| format!("new generation apps-manifest.json is corrupt: {e}"))?
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        None => Map::new(),
+    };
+    for app in preserve_apps {
+        if let Some(Value::Array(list)) = new_manifest.remove(app) {
+            for rel in list.iter().filter_map(Value::as_str) {
+                files.remove(rel);
+            }
+        }
+    }
+    for app in preserve_apps {
+        let mut owned: Vec<String> = old_manifest
+            .get(app)
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if owned.is_empty() {
+            // Legacy generation fallback: preserve every old artifact whose
+            // filename is app-scoped (quadlets/timers/services/advertise and
+            // the per-app secrets file), not just quadlets.
+            for rel in old_snap.keys() {
+                let app_scoped = rel.contains(&format!("dxp4800-app-{app}."))
+                    || rel.contains(&format!("dxp4800-app-{app}-"))
+                    || rel == &format!("advertise/vip/{app}")
+                    || rel == &format!("advertise/avahi/{app}.service")
+                    || rel == &format!("advertise/wsdd/{app}.conf")
+                    || rel == &format!("secrets/{app}.env");
+                if app_scoped
+                    && (rel.starts_with("quadlets/")
+                        || rel.starts_with("services/")
+                        || rel.starts_with("timers/")
+                        || rel.starts_with("secrets/")
+                        || rel.starts_with("advertise/"))
+                {
+                    owned.push(rel.clone());
+                }
+            }
+        }
+        // Keep app advertisement artifacts attached to the old app when its
+        // contract failed (the new advertisement pass could not render them)
+        // or it is blocked.
+        for rel in [
+            format!("advertise/vip/{app}"),
+            format!("advertise/avahi/{app}.service"),
+            format!("advertise/wsdd/{app}.conf"),
+        ] {
+            if old_snap.contains_key(&rel) && !owned.iter().any(|x| x == &rel) {
+                owned.push(rel);
+            }
+        }
+        for rel in &owned {
+            if let Some(bytes) = old_snap.get(rel) {
+                let mode = if rel.starts_with("secrets/") {
+                    0o600
+                } else {
+                    0o644
+                };
+                files.insert(rel.clone(), (bytes.clone(), mode));
+            }
+        }
+        if !owned.is_empty() {
+            owned.sort();
+            owned.dedup();
+            new_manifest.insert(
+                app.clone(),
+                Value::Array(owned.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    files.insert(
+        "apps-manifest.json".to_string(),
+        (
+            dxp4800_core::json_sorted_string(&Value::Object(new_manifest)).into_bytes(),
+            0o644,
+        ),
+    );
+    // Merge old secret ownership entries for any preserved secret file.
+    if let Some(old_owners) = old_snap
+        .get("secret-owners.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_object().cloned())
+    {
+        let mut owners = files
+            .get("secret-owners.json")
+            .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut changed = false;
+        for rel in files.keys() {
+            if rel.starts_with("secrets/")
+                && !owners.contains_key(rel)
+                && let Some(uid) = old_owners.get(rel)
+            {
+                owners.insert(rel.clone(), uid.clone());
+                changed = true;
+            }
+        }
+        if changed && !owners.is_empty() {
+            files.insert(
+                "secret-owners.json".to_string(),
+                (
+                    dxp4800_core::json_sorted_string(&Value::Object(owners)).into_bytes(),
+                    0o644,
+                ),
+            );
+        }
+    }
+    // Merge the preserved app's old entry spec back into the new entry plan
+    // and re-render nftables so DNAT for the still-running old generation is
+    // preserved (and the new-generation IP is never committed for it).
+    let old_plan: Option<Map<String, Value>> = match old_snap.get("entry/plan.json") {
+        Some(b) => {
+            let v: Value = serde_json::from_slice(b)
+                .map_err(|e| format!("old generation entry/plan.json is corrupt: {e}"))?;
+            Some(
+                v.as_object()
+                    .cloned()
+                    .ok_or_else(|| "old generation entry/plan.json is not an object".to_string())?,
+            )
+        }
+        None => None,
+    };
+    let new_plan_entry = files.get("entry/plan.json").cloned();
+    let new_plan_map: Map<String, Value> = match &new_plan_entry {
+        Some((b, _)) => {
+            let v: Value = serde_json::from_slice(b)
+                .map_err(|e| format!("new generation entry/plan.json is corrupt: {e}"))?;
+            v.as_object().cloned().unwrap_or_default()
+        }
+        None => Map::new(),
+    };
+    let mut merged = new_plan_map;
+    let mut entry_changed = false;
+    for app in preserve_apps {
+        if entry_closed_apps.contains(app) {
+            // Blocked apps had their old unit stopped: never preserve an old
+            // DNAT spec pointing at the dead IP; close the entry explicitly.
+            if merged.remove(app).is_some() {
+                entry_changed = true;
+            }
+            continue;
+        }
+        match old_plan.as_ref().and_then(|m| m.get(app)) {
+            Some(spec) => {
+                merged.insert(app.clone(), spec.clone());
+                entry_changed = true;
+            }
+            None => {
+                if merged.remove(app).is_some() {
+                    entry_changed = true;
+                }
+            }
+        }
+    }
+    if entry_changed {
+        if merged.is_empty() {
+            files.remove("entry/plan.json");
+            files.remove("nftables/dxp4800-entry.nft");
+        } else {
+            let mut specs: Vec<crate::entry::EntrySpec> = Vec::new();
+            for (_, spec) in &merged {
+                specs.push(
+                    serde_json::from_value(spec.clone())
+                        .map_err(|e| format!("preserve app entry spec: {e}"))?,
+                );
+            }
+            specs.sort_by(|a, b| a.app.cmp(&b.app));
+            files.entry("quadlets/dxp4800-net.network".to_string()).or_insert_with(|| {
+                    if let Some(old_net) = old_snap.get("quadlets/dxp4800-net.network") {
+                        (old_net.clone(), 0o644)
+                    } else {
+                        (
+                            b"[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n"
+                                .to_vec(),
+                            0o644,
+                        )
+                    }
+                });
+            files.insert(
+                "entry/plan.json".to_string(),
+                (crate::entry::plan_json(&specs).into_bytes(), 0o644),
+            );
+            let lan = crate::entry::lan_ips(data);
+            let nft = crate::entry::render_nft_with_ifname(
+                &specs,
+                &lan,
+                crate::entry::BRIDGE_INTERFACE_NAME,
+            )?;
+            files.insert(
+                "nftables/dxp4800-entry.nft".to_string(),
+                (nft.into_bytes(), 0o644),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn converge(
@@ -650,7 +951,176 @@ fn converge(
             return 2;
         }
     };
-    let schema_errors = crate::schema::validate(&data);
+    let raw_sha_for_quarantine = dxp4800_core::sha256_hex_bytes(&raw);
+    // Forward-compatible schema evolution (C-case, five requirements):
+    // classify BEFORE any pre-pull or live generation swap using a probe
+    // resolver that never invokes podman or pulls images. When a newer
+    // Base is declared and every local diagnostic is structured forward-
+    // compatible (unknown key/param, key-deletion under a future schema,
+    // unreached contract expression, future schema_version), this Base
+    // stages ONLY the declared Base. Corrupt/unsupported contracts and
+    // schema downgrades are Fatal and never swallowed.
+    let mut forward_base_only = false;
+    let want_rel_schema = data
+        .pointer("/base_image/release")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let running_rel_schema = running_release(paths);
+    let want_rel_norm = norm_release(Some(want_rel_schema));
+    let release_cmp = match (&want_rel_norm, running_rel_schema.as_deref()) {
+        (Some(w), Some(r)) => crate::schema::compare_releases(w, r),
+        _ => None,
+    };
+    let newer_base_schema = release_cmp == Some(std::cmp::Ordering::Greater);
+    let downgrade_error = if release_cmp == Some(std::cmp::Ordering::Less) {
+        Some(format!(
+            "base_image.release {want_rel_schema} is older than the running release {} (release downgrade rejected)",
+            running_rel_schema.as_deref().unwrap_or("?")
+        ))
+    } else if want_rel_norm.is_some() && running_rel_schema.is_some() && release_cmp.is_none() {
+        // Missing/incomparable comparison can never waive a downgrade.
+        Some(format!(
+            "base_image.release {want_rel_schema} cannot be compared with running release {} (release comparison unknown; refusing downgrade/incomparable declaration)",
+            running_rel_schema.as_deref().unwrap_or("?")
+        ))
+    } else {
+        None
+    };
+    let probe_store = crate::app_contract::ContractStore::forward_probe();
+    let (probe_schema, probe_app) = crate::schema::validate_for_converge_diags(&data, &probe_store);
+    let probe_diags: Vec<&crate::schema::Diag> =
+        probe_schema.iter().chain(probe_app.iter()).collect();
+    let probe_all_forward =
+        !probe_diags.is_empty() && probe_diags.iter().all(|d| d.is_forward_compatible(&data));
+    // Contract-expression-only diagnostics in a production probe are just
+    // "image contract not resolved without pull"; they are not by themselves
+    // evidence of forward evolution. Any structural forward diagnostic
+    // (unknown key/param, missing key, future schema, local contract expr)
+    // triggers the forward-only path without pre-pulling.
+    let probe_structural_forward = probe_diags.iter().any(|d| {
+        d.is_forward_compatible(&data)
+            && !matches!(d.kind, crate::schema::DiagKind::ContractExpression)
+    });
+    if newer_base_schema
+        && downgrade_error.is_none()
+        && probe_all_forward
+        && probe_structural_forward
+    {
+        forward_base_only = true;
+        receipt.insert("forward_base_only".to_string(), Value::Bool(true));
+        for d in &probe_diags {
+            let n = format!(
+                "WARNING: declaration requires a newer Base ({}); preserved verbatim, not applied by this Base; staging declared base {want_rel_schema} for full validation on the new Base",
+                d.message
+            );
+            log(&n);
+            note(receipt, &n);
+        }
+    }
+    let mut schema_errors: Vec<String> = Vec::new();
+    if let Some(msg) = &downgrade_error {
+        schema_errors.push(msg.clone());
+    }
+    let mut initial_app_errors: Vec<String> = Vec::new();
+    let mut prepulled_names: Vec<String> = Vec::new();
+    if !forward_base_only && downgrade_error.is_none() {
+        // Pull new/changed app images BEFORE the real contract resolution /
+        // render. The contract is read from the digest-pinned image with
+        // `--pull=never`; resolving first would deadlock every new digest.
+        // Network changes defer the pull to phase_zero (after networkd
+        // restart) and keep contract resolution loud/degraded until next run.
+        if !dry_run
+            && data.get("pause") != Some(&Value::Bool(true))
+            && !paths.run_dir.join(PAUSE_FILE).exists()
+            && let Ok(net_files) = crate::generate::gen_network(&data)
+        {
+            let cur_snap = current_generation(paths)
+                .map(|g| snapshot_generation(&g))
+                .unwrap_or_default();
+            let network_changed = net_files
+                .iter()
+                .any(|(k, (v, _))| cur_snap.get(k).map(Vec::as_slice) != Some(v.as_slice()));
+            if !network_changed && let Some(list) = data.get("apps").and_then(Value::as_array) {
+                let mut prev_images: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(m) = read_state(paths, APPS_FILE)
+                    .as_ref()
+                    .and_then(|v| v.get("images"))
+                    .and_then(Value::as_object)
+                {
+                    for (k, v) in m {
+                        if let Some(s) = v.as_str() {
+                            prev_images.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                let mut prepulled: Vec<Value> = Vec::new();
+                let mut prepull_failed: Vec<Value> = Vec::new();
+                for app in list {
+                    if app.get("enabled") != Some(&Value::Bool(true)) {
+                        continue;
+                    }
+                    let Some(name) = app.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(image) = app.get("image").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if prev_images.get(name).map(String::as_str) == Some(image) {
+                        continue;
+                    }
+                    match std::process::Command::new(&paths.podman)
+                        .args(["pull", image])
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {
+                            prepulled.push(Value::String(name.to_string()));
+                            prepulled_names.push(name.to_string());
+                        }
+                        Ok(o) => {
+                            let detail = String::from_utf8_lossy(&o.stderr)
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect::<String>();
+                            let msg = format!("app {name}: pre-pull failed ({detail})");
+                            log(&msg);
+                            note(receipt, &msg);
+                            prepull_failed.push(json_obj_owned(&[
+                                ("app".to_string(), Value::String(name.to_string())),
+                                ("error".to_string(), Value::String(detail)),
+                            ]));
+                        }
+                        Err(e) => {
+                            let msg = format!("app {name}: pre-pull failed ({e})");
+                            log(&msg);
+                            note(receipt, &msg);
+                            prepull_failed.push(json_obj_owned(&[
+                                ("app".to_string(), Value::String(name.to_string())),
+                                ("error".to_string(), Value::String(e.to_string())),
+                            ]));
+                        }
+                    }
+                }
+                if !prepulled.is_empty() {
+                    receipt.insert("apps_prepulled".to_string(), Value::Array(prepulled));
+                }
+                if !prepull_failed.is_empty() {
+                    receipt.insert(
+                        "apps_prepull_failed".to_string(),
+                        Value::Array(prepull_failed),
+                    );
+                }
+            }
+        }
+        let contract_store = crate::app_contract::ContractStore::default();
+        let (schema_diags, app_diags) =
+            crate::schema::validate_for_converge_diags(&data, &contract_store);
+        // Once the probe has decided this is NOT a forward-only stage, all
+        // remaining diagnostics (including forward-looking ones) fail closed
+        // normally: no swallowing of corrupt contracts or downgrades.
+        schema_errors.extend(schema_diags.iter().map(|d| d.message.clone()));
+        initial_app_errors = app_diags.iter().map(|d| d.message.clone()).collect();
+    }
     if !schema_errors.is_empty() {
         for item in &schema_errors {
             err(&format!("schema: {item}"));
@@ -658,6 +1128,37 @@ fn converge(
         err("schema validation failed (fail-closed: nothing changed)");
         if dry_run {
             return 2;
+        }
+        // Boot gate must see this as a degraded generation (never bless a
+        // slot whose full validation failed; counted boot rollback).
+        write_state(
+            paths,
+            DEGRADED_MARKER_FILE,
+            &json_obj_owned(&[
+                (
+                    "reason".to_string(),
+                    Value::String("full declaration validation failed".to_string()),
+                ),
+                (
+                    "errors".to_string(),
+                    Value::Array(
+                        schema_errors
+                            .iter()
+                            .map(|e| Value::String(e.clone()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        );
+        // Quarantine this declaration generation so fetch never re-stages
+        // the same rejected snapshot until the declaration changes.
+        if !raw_sha_for_quarantine.is_empty() {
+            quarantine_declaration(
+                paths,
+                &raw_sha_for_quarantine,
+                &schema_errors.join("; "),
+                stamp,
+            );
         }
         receipt.insert(
             "notify".to_string(),
@@ -749,6 +1250,7 @@ fn converge(
     // Reconcile an in-flight base update.
     let pending = read_state(paths, PENDING_BASE_FILE);
     let running = running_release(paths);
+    let mut base_rejected = false;
     receipt.insert(
         "running_release".to_string(),
         running.clone().map(Value::String).unwrap_or(Value::Null),
@@ -907,7 +1409,14 @@ fn converge(
             );
             write_state(paths, REJECTED_BASE_FILE, &Value::Object(rec));
             let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+            quarantine_declaration(
+                paths,
+                &yaml_sha,
+                "counted boot rollback / gate rejected the declared base generation",
+                stamp,
+            );
         }
+        base_rejected = true;
     }
     let _last_decl_sha = read_state(paths, DECLARATION_FILE)
         .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_string));
@@ -1077,13 +1586,23 @@ fn converge(
         }
         if rejected_same {
             let n = format!(
-                "base {want_release} was rejected by the gate and the declaration is unchanged; not retrying"
+                "base {want_release} was rejected by the gate and the declaration is unchanged; not retrying (declaration generation quarantined; converge ends degraded)"
             );
             log(&n);
+            note(receipt, &n);
             refuse(
                 receipt,
                 &format!("base {want_release}: rejected, unchanged"),
             );
+            base_rejected = true;
+            if !dry_run {
+                quarantine_declaration(
+                    paths,
+                    &yaml_sha,
+                    "counted boot rollback / gate rejected the declared base generation",
+                    stamp,
+                );
+            }
         } else {
             base_action = "deploy";
         }
@@ -1123,34 +1642,45 @@ fn converge(
             }
         }
     } else {
-        // PM-6: state loss discovers live app units instead of assuming none.
-        let probe = std::process::Command::new(&paths.systemctl)
-            .args([
-                "list-units",
-                "dxp4800-app-*.service",
-                "--all",
-                "--no-legend",
-                "--plain",
-            ])
-            .output();
-        if let Ok(out) = probe {
-            let mut found = false;
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let unit = line.split_whitespace().next().unwrap_or("");
-                if unit.starts_with("dxp4800-app-") && unit.ends_with(".service") {
-                    apps_prev.push(
-                        unit["dxp4800-app-".len()..unit.len() - ".service".len()].to_string(),
-                    );
-                    found = true;
+        // PM-6: state loss discovers live apps instead of assuming none.
+        // Instance-suffixed live units are mapped back to their app names
+        // from the current generation manifest (the unit stem carries an
+        // 8-hex instance suffix that is not an app name). Legacy unsuffixed
+        // legacy unsuffixed unit enumeration remains as fallback when no generation exists.
+        if let Some(cur) = current_generation(paths)
+            && let Ok(Value::Object(m)) = std::fs::read_to_string(cur.join("apps-manifest.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+        {
+            apps_prev = m.keys().cloned().collect();
+        }
+        if apps_prev.is_empty() {
+            let probe = std::process::Command::new(&paths.systemctl)
+                .args([
+                    "list-units",
+                    "dxp4800-app-*.service",
+                    "--all",
+                    "--no-legend",
+                    "--plain",
+                ])
+                .output();
+            if let Ok(out) = probe {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let unit = line.split_whitespace().next().unwrap_or("");
+                    if unit.starts_with("dxp4800-app-") && unit.ends_with(".service") {
+                        apps_prev.push(
+                            unit["dxp4800-app-".len()..unit.len() - ".service".len()].to_string(),
+                        );
+                    }
                 }
             }
-            if found {
-                apps_prev.sort();
-                note(
-                    receipt,
-                    &format!("state lost: discovered live app units {apps_prev:?}"),
-                );
-            }
+        }
+        if !apps_prev.is_empty() {
+            apps_prev.sort();
+            note(
+                receipt,
+                &format!("state lost: discovered live app units {apps_prev:?}"),
+            );
         }
     }
     let want_enabled: Vec<String> = data
@@ -1178,8 +1708,16 @@ fn converge(
                 .collect()
         })
         .unwrap_or_default();
-    let long_running: std::collections::HashSet<&str> =
-        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+    let long_running: std::collections::HashSet<String> = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| crate::generate::app_is_service(a))
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let stopped: Vec<String> = apps_prev
         .iter()
         .filter(|n| !want_enabled.contains(n) && long_running.contains(n.as_str()))
@@ -1190,29 +1728,106 @@ fn converge(
         Value::Array(stopped.iter().map(|s| Value::String(s.clone())).collect()),
     );
     // --- generate phase ---
-    let files = match crate::generate::render_all(&data, &paths.user_persist.to_string_lossy()) {
-        Ok(f) => f,
-        Err(e) => {
-            err(&format!("generation failed: {e} (old generation kept)"));
-            refuse(receipt, &format!("generation: {e}"));
+    let report = if forward_base_only {
+        // No generation files are rendered/applied on the old Base for a
+        // forward-only declaration: the declared newer Base owns full
+        // validation and all app/dataset work after reboot.
+        crate::generate::RenderReport {
+            files: BTreeMap::new(),
+            app_errors: Vec::new(),
+        }
+    } else {
+        match crate::generate::render_all_with_report(&data, &paths.user_persist.to_string_lossy())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                err(&format!("generation failed: {e} (old generation kept)"));
+                refuse(receipt, &format!("generation: {e}"));
+                if dry_run {
+                    return 1;
+                }
+                receipt.insert(
+                    "notify".to_string(),
+                    Value::String(notify_summary(
+                        paths,
+                        "dxp4800 converge failed (generation)",
+                        &dxp4800_core::json_sorted_compact(&json_obj(&[
+                            ("error", &e),
+                            ("config", &config.to_string_lossy()),
+                        ])),
+                    )),
+                );
+                write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+                return 1;
+            }
+        }
+    };
+    let mut files = report.files;
+    let mut app_errors = initial_app_errors;
+    app_errors.extend(report.app_errors);
+    let base_rejected_msg = base_rejected.then(|| {
+        format!(
+            "base {want_release}: gate fallback / counted rollback — declaration generation quarantined (no silent success)"
+        )
+    });
+    // Per-app contract failures are loud for that app only: keep the app in
+    // the enabled/pull/done accounting, never stop the running old
+    // generation, and let unrelated apps continue converging. The run ends
+    // degraded because app_errors is non-empty.
+    let failed_apps: BTreeSet<String> = app_errors
+        .iter()
+        .filter_map(|e| {
+            e.strip_prefix("app ")
+                .and_then(|r| r.split(':').next())
+                .map(|s| s.trim().to_string())
+        })
+        .collect();
+    if !failed_apps.is_empty() {
+        receipt.insert(
+            "apps_contract_failed".to_string(),
+            Value::Array(
+                failed_apps
+                    .iter()
+                    .map(|n| Value::String(n.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    let lifecycle_blocked = if forward_base_only {
+        BTreeSet::new()
+    } else {
+        crate::lifecycle::blocked_app_names(&data, &paths.user_persist, &paths.state_dir)
+    };
+    let mut preserve_apps = failed_apps.clone();
+    preserve_apps.extend(lifecycle_blocked.iter().cloned());
+    if !preserve_apps.is_empty() {
+        receipt.insert(
+            "apps_preserved_old".to_string(),
+            Value::Array(
+                preserve_apps
+                    .iter()
+                    .map(|n| Value::String(n.clone()))
+                    .collect(),
+            ),
+        );
+        if let Err(e) = preserve_failed_app_artifacts(
+            paths,
+            &preserve_apps,
+            &lifecycle_blocked,
+            &mut files,
+            &data,
+        ) {
+            err(&format!(
+                "failed to preserve old app artifacts: {e} (old generation kept)"
+            ));
+            refuse(receipt, &format!("preserve failed app artifacts: {e}"));
             if dry_run {
                 return 1;
             }
-            receipt.insert(
-                "notify".to_string(),
-                Value::String(notify_summary(
-                    paths,
-                    "dxp4800 converge failed (generation)",
-                    &dxp4800_core::json_sorted_compact(&json_obj(&[
-                        ("error", &e),
-                        ("config", &config.to_string_lossy()),
-                    ])),
-                )),
-            );
             write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
             return 1;
         }
-    };
+    }
     let fingerprint = crate::generate::generation_fingerprint(&files);
     receipt.insert(
         "generation_fingerprint".to_string(),
@@ -1338,6 +1953,10 @@ fn converge(
         this_boot,
         &files,
         &fingerprint,
+        &app_errors,
+        base_rejected_msg.as_deref(),
+        &prepulled_names,
+        forward_base_only,
     )
 }
 
@@ -1376,6 +1995,10 @@ fn converge_apply(
     this_boot: String,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
+    app_errors: &[String],
+    base_rejected_msg: Option<&str>,
+    pre_pulled: &[String],
+    forward_base_only: bool,
 ) -> i32 {
     let allow_env = allow_env();
     let tz_etc_link: PathBuf = if allow_env {
@@ -1393,8 +2016,21 @@ fn converge_apply(
         .to_string();
     let want_link = format!("/usr/share/zoneinfo/{want_tz}");
     let want_target = want_link.clone();
-    let long_running: std::collections::HashSet<&str> =
-        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+    let long_running: std::collections::HashSet<String> = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| crate::generate::app_is_service(a))
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let plan_units: BTreeMap<String, String> = crate::lifecycle::resolve_plans(data)
+        .into_iter()
+        .map(|p| (p.name, p.unit))
+        .collect();
+    let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
 
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -1402,6 +2038,11 @@ fn converge_apply(
             if let Some(Value::Array(r)) = receipt.get_mut("refused") {
                 r.push(Value::String($note.to_string()));
             }
+            write_state(
+                paths,
+                DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[("reason".to_string(), Value::String($note.to_string()))]),
+            );
             let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
             receipt.insert(
                 "notify".to_string(),
@@ -1434,9 +2075,11 @@ fn converge_apply(
     // marker is armed (disabled posture never arms it).
     // Review7 item-2: the retry is for the enabled opt-in only; a
     // disabled app never resends.
-    let ntlm_resend_due = base::samba_enabled(data)
-        && base::samba_ntlm_auth(data) != "disabled"
+    let ntlm_resend_due = crate::generate::contract_optins(data)
+        .iter()
+        .any(|o| o.active)
         && paths.state_dir.join(NTLM_NOTIFY_FAILED_FILE).is_file();
+    let last_degraded = paths.state_dir.join(DEGRADED_MARKER_FILE).is_file();
     if last_decl_sha.as_deref() == Some(yaml_sha)
         && changed.is_empty()
         && base_action == "none"
@@ -1444,6 +2087,10 @@ fn converge_apply(
         && apps_start_long.is_empty()
         && pull_set.is_empty()
         && !ntlm_resend_due
+        && !last_degraded
+        && app_errors.is_empty()
+        && base_rejected_msg.is_none()
+        && !forward_base_only
     {
         // Review6 item-1: a post-reboot missing bake (cleared_hold) must
         // never take the quiet no-change receipt, even when the declaration
@@ -1461,8 +2108,16 @@ fn converge_apply(
             if !long_running.contains(name.as_str()) {
                 continue;
             }
+            let unit = if let Some(unit) = plan_units.get(name) {
+                unit.clone()
+            } else {
+                fail!(
+                    &format!("service probe unit unresolved for enabled app {name}"),
+                    "dxp4800 converge failed (services)"
+                );
+            };
             match std::process::Command::new(&paths.systemctl)
-                .args(["is-active", &format!("dxp4800-app-{name}.service")])
+                .args(["is-active", &unit])
                 .output()
             {
                 Ok(o) if o.status.success() => {}
@@ -1477,7 +2132,7 @@ fn converge_apply(
         }
         let mut timer_drifted: Vec<String> = Vec::new();
         {
-            let mut expected = tz_expected_declaration_timers(want_enabled);
+            let mut expected = crate::generate::declaration_timer_units(data, want_enabled);
             expected.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
             for unit in expected {
                 match std::process::Command::new(&paths.systemctl)
@@ -1629,12 +2284,13 @@ fn converge_apply(
                     }
                 }
                 if rebound
-                    && let Err(e) = tz_nudge_consumers(
+                    && let Err(e) = tz_nudge_consumers_with_timers(
                         paths,
                         receipt,
                         &want_tz,
                         hook,
                         Some(want_enabled.iter().cloned().collect()),
+                        Some(&decl_timers),
                     )
                 {
                     fail!(
@@ -1665,12 +2321,13 @@ fn converge_apply(
                     );
                 }
                 if !hook {
-                    if let Err(e) = tz_quiet_display_verify(
+                    if let Err(e) = tz_quiet_display_verify_with_timers(
                         paths,
                         receipt,
                         &want_tz,
                         false,
                         Some(want_enabled.iter().cloned().collect()),
+                        Some(&decl_timers),
                     ) {
                         fail!(
                             &format!("stale zone display on quiet path: {e}"),
@@ -1678,12 +2335,13 @@ fn converge_apply(
                         );
                     }
                     if tz_rezone_pending(paths) {
-                        if let Err(e) = tz_nudge_consumers(
+                        if let Err(e) = tz_nudge_consumers_with_timers(
                             paths,
                             receipt,
                             &want_tz,
                             false,
                             Some(want_enabled.iter().cloned().collect()),
+                            Some(&decl_timers),
                         ) {
                             fail!(
                                 &format!("pending timer re-zone on quiet path: {e}"),
@@ -1703,6 +2361,100 @@ fn converge_apply(
                     "dxp4800 converge failed (stale mount)"
                 );
             }
+            // Fast path is not "is-active only": re-run mount/ownership/
+            // held readback and real ready probes every cycle, plus
+            // certificate monitoring, and end degraded if any re-detect.
+            let quiescent_errors = crate::lifecycle::verify_quiescent(
+                &paths.podman,
+                &paths.state_dir,
+                data,
+                &paths.user_persist,
+                want_enabled,
+            );
+            if !quiescent_errors.is_empty() {
+                write_state(
+                    paths,
+                    DEGRADED_MARKER_FILE,
+                    &json_obj_owned(&[
+                        (
+                            "reason".to_string(),
+                            Value::String("fast-path quiescent verification failed".to_string()),
+                        ),
+                        (
+                            "errors".to_string(),
+                            Value::Array(
+                                quiescent_errors
+                                    .iter()
+                                    .map(|e| Value::String(e.clone()))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                );
+                fail!(
+                    &format!(
+                        "fast-path verification degraded: {}",
+                        quiescent_errors.join("; ")
+                    ),
+                    "dxp4800 converge degraded (fast path)"
+                );
+            }
+            let notify_enqueue = if allow_env {
+                std::env::var("DXP4800_NOTIFY_ENQUEUE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+            } else {
+                "/usr/libexec/dxp4800/notify-enqueue".to_string()
+            };
+            let openssl = if allow_env {
+                std::env::var("DXP4800_OPENSSL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "openssl".to_string())
+            } else {
+                "openssl".to_string()
+            };
+            let store = crate::app_contract::ContractStore::default();
+            match crate::certmon::run_monitors(
+                data,
+                &store,
+                &notify_enqueue,
+                &openssl,
+                &paths.state_dir,
+                receipt,
+            ) {
+                Ok(errs) if !errs.is_empty() => {
+                    write_state(
+                        paths,
+                        DEGRADED_MARKER_FILE,
+                        &json_obj_owned(&[(
+                            "reason".to_string(),
+                            Value::String("fast-path certificate monitor failed".to_string()),
+                        )]),
+                    );
+                    fail!(
+                        &format!(
+                            "fast-path certificate monitor degraded: {}",
+                            errs.join("; ")
+                        ),
+                        "dxp4800 converge degraded (cert monitor)"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    write_state(
+                        paths,
+                        DEGRADED_MARKER_FILE,
+                        &json_obj_owned(&[(
+                            "reason".to_string(),
+                            Value::String("fast-path certificate monitor failed".to_string()),
+                        )]),
+                    );
+                    fail!(&e, "dxp4800 converge failed (certificate monitor)");
+                }
+            }
+            let _ = std::fs::remove_file(paths.state_dir.join(DEGRADED_MARKER_FILE));
             log("no-change converge (declaration already applied)");
             if pending_cleared && let Some(cur_gen) = current_generation(paths) {
                 let base = cur_gen
@@ -1747,7 +2499,7 @@ fn converge_apply(
     }
 
     // --- phase 0: runtime materialization FIRST ---
-    if let Err(e) = _resolve_data_refs(paths, data, receipt) {
+    if !forward_base_only && let Err(e) = _resolve_data_refs(paths, data, receipt) {
         return fail_with(
             paths,
             receipt,
@@ -1778,6 +2530,10 @@ fn converge_apply(
         &this_boot,
         files,
         fingerprint,
+        app_errors,
+        base_rejected_msg,
+        pre_pulled,
+        forward_base_only,
     )
 }
 

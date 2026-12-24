@@ -178,3 +178,61 @@ fn record_gate_appends_sorted_capped_records() {
     assert!(text.contains("no usable system-persist generation"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn int_field_reads_pretty_json_and_fails_loud() {
+    let dir = fresh("int-field");
+    let envs = HashMap::new();
+    let good = dir.join("held.json");
+    std::fs::write(
+        &good,
+        "{\n  \"datasets\": [\"tank/a\", \"tank/b\"],\n  \"held\": 2\n}\n",
+    )
+    .unwrap();
+    let (code, out) = run(&["int-field", &good.to_string_lossy(), "held"], &envs, None);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.trim(), "2");
+    // Malformed JSON, missing field, non-integer, negative and missing file
+    // must all fail loud (no silent 0 fallback).
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, "{\"held\":").unwrap();
+    assert_ne!(
+        run(&["int-field", &bad.to_string_lossy(), "held"], &envs, None).0,
+        0
+    );
+    assert_ne!(
+        run(
+            &["int-field", &good.to_string_lossy(), "missing"],
+            &envs,
+            None
+        )
+        .0,
+        0
+    );
+    let strv = dir.join("str.json");
+    std::fs::write(&strv, "{\"held\": \"2\"}").unwrap();
+    assert_ne!(
+        run(&["int-field", &strv.to_string_lossy(), "held"], &envs, None).0,
+        0
+    );
+    let neg = dir.join("neg.json");
+    std::fs::write(&neg, "{\"held\": -1}").unwrap();
+    assert_ne!(
+        run(&["int-field", &neg.to_string_lossy(), "held"], &envs, None).0,
+        0
+    );
+    assert_ne!(
+        run(
+            &[
+                "int-field",
+                &dir.join("nope.json").to_string_lossy(),
+                "held"
+            ],
+            &envs,
+            None
+        )
+        .0,
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

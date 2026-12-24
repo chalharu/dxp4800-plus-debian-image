@@ -29,6 +29,7 @@ export DXP4800_JSON_BIN
 export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
 export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
 export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"
+export DXP4800_NOTIFY_DEFAULTS="${REPO_ROOT}/builder/mkosi.skeleton/usr/share/dxp4800/notify-defaults"
 # Effective-zone target (alpha.14 §2): the fixture must NEVER touch the
 # test host's /etc/localtime — every run pins a scratch link instead.
 export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
@@ -54,8 +55,9 @@ seed_generation() { # $1 = gen name
     printf '[Timer]\n' > "${gen}/timers/dxp4800-smart-collect.timer"
     : > "${gen}/services/dxp4800-smart-collect.boot-want"
     printf 'IMAGE=x\n' > "${gen}/services/dxp4800-smart-collect.env"
-    printf 'K=V\n' > "${gen}/secrets/notify.env"
-    chmod 600 "${gen}/secrets/notify.env"
+    printf 'REPORT_EMAIL_FROM=a@example.invalid\n' > "${gen}/secrets/notify-gmail.env"
+    printf 'LINE_NOTIFY_ID=nid\n' > "${gen}/secrets/notify-line.env"
+    chmod 600 "${gen}/secrets/notify-gmail.env" "${gen}/secrets/notify-line.env"
     printf '[Container]\n' > "${gen}/quadlets/dxp4800-app-iscsi.container"
     printf '{"yaml_sha":"aaa","fingerprint":"bbb"}\n' > "${gen}/generation.json"
     ln -sfn "$1" "${SYS_PERSIST}/current"
@@ -84,7 +86,8 @@ grep -q 'POOLS="tank"' "${RUN}/dxp4800/zfs-pools.conf" || fail "happy: gate"
 grep -q "ZRAM_SIZE_MB=8192" "${RUN}/dxp4800/dxp4800-zram" || fail "happy: zram"
 [[ -f "${RUN}/modprobe.d/99-site-zfs.conf" ]] || fail "happy: modprobe"
 grep -q "IMAGE=x" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" || fail "happy: service env"
-[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "happy: secret env mode"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify-gmail.env")" == "600" ]] || fail "happy: gmail secret env mode"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify-line.env")" == "600" ]] || fail "happy: line secret env mode"
 grep -q '"degraded": false' "${GATE_LOG}" || fail "happy: gate log flag"
 grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
 # Review2 item-6: the gate record is per-boot attributable (a boot_id-scoped
@@ -97,6 +100,28 @@ else
     grep -q '"boot_id": null' "${GATE_LOG}" || fail "happy: gate log lacks null boot_id"
 fi
 
+# 1b. converge promotion mode: materializes production /run from current
+# while skipping boot-only PB-1 replay/unit queue (converge owns generator
+# and daemon-reload; a synchronous daemon-reload from inside the converge
+# service deadlocks boot-time convergence).
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+: > "${TMP}/calls"
+"${EARLY}" --materialize-production > "${TMP}/out1b" 2>&1 \
+    || fail "promote-runtime: materialize-production failed"
+grep -q "applied generation gen-aaa" "${TMP}/out1b" \
+    || fail "promote-runtime: did not materialize production runtime"
+grep -q "hostname nas102" "${TMP}/calls" \
+    || fail "promote-runtime: did not apply runtime state"
+[[ -f "${RUN}/dxp4800/secrets/notify-gmail.env" ]] \
+    || fail "promote-runtime: secrets not materialized"
+# Mode combinations are refused before any host mutation.
+if "${EARLY}" --materialize-production --generation-dir "${SYS_PERSIST}/gen-aaa" > "${TMP}/out1b-bad" 2>&1; then
+    fail "promote-runtime: combined mode must be refused"
+fi
+grep -q "cannot be combined" "${TMP}/out1b-bad" \
+    || fail "promote-runtime: combined-mode refusal lacks reason"
+
 # 2. generator links
 NORMAL="${TMP}/normal"
 export DXP4800_USR_LIB="${TMP}/usr-lib"
@@ -106,9 +131,130 @@ touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
 "${GENERATOR}" "${NORMAL}" || fail "generator exit"
 [[ -L "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen: timer want"
 [[ -L "${NORMAL}/multi-user.target.wants/dxp4800-smart-collect.service" ]] || fail "gen: boot-want"
-[[ -L "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet want"
-[[ "$(readlink "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service")" == "/run/systemd/system/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet want target"
+# Alpha.16: converge owns app startup; the generator stages the quadlet
+# definition but must NOT auto-enable it via default.target.wants.
+[[ ! -e "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet must not auto-start"
 [[ -L "${TMP}/containers/dxp4800-app-iscsi.container" ]] || fail "gen: quadlet source"
+
+# 2b. transition-time candidate override: converge replays/stages the new
+# generation BEFORE flipping current (current flips only after entry probe
+# success), so both scripts must honor the explicit candidate argument while
+# current still points at the old generation.
+cp -a "${SYS_PERSIST}/gen-aaa" "${SYS_PERSIST}/gen-cand"
+printf 'candidate\n' > "${SYS_PERSIST}/gen-cand/hostname"
+printf '[Timer]\nOnCalendar=*-*-* 03:15:00\n' > "${SYS_PERSIST}/gen-cand/timers/dxp4800-candidate.timer"
+printf 'SENTINEL-PROD\n' > "${RUN}/dxp4800/services/dxp4800-smart-collect.env"
+rm -rf "${NORMAL}" "${DXP4800_CONTAINERS_DIR}" "${TMP}/stage-cand"
+mkdir -p "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
+ln -sfn gen-aaa "${SYS_PERSIST}/current"
+: > "${TMP}/calls"
+# Fifth-review stage-only transition: --stage-dir materializes the
+# candidate runtime under the candidate root and touches NOTHING on the
+# production surface (/run, hostname, timezone, persist, gate).
+if "${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" > "${TMP}/out2b-fail" 2>&1; then
+    fail "override: --generation-dir without --stage-dir must fail stage-only contract"
+fi
+grep -q "requires --stage-dir" "${TMP}/out2b-fail" \
+    || fail "override: missing --stage-dir refusal lacks reason"
+if ! "${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" --stage-dir "${TMP}/stage-cand" > "${TMP}/out2b" 2>&1; then
+    fail "override: stage-only early-config failed: $(cat "${TMP}/out2b")"
+fi
+grep -q "staged generation gen-cand" "${TMP}/out2b" \
+    || fail "override: early-config did not stage the candidate generation"
+grep -q "hostname candidate" "${TMP}/calls" \
+    && fail "override: stage-only replay applied candidate hostname to the host"
+grep -q "SENTINEL-PROD" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" \
+    || fail "override: stage-only replay overwrote production /run services env"
+[[ ! -e "${RUN}/dxp4800/secrets/notify-gmail.env" || -f "${RUN}/dxp4800/secrets/notify-gmail.env" ]] \
+    || fail "override: production /run secrets surface mutated"
+[[ -f "${TMP}/stage-cand/systemd/network/10-site-enp6s0.network" ]] \
+    || fail "override: candidate runtime network not staged"
+grep -q "IMAGE=x" "${TMP}/stage-cand/dxp4800/services/dxp4800-smart-collect.env" \
+    || fail "override: candidate runtime service env not staged"
+[[ -f "${TMP}/stage-cand/dxp4800/secrets/notify-gmail.env" ]] \
+    || fail "override: candidate runtime secret not staged"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "override: stage-only early-config flipped current prematurely"
+# Candidate-root generator pass stages only candidate quadlets: timer
+# links keep the old generation's target until probes pass.
+rm -rf "${TMP}/cand-root"
+mkdir -p "${TMP}/cand-root/quadlets"
+cp "${SYS_PERSIST}/gen-cand/quadlets/dxp4800-app-iscsi.container" "${TMP}/cand-root/quadlets/"
+cp "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${TMP}/cand-root/quadlets/.keep"
+ln -sfn "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${NORMAL}/dxp4800-smart-collect.timer"
+"${GENERATOR}" "${NORMAL}" --generation-dir "${TMP}/cand-root" \
+    || fail "override: candidate generator exit"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "override: candidate staging overwrote production timer link before probe"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "override: generator flipped current prematurely"
+
+# 2b-net. network-only early materialization: converge needs the declared
+# network live before probes/pulls, but only /run/systemd/network/10-site-*
+# may change; hostname/timezone/current/runtime secrets stay untouched.
+# Stale site network files are pruned so a failed candidate cannot leave
+# an orphan declaration behind.
+printf 'PROD-NET\n' > "${RUN}/systemd/network/10-site-prod.network"
+printf 'SENTINEL-PROD\n' > "${RUN}/dxp4800/services/dxp4800-smart-collect.env"
+: > "${TMP}/calls"
+"${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" --materialize-network > "${TMP}/out2b-net" 2>&1 \
+    || fail "materialize-network: failed: $(cat "${TMP}/out2b-net")"
+grep -q "materialized network generation gen-cand" "${TMP}/out2b-net" \
+    || fail "materialize-network: missing materialized note"
+[[ -f "${RUN}/systemd/network/10-site-enp6s0.network" ]] \
+    || fail "materialize-network: declared network not written"
+[[ ! -e "${RUN}/systemd/network/10-site-prod.network" ]] \
+    || fail "materialize-network: stale site network not pruned"
+grep -q "SENTINEL-PROD" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" \
+    || fail "materialize-network: production runtime sentinel mutated"
+grep -q "hostname candidate" "${TMP}/calls" \
+    && fail "materialize-network: candidate hostname applied to host"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "materialize-network: current flipped prematurely"
+if "${EARLY}" --materialize-network > "${TMP}/out2b-net-bad1" 2>&1; then
+    fail "materialize-network: missing --generation-dir must be refused"
+fi
+grep -q "requires --generation-dir" "${TMP}/out2b-net-bad1" \
+    || fail "materialize-network: missing-generation refusal lacks reason"
+if "${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" --stage-dir "${TMP}/stage-cand" \
+    --materialize-network > "${TMP}/out2b-net-bad2" 2>&1; then
+    fail "materialize-network: combining with --stage-dir must be refused"
+fi
+if "${EARLY}" --materialize-production --materialize-network > "${TMP}/out2b-net-bad3" 2>&1; then
+    fail "materialize-network: combining with --materialize-production must be refused"
+fi
+
+# 2c. transition marker (daemon-reload during converge): a live marker
+# resolves the candidate root (quadlets only) without overwriting the
+# production timer surface and keeps stale old quadlet links staged; a
+# stale/dead marker is ignored, resolves current, and prunes.
+rm -rf "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
+mkdir -p "${NORMAL}" "${DXP4800_CONTAINERS_DIR}" "${RUN}/dxp4800"
+ln -sfn gen-aaa "${SYS_PERSIST}/current"
+ln -sfn "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${NORMAL}/dxp4800-smart-collect.timer"
+_marker="${RUN}/dxp4800/site-transition-generation"
+_boot="$(tr -d '\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+_start="$(sed 's/^.*) //' "/proc/$$/stat" 2>/dev/null | awk '{print $20}')"
+[[ -n "${_boot}" && -n "${_start}" ]] || fail "marker: proc metadata unavailable"
+printf '%s %s %s %s\n' "${_boot}" "$$" "${_start}" "${TMP}/cand-root" > "${_marker}"
+ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container"
+"${GENERATOR}" "${NORMAL}" || fail "marker: generator exit"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "marker: dead marker must not redirect generation resolution"
+[[ -L "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" ]] \
+    || fail "marker: stale container link pruned during transition"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "marker: transition resolution flipped current"
+printf '%s %s %s %s\n' "${_boot}" "999999" "${_start}" "${TMP}/cand-root" > "${_marker}"
+rm -rf "${DXP4800_CONTAINERS_DIR}"
+mkdir -p "${DXP4800_CONTAINERS_DIR}"
+ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container"
+"${GENERATOR}" "${NORMAL}" || fail "marker-stale: generator exit"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "marker-stale: dead marker must not redirect generation resolution"
+[[ ! -e "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" && ! -L "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" ]] \
+    || fail "marker-stale: ignored marker must allow stale quadlet prune"
+rm -f "${_marker}"
 
 # 3. last-good fallback when current dangles
 rm -f "${SYS_PERSIST}/current"
@@ -118,11 +264,14 @@ cp -a "${SYS_PERSIST}/gen-aaa/." "${SYS_PERSIST}/gen-bbb/"
 ln -sfn gen-bbb "${SYS_PERSIST}/last-good"
 printf 'nas103\n' > "${SYS_PERSIST}/gen-bbb/hostname"
 rm -rf "${RUN}"
-mkdir -p "${RUN}" "${PERSIST}"
+mkdir -p "${RUN}/systemd/network" "${PERSIST}"
+printf 'STALE\n' > "${RUN}/systemd/network/10-site-stale.network"
 : > "${TMP}/calls"
 "${EARLY}" > "${TMP}/out3" 2>&1
 grep -q "applied generation gen-bbb" "${TMP}/out3" || fail "last-good: not applied"
 grep -q "hostname nas103" "${TMP}/calls" || fail "last-good: hostname"
+[[ ! -e "${RUN}/systemd/network/10-site-stale.network" ]] \
+    || fail "last-good: stale site network not pruned on production replay"
 
 # 4. degraded: no generation at all
 rm -f "${SYS_PERSIST}/current" "${SYS_PERSIST}/last-good"
@@ -134,6 +283,10 @@ mkdir -p "${RUN}"
 [[ ! -s "${TMP}/calls" ]] || fail "degraded: hostname must not run"
 grep -q '"degraded": true' "${GATE_LOG}" || fail "degraded: gate log flag"
 [[ ! -e "${RUN}/systemd/network/10-site-enp6s0.network" ]] || fail "degraded: no network copy"
+[[ -f "${RUN}/dxp4800/notify/config.json" && -f "${RUN}/dxp4800/notify/routing.json" && -f "${RUN}/dxp4800/notify/uid-sources.json" ]] \
+    || fail "degraded: notify queue defaults not seeded"
+grep -q '"default_channels":\["gmail","line"\]' "${RUN}/dxp4800/notify/routing.json" \
+    || fail "degraded: notify default routing content"
 
 # 5. degraded notify: no generation, but the notify envelope decrypts so
 # gate-watch can still queue the degraded mail (PB-6). Best effort: no
@@ -151,20 +304,21 @@ rm -rf "${RUN}"
 mkdir -p "${RUN}"
 : > "${TMP}/calls"
 "${EARLY}" > "${TMP}/out5" 2>&1
-[[ -f "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env not provisioned"
-[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "degraded-notify: env not 0600"
-grep -q "REPORT_EMAIL_FROM" "${RUN}/dxp4800/secrets/notify.env" || fail "degraded-notify: env content"
+[[ -f "${RUN}/dxp4800/secrets/notify-gmail.env" ]] || fail "degraded-notify: gmail env not provisioned"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify-gmail.env")" == "600" ]] || fail "degraded-notify: gmail env not 0600"
+grep -q "REPORT_EMAIL_FROM" "${RUN}/dxp4800/secrets/notify-gmail.env" || fail "degraded-notify: gmail env content"
+[[ ! -e "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: combined env must not exist"
 # The degraded decrypt uses the same fixed operator-placed age key as the
 # converger (alpha.14 §2) — not whatever the environment happens to carry.
 grep -q "SOPS_AGE_KEY_FILE=${PERSIST}/user-persist/secrets/age-key.txt" "${TMP}/calls" \
     || fail "degraded-notify: fixed age key not passed"
 # No decryptor at all: still a healthy degraded boot, just no notify env.
-rm -f "${RUN}/dxp4800/secrets/notify.env" "${PERSIST}/deploy/tools/bin/sops"
+rm -f "${RUN}/dxp4800/secrets/notify-gmail.env" "${RUN}/dxp4800/secrets/notify-line.env" "${PERSIST}/deploy/tools/bin/sops"
 PATH_SAVED="${PATH}"
 PATH="/usr/bin:/bin"
 "${EARLY}" > "${TMP}/out6" 2>&1 || fail "degraded-notify: boot must not fail without sops"
 export PATH="${PATH_SAVED}"
-[[ ! -e "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env must be absent without sops"
+[[ ! -e "${RUN}/dxp4800/secrets/notify-gmail.env" ]] || fail "degraded-notify: env must be absent without sops"
 
 # 6. generator with no generation links nothing and exits 0
 rm -rf "${NORMAL}"

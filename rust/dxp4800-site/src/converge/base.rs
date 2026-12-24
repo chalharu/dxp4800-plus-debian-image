@@ -2,6 +2,14 @@
 
 use super::*;
 
+mod transition;
+pub(crate) use transition::{
+    candidate_link_liveness, candidate_runtime_root, cleanup_candidate_links,
+    gen_script_executable, prepare_transition_candidate, proc_starttime,
+    promote_production_runtime, remove_inactive_candidate_links, restore_production_runtime,
+    run_restore_early_config, stopped_units_for_names,
+};
+
 pub fn running_release(paths: &Paths) -> Option<String> {
     if let Some(o) = paths.running_override.clone() {
         return norm_release(Some(&o));
@@ -53,31 +61,9 @@ pub fn snapshot_generation(gen_dir: &Path) -> BTreeMap<String, Vec<u8>> {
     snap
 }
 
-/// Review7 item-2: every NTLM judgement keys on the samba app being
-/// ENABLED as well as `ntlm_auth != "disabled"`. Disabling the app while
-/// `ntlm_auth` stays `ntlmv2-only` is an opt-out, never an opt-in: it must
-/// not send the dedicated "NTLM enabled" mail.
-pub(super) fn samba_app(data: &Value) -> Option<&Value> {
-    data.get("apps")?
-        .as_array()?
-        .iter()
-        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
-}
-
-pub(super) fn samba_enabled(data: &Value) -> bool {
-    samba_app(data)
-        .and_then(|a| a.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-pub(super) fn samba_ntlm_auth(data: &Value) -> String {
-    samba_app(data)
-        .and_then(|a| a.get("params"))
-        .and_then(|p| p.get("ntlm_auth"))
-        .and_then(Value::as_str)
-        .unwrap_or("disabled")
-        .to_string()
+/// Contract-declared parameter opt-ins (generic; no app name literals).
+fn optin_posture(data: &Value) -> Vec<crate::generate::ParamOptIn> {
+    crate::generate::contract_optins(data)
 }
 
 /// Review7 item-3: stage (or repair) one secrets file for its service uid.
@@ -148,11 +134,14 @@ pub fn write_generation(
     std::fs::create_dir_all(&staging).map_err(|e| format!("generation staging failed: {e}"))?;
     let result: Result<(), String> = (|| {
         for (rel, (content, mode)) in files {
-            let dest = staging.join(rel);
+            let dest = crate::generate::safe_staging_dest(&staging, rel)?;
             if let Some(dir) = dest.parent() {
                 std::fs::create_dir_all(dir)
                     .map_err(|e| format!("generation staging failed: {e}"))?;
             }
+            // Re-check after mkdir so a pre-existing symlink component can
+            // never redirect the write outside staging.
+            let dest = crate::generate::safe_staging_dest(&staging, rel)?;
             std::fs::write(&dest, content)
                 .map_err(|e| format!("generation staging failed: {e}"))?;
             #[cfg(unix)]
@@ -160,12 +149,9 @@ pub fn write_generation(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(*mode));
             }
-            for (app_name, uid) in crate::generate::APP_SECRET_UID {
-                if rel == &format!("secrets/{app_name}.env") {
-                    // Review7 item-3: a failed chown is loud (the `let _`
-                    // swallow is gone); the owner/mode read-back lives in
-                    // ensure_secret_ownership.
-                    ensure_secret_ownership(&dest, *uid)
+            for (secret_rel, uid) in crate::generate::secret_ownership_plan(files) {
+                if rel == &secret_rel {
+                    ensure_secret_ownership(&dest, uid)
                         .map_err(|e| format!("generation staging failed: {e}"))?;
                 }
             }
@@ -240,33 +226,11 @@ pub fn write_generation(
             let _ = std::fs::rename(&staging, &final_dir);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        // current always flips; last-good follows only when no base reboot is pending.
-        let current = paths.system_persist.join("current");
-        let tmp_link = paths
-            .system_persist
-            .join(format!(".current-{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp_link);
-        #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&gen_name, &tmp_link);
-        #[cfg(not(unix))]
-        let _ = std::fs::write(&tmp_link, gen_name.as_bytes());
-        let _ = std::fs::rename(&tmp_link, &current);
-        let mark_last_good = meta
-            .get("mark_last_good")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if mark_last_good {
-            let last_good = paths.system_persist.join("last-good");
-            let tmp_good = paths
-                .system_persist
-                .join(format!(".last-good-{}", std::process::id()));
-            let _ = std::fs::remove_file(&tmp_good);
-            #[cfg(unix)]
-            let _ = std::os::unix::fs::symlink(&gen_name, &tmp_good);
-            #[cfg(not(unix))]
-            let _ = std::fs::write(&tmp_good, gen_name.as_bytes());
-            let _ = std::fs::rename(&tmp_good, last_good);
-        }
+        // Materialize the generation directory only. `current` and
+        // `last-good` are flipped AFTER the switch's entry probe succeeds
+        // (lifecycle) or after the full convergence completes (phase_three
+        // fallback when the lifecycle gate is disabled in fixtures). A
+        // crash before probes can never boot-replay an unprobed generation.
         prune_generations(paths, 5);
         Ok(final_dir)
     })
@@ -608,6 +572,152 @@ pub fn prune_oldest_first(
     None
 }
 
+/// Restores production runtime/network and clears candidate staging if a
+/// converge fails before the switch is finalized. The production runtime
+/// and unit links stay untouched during candidate staging/probing; only
+/// the declared network is applied early (it is needed for probes/pulls)
+/// and is restored from `current` (or image defaults when none exists) on
+/// any failure.
+struct CandidateProductionGuard<'a> {
+    paths: &'a Paths,
+    candidate_root: PathBuf,
+    network_changed: bool,
+    active: bool,
+}
+
+impl<'a> CandidateProductionGuard<'a> {
+    fn new(paths: &'a Paths, candidate_root: PathBuf, network_changed: bool) -> Self {
+        Self {
+            paths,
+            candidate_root,
+            network_changed,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CandidateProductionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let report_guard_failure = |paths: &Paths, msg: String| {
+            err(&msg);
+            write_state(
+                paths,
+                crate::converge::DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[
+                    (
+                        "reason".to_string(),
+                        Value::String("failure-path restore failed (degraded)".to_string()),
+                    ),
+                    ("error".to_string(), Value::String(msg.clone())),
+                ]),
+            );
+            let outcome = notify_summary(paths, "dxp4800 converge restore failed", &msg);
+            err(&format!("failure-path restore notification: {outcome}"));
+        };
+        // Never delete the definition of a still-running unit: when the
+        // rollback-incomplete marker write itself failed (or a crash left
+        // orphans), marker absence must not read as "safe to clean". Keep
+        // active units' links AND the candidate root for next-converge
+        // recovery, and end loud + degraded instead of silently cleaning.
+        let removal = remove_inactive_candidate_links(self.paths, &self.candidate_root);
+        // Fail-closed: anything unproven (still-running links, unknown
+        // liveness, or an unreadable link directory) retains links AND the
+        // candidate root for next-converge recovery, ending loud +
+        // degraded. Only a fully enumerated, all-inactive set cleans up.
+        let links_retained =
+            !removal.retained.is_empty() || !removal.unknown.is_empty() || !removal.dir_readable;
+        if links_retained {
+            let mut held = removal.retained.clone();
+            held.extend(removal.unknown.iter().cloned());
+            held.sort();
+            let why = if removal.dir_readable {
+                format!(
+                    "candidate links/root retained for unproven unit(s) {} (refusing to delete definitions without confirmed-inactive liveness; degraded, next converge recovers)",
+                    held.join(", ")
+                )
+            } else {
+                "candidate links/root retained: link directory unreadable, nothing proven stopped (refusing blind cleanup; degraded, next converge recovers)".to_string()
+            };
+            report_guard_failure(self.paths, why);
+            // Tenth-review finding 7: candidate units may still be running
+            // (marker-write failure with an active new generation).
+            // Restoring production links/network underneath running units
+            // is unverified, so the failure-path restore is skipped
+            // here: production stays as-is, the run stays loud +
+            // degraded, and the next converge — which stops retained
+            // units first — owns the restore. Only a fully enumerated,
+            // all-inactive set (nothing retained above) reaches the
+            // restore below.
+            err(
+                "failure-path production restore skipped: candidate units may still be running (marker-write failure with active new generation); leaving production untouched, degraded, next converge recovers after stopping retained units",
+            );
+            return;
+        }
+        match std::process::Command::new(&self.paths.early_config)
+            .arg("--materialize-production")
+            .env("DXP4800_GATE_LOG", "/dev/null")
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => report_guard_failure(
+                self.paths,
+                format!(
+                    "early-config failure-path restore exited {} (non-success; degraded): {}",
+                    o.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string()),
+                    String::from_utf8_lossy(&o.stderr)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                ),
+            ),
+            Err(e) => report_guard_failure(
+                self.paths,
+                format!(
+                    "early-config failure-path restore failed to spawn (non-success; degraded): {e}"
+                ),
+            ),
+        }
+        if self.network_changed {
+            match std::process::Command::new(&self.paths.systemctl)
+                .args(["restart", "systemd-networkd.service"])
+                .output()
+            {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => report_guard_failure(
+                    self.paths,
+                    format!(
+                        "networkd restart on failure restore exited {} (non-success; degraded)",
+                        o.status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    ),
+                ),
+                Err(e) => report_guard_failure(
+                    self.paths,
+                    format!(
+                        "networkd restart on failure restore failed to spawn: {e} (non-success; degraded)"
+                    ),
+                ),
+            }
+        }
+        if !links_retained {
+            let _ = std::fs::remove_dir_all(&self.candidate_root);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_zero(
     paths: &Paths,
@@ -631,6 +741,10 @@ pub(super) fn phase_zero(
     this_boot: &str,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
+    app_errors: &[String],
+    base_rejected_msg: Option<&str>,
+    pre_pulled: &[String],
+    forward_base_only: bool,
 ) -> i32 {
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -638,6 +752,11 @@ pub(super) fn phase_zero(
             if let Some(Value::Array(r)) = receipt.get_mut("refused") {
                 r.push(Value::String($note.to_string()));
             }
+            write_state(
+                paths,
+                crate::converge::DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[("reason".to_string(), Value::String($note.to_string()))]),
+            );
             let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
             receipt.insert(
                 "notify".to_string(),
@@ -662,8 +781,7 @@ pub(super) fn phase_zero(
         PathBuf::from("/etc/localtime")
     };
     let hook = allow_env() && tz_etc_link != Path::new("/etc/localtime");
-    let _long_running: std::collections::HashSet<&str> =
-        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+    let mut degraded_errors: Vec<String> = app_errors.to_vec();
 
     // --- phase 0: runtime materialization FIRST ---
     // (files/fingerprint already rendered by the caller; the generation
@@ -693,25 +811,46 @@ pub(super) fn phase_zero(
     let mut effective_sha = yaml_sha.to_string();
     let mark_last_good = base_action == "none" || pending_cleared;
     meta.insert("mark_last_good".to_string(), Value::Bool(mark_last_good));
-    let gen_dir = match write_generation(paths, files, &meta) {
-        Ok(d) => d,
-        Err(e) => {
-            fail!(
-                &format!("generation swap failed ({e})"),
-                "dxp4800 converge failed (generation)"
-            );
-        }
+    let old_gen_dir: Option<PathBuf> = current_generation(paths);
+    let old_entry_nft: Option<Vec<u8>> = old_gen_dir
+        .as_ref()
+        .map(|g| g.join("nftables/dxp4800-entry.nft"))
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(&p).ok());
+    let gen_dir_opt: Option<PathBuf> = if forward_base_only {
+        None
+    } else {
+        Some(match write_generation(paths, files, &meta) {
+            Ok(d) => d,
+            Err(e) => {
+                fail!(
+                    &format!("generation swap failed ({e})"),
+                    "dxp4800 converge failed (generation)"
+                );
+            }
+        })
     };
-    let _ = gen_dir;
-    // Boot-completeness replay: early-config into /run (gate recording suppressed).
-    if !changed.is_empty() {
-        let env_clear = false;
-        let _ = &env_clear;
-        let out = std::process::Command::new(&paths.early_config)
-            .env("DXP4800_GATE_LOG", "/dev/null")
-            .output();
+    let candidate_root_for_fail = gen_dir_opt
+        .as_deref()
+        .map(|g| candidate_runtime_root(paths, g));
+    // Boot-completeness replay: early-config into /run (gate recording
+    // suppressed). The replay targets the candidate generation explicitly:
+    // `current` stays on the old generation until entry probes succeed, so
+    // resolving the link here would replay stale files/runtime secrets.
+    if !forward_base_only && !changed.is_empty() {
+        let mut replay = std::process::Command::new(&paths.early_config);
+        replay.env("DXP4800_GATE_LOG", "/dev/null");
+        if let Some(cand) = candidate_root_for_fail.as_ref() {
+            let _ = std::fs::remove_dir_all(cand);
+            replay
+                .arg("--generation-dir")
+                .arg(gen_dir_opt.as_deref().unwrap_or(Path::new("")))
+                .arg("--stage-dir")
+                .arg(cand);
+        }
+        let out = replay.output();
         match out {
-            Ok(o) => {
+            Ok(o) if o.status.success() => {
                 let tail = String::from_utf8_lossy(&o.stdout)
                     .lines()
                     .last()
@@ -720,18 +859,100 @@ pub(super) fn phase_zero(
                     .take(160)
                     .collect::<String>();
                 if tail.is_empty() {
-                    note(receipt, "early-config replayed into /run");
+                    note(receipt, "early-config replay staged into candidate runtime");
                 } else {
-                    note(receipt, &format!("early-config replayed into /run: {tail}"));
+                    note(
+                        receipt,
+                        &format!("early-config replay staged into candidate runtime: {tail}"),
+                    );
                 }
             }
+            Ok(o) => {
+                let detail = String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>();
+                fail!(
+                    &format!(
+                        "candidate staging failed: early-config replay exited {} ({detail}); affected apps cannot be staged (no success receipt)",
+                        o.status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    ),
+                    "dxp4800 converge degraded (candidate staging)"
+                );
+            }
+            Err(e) if allow_env() && e.kind() == std::io::ErrorKind::NotFound => {
+                note(
+                    receipt,
+                    &format!("early-config replay skipped in fixture (binary absent): {e}"),
+                );
+            }
             Err(e) => {
-                note(receipt, &format!("early-config replay skipped: {e}"));
+                fail!(
+                    &format!(
+                        "candidate staging failed: early-config replay failed to spawn ({e}); affected apps cannot be staged (no success receipt)"
+                    ),
+                    "dxp4800 converge degraded (candidate staging)"
+                );
             }
         }
     }
-    // Early network: restart networkd when network files changed, then wait.
-    if changed.iter().any(|p| p.starts_with("network/")) {
+    let network_changed = !forward_base_only && changed.iter().any(|p| p.starts_with("network/"));
+    // The guard takes ownership of the candidate root; keep a clone for the
+    // failure-path liveness check (retention must not depend on the marker
+    // alone when its write failed).
+    let fail_candidate_root = candidate_root_for_fail.clone();
+    let mut production_guard = candidate_root_for_fail
+        .map(|cand| CandidateProductionGuard::new(paths, cand, network_changed));
+    // Early network: apply the declared network to production /run/systemd/
+    // network (probes and pulls require it) without touching runtime
+    // secrets/userdb/unit links, then restart networkd and wait. On any
+    // failure/rollback the guard restores current's network from `current`.
+    if network_changed {
+        if let Some(gdir) = gen_dir_opt.as_deref() {
+            let mut net = std::process::Command::new(&paths.early_config);
+            net.arg("--generation-dir")
+                .arg(gdir)
+                .arg("--materialize-network")
+                .env("DXP4800_GATE_LOG", "/dev/null");
+            match net.output() {
+                Ok(o) if o.status.success() => {
+                    note(receipt, "declared network materialized for probes");
+                }
+                Ok(o) => {
+                    fail!(
+                        &format!(
+                            "network materialization failed: exit {} {}",
+                            o.status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "signal".to_string()),
+                            String::from_utf8_lossy(&o.stderr)
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect::<String>()
+                        ),
+                        "dxp4800 converge failed (network)"
+                    );
+                }
+                Err(e) if allow_env() => {
+                    note(
+                        receipt,
+                        &format!("early-config network materialization skipped in fixture: {e}"),
+                    );
+                }
+                Err(e) => {
+                    fail!(
+                        &format!("network materialization failed to spawn: {e}"),
+                        "dxp4800 converge failed (network)"
+                    );
+                }
+            }
+        }
         if let Err(e) = run_cmd(
             &[&paths.systemctl, "restart", "systemd-networkd.service"],
             "restart networkd",
@@ -954,25 +1175,36 @@ pub(super) fn phase_zero(
             .get("reboot_policy")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let samba_ntlm = samba_ntlm_auth(data);
-        let samba_on = samba_enabled(data);
-        receipt.insert(
-            "samba_ntlm_auth".to_string(),
-            Value::String(samba_ntlm.clone()),
-        );
-        if samba_on && samba_ntlm != "disabled" {
-            let n =
-                format!("NTLM enabled (ntlm_auth={samba_ntlm} opt-in; Kerberos remains primary)");
-            log(&n);
-            note(receipt, &n);
+        let optins = optin_posture(data);
+        for o in &optins {
+            receipt.insert(o.receipt_key.clone(), Value::String(o.value.clone()));
+            if o.active {
+                log(&o.note);
+                note(receipt, &o.note);
+            }
         }
+        let posture_lines: Vec<String> = optins
+            .iter()
+            .map(|o| {
+                format!(
+                    "{}: {}{}",
+                    o.receipt_key,
+                    o.value,
+                    if o.active {
+                        format!(" ({})", o.note)
+                    } else {
+                        String::new()
+                    }
+                )
+            })
+            .collect();
         let stage_subject = if policy == "immediate" && !paths.no_reboot {
             format!("dxp4800 deploy staged: {want_release} (rebooting now)")
         } else {
             format!("dxp4800 deploy staged: {want_release} (reboot pending)")
         };
         let stage_body = format!(
-            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\nsamba_ntlm_auth: {ntlm}{ntlm_warn}\nboot_id: {boot}\npolicy: {policy}\n",
+            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\n{posture}\nboot_id: {boot}\npolicy: {policy}\n",
             host = std::fs::read_to_string("/proc/sys/kernel/hostname")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -999,12 +1231,7 @@ pub(super) fn phase_zero(
                         .join(" ")
                 })
                 .unwrap_or_default(),
-            ntlm = samba_ntlm,
-            ntlm_warn = if samba_on && samba_ntlm != "disabled" {
-                " (NTLM enabled opt-in)"
-            } else {
-                ""
-            },
+            posture = posture_lines.join("\n"),
             boot = this_boot,
             policy = policy,
         );
@@ -1051,10 +1278,52 @@ pub(super) fn phase_zero(
         }
         let _ = std::fs::remove_dir_all(&workdir);
     }
+    if forward_base_only {
+        // Old Base applied nothing from the forward declaration: no
+        // generation swap, no apps/datasets/nft/cert touches, no done
+        // marker. The new Base validates and converges the full
+        // declaration after reboot; full validation failure there rolls
+        // back and quarantines.
+        if let Some(msg) = base_rejected_msg {
+            err(msg);
+            if let Some(Value::Array(refused)) = receipt.get_mut("refused") {
+                refused.push(Value::String(msg.to_string()));
+            }
+            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+            return 1;
+        }
+        if base_action != "deploy" {
+            fail!(
+                "forward-compatible declaration required a newer Base but no Base deploy action was taken (refusing to report success without staging)",
+                "dxp4800 converge failed (forward base)"
+            );
+        }
+        let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                &format!("dxp4800 forward-compatible declaration: staged base {want_release} only"),
+                &body,
+            )),
+        );
+        let path = write_receipt(paths, &format!("converge-{stamp}.json"), receipt);
+        log(&format!(
+            "forward-compatible declaration staged base {want_release} only (old Base applied no app/generation changes; done marker waits for full validation on the new Base; receipt {})",
+            path.display()
+        ));
+        return 0;
+    }
+    let gen_dir = gen_dir_opt.expect("non-forward converge must have a generation dir");
     receipt.insert("reboot_pending".to_string(), Value::Bool(reboot_pending));
     // --- phase 2: apps pull ---
-    let mut pulled: Vec<String> = Vec::new();
+    // Images already pulled in the pre-contract phase are not pulled twice;
+    // pulled list still records all successfully pulled apps.
+    let mut pulled: Vec<String> = pre_pulled.to_vec();
     for name in pull_set {
+        if pre_pulled.iter().any(|n| n == name) {
+            continue;
+        }
         let image = want_images.get(name).cloned().unwrap_or_default();
         match run_cmd(
             &[&paths.podman, "pull", &image],
@@ -1063,10 +1332,10 @@ pub(super) fn phase_zero(
         ) {
             Ok(_) => pulled.push(name.clone()),
             Err(e) => {
-                fail!(
-                    &format!("app {name}: pull failed ({e})"),
-                    "dxp4800 converge failed (app pull)"
-                );
+                let msg = format!("app {name}: pull failed ({e})");
+                err(&msg);
+                note(receipt, &msg);
+                degraded_errors.push(msg);
             }
         }
     }
@@ -1074,8 +1343,31 @@ pub(super) fn phase_zero(
         "apps_pulled".to_string(),
         Value::Array(pulled.into_iter().map(Value::String).collect()),
     );
-    // --- phase 3: runtime services ---
-    if let Err(e) = phase_three(
+    // --- phase 3: datasets-apply -> mounts -> apps -> probes ---
+    match crate::datasets::converge_datasets(paths, &paths.user_persist, yaml_sha, receipt) {
+        Ok(held) => {
+            for h in held {
+                degraded_errors.push(h);
+            }
+        }
+        Err(e) => {
+            let _ = &degraded_errors;
+            fail!(
+                &format!("datasets-apply failed: {e}"),
+                "dxp4800 converge failed (datasets)"
+            );
+        }
+    }
+    // Production always applies nft. Fixture runs (DXP4800_ALLOW_ENV=1)
+    // apply only when an explicit nft stub hook is supplied so hermetic
+    // tests never touch host netfilter rules.
+    let apply_entry = !allow_env()
+        || (allow_env()
+            && std::env::var("DXP4800_NFT_BIN")
+                .ok()
+                .is_some_and(|v| !v.is_empty()));
+    let _ = old_entry_nft;
+    match phase_three(
         paths,
         receipt,
         data,
@@ -1088,8 +1380,91 @@ pub(super) fn phase_zero(
         &want_target,
         &tz_etc_link,
         hook,
+        old_gen_dir.as_deref(),
+        &gen_dir,
+        apply_entry,
     ) {
-        fail!(&e, "dxp4800 converge failed (services)");
+        Ok(()) => {
+            if let Some(g) = production_guard.as_mut() {
+                g.disarm();
+            }
+        }
+        Err(e) => {
+            // Retention must not depend on the marker alone: the marker
+            // write itself may have failed while new-generation units are
+            // still running. Liveness of candidate-defined units retains
+            // the links even when the marker is absent.
+            let retain_links = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+            // Ninth-review finding 5: liveness fail-closed. A failed probe
+            // is NOT "inactive": name the unproven units loud in the
+            // degraded reason. Retention itself stays with the
+            // failure-path guard below (remove_inactive_candidate_links
+            // removes only confirmed-inactive links and retains unproven
+            // ones), so the guard is deliberately NOT disarmed here: the
+            // marker is absent, and the guard's restore + loud "unproven
+            // unit(s)" degraded report is the next-converge recovery path.
+            let mut liveness_note = String::new();
+            if !retain_links && let Some(cand) = fail_candidate_root.as_ref() {
+                let live = candidate_link_liveness(&paths.systemctl, &paths.run_dir, cand);
+                if !live.dir_readable {
+                    liveness_note =
+                        "; candidate link directory unreadable, nothing proven stopped (unproven links retained fail-closed)"
+                            .to_string();
+                } else if !live.unknown.is_empty() {
+                    liveness_note = format!(
+                        "; liveness unknown for {} (probe failed, refusing to read as stopped; unproven links retained fail-closed)",
+                        live.unknown.join(", ")
+                    );
+                }
+            }
+            if retain_links {
+                // New-generation units may still be running and candidate
+                // links define them: keep candidate links/root for the next
+                // converge recovery (never remove definitions of running units).
+                if let Some(g) = production_guard.as_mut() {
+                    g.disarm();
+                }
+            }
+            fail!(
+                &format!(
+                    "{}{} (no silent success: lifecycle/entry switch rolled back or degraded)",
+                    e, liveness_note
+                ),
+                "dxp4800 converge failed (services)"
+            );
+        }
+    }
+    // Certificate expiry monitoring (severity escalates near expiry; queue
+    // dedup permits severity increases; unenqueueable warnings degrade loud).
+    {
+        let notify_enqueue = if allow_env() {
+            std::env::var("DXP4800_NOTIFY_ENQUEUE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+        } else {
+            "/usr/libexec/dxp4800/notify-enqueue".to_string()
+        };
+        let openssl = if allow_env() {
+            std::env::var("DXP4800_OPENSSL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "openssl".to_string())
+        } else {
+            "openssl".to_string()
+        };
+        let store = crate::app_contract::ContractStore::default();
+        match crate::certmon::run_monitors(
+            data,
+            &store,
+            &notify_enqueue,
+            &openssl,
+            &paths.state_dir,
+            receipt,
+        ) {
+            Ok(errs) => degraded_errors.extend(errs),
+            Err(e) => fail!(&e, "dxp4800 converge failed (certificate monitor)"),
+        }
     }
     // --- prune under disk pressure ---
     {
@@ -1228,6 +1603,139 @@ pub(super) fn phase_zero(
             "dxp4800 converge failed (stale mount)"
         );
     }
+    // Contract-declared parameter opt-ins: explicit in every receipt and
+    // announced once through the normal notify route when active.
+    let optins_final = optin_posture(data);
+    for o in &optins_final {
+        receipt.insert(o.receipt_key.clone(), Value::String(o.value.clone()));
+    }
+    let optin_failed_pending = read_state(paths, crate::converge::NTLM_NOTIFY_FAILED_FILE)
+        .and_then(|v| v.get("failed").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let any_active = optins_final.iter().any(|o| o.active);
+    for o in optins_final.iter().filter(|o| o.active) {
+        let already_noted = receipt
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|l| l.iter().any(|n| n.as_str().unwrap_or("") == o.note))
+            .unwrap_or(false);
+        if !already_noted {
+            note(receipt, &o.note);
+        }
+        let optin_changed = changed.iter().any(|p| p.contains(&o.app));
+        if o.enabled
+            && base_action == "none"
+            && receipt.get("deploy_notify").is_none()
+            && (optin_changed || optin_failed_pending)
+        {
+            let body = format!(
+                "host: {host}\nevent: {event}\n{key}: {value} ({note})\nbase_action: none (app-param-only switch; no slot redeploy)\n",
+                host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                event = o.event,
+                key = o.receipt_key,
+                value = o.value,
+                note = o.note,
+            );
+            let outcome = notify_summary(paths, &o.subject, &body);
+            receipt.insert("optin_notify".to_string(), Value::String(outcome.clone()));
+            receipt.insert("ntlm_notify".to_string(), Value::String(outcome.clone()));
+            if outcome.starts_with("notify sent")
+                || outcome.starts_with("notify queued")
+                || outcome.starts_with("notify skipped")
+            {
+                note(receipt, &format!("opt-in notification ({outcome})"));
+                let _ = std::fs::remove_file(
+                    paths
+                        .state_dir
+                        .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
+                );
+            } else {
+                note(
+                    receipt,
+                    &format!(
+                        "opt-in notification FAILED to send ({outcome}); posture stays explicit in the receipt"
+                    ),
+                );
+                write_state(
+                    paths,
+                    crate::converge::NTLM_NOTIFY_FAILED_FILE,
+                    &Value::Object({
+                        let mut m = Map::new();
+                        m.insert("failed".to_string(), Value::Bool(true));
+                        m
+                    }),
+                );
+            }
+        }
+    }
+    if !any_active {
+        let _ = std::fs::remove_file(
+            paths
+                .state_dir
+                .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
+        );
+    }
+    if !degraded_errors.is_empty() {
+        write_state(
+            paths,
+            crate::converge::DEGRADED_MARKER_FILE,
+            &json_obj_owned(&[
+                (
+                    "reason".to_string(),
+                    Value::String("converge ended degraded".to_string()),
+                ),
+                (
+                    "errors".to_string(),
+                    Value::Array(
+                        degraded_errors
+                            .iter()
+                            .map(|e| Value::String(e.clone()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        );
+        for e in &degraded_errors {
+            err(e);
+        }
+        let joined = degraded_errors.join("; ");
+        fail!(
+            &format!(
+                "converge degraded: {} app(s) failed; other apps converged (no silent success): {joined}",
+                degraded_errors.len()
+            ),
+            "dxp4800 converge degraded (apps)"
+        );
+    }
+    if let Some(msg) = base_rejected_msg {
+        // A rejected trial base is refused loudly (fetch must not retry it)
+        // while the healthy fallback slot still converges its apps/timers
+        // and blesses: this is a slot-specific trial rollback, not a
+        // full-validation failure of the running generation, so no
+        // degraded-gate marker is written here.
+        err(msg);
+        if let Some(Value::Array(refused)) = receipt.get_mut("refused") {
+            refused.push(Value::String(msg.to_string()));
+        }
+        let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                "dxp4800 converge degraded (base rejected)",
+                &body,
+            )),
+        );
+        write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+        return 1;
+    }
+    // Done marker is written only after full convergence of every enabled
+    // app in the current generation (degraded runs never mark done and
+    // therefore cannot be taken as a fast-path success next cycle).
     write_state(
         paths,
         DECLARATION_FILE,
@@ -1251,108 +1759,7 @@ pub(super) fn phase_zero(
         apps_state.insert("images".to_string(), Value::Object(images));
         write_state(paths, APPS_FILE, &Value::Object(apps_state));
     }
-    // Review2 item 3: every success receipt names the NTLM posture; the
-    // deploy-stage mail above already warns on opt-in. A silent opt-in is
-    // forbidden: ntlmv2-only must read as an explicit note.
-    // Review7 item-2: the note also requires the app to be enabled.
-    let samba_ntlm_final = samba_ntlm_auth(data);
-    receipt.insert(
-        "samba_ntlm_auth".to_string(),
-        Value::String(samba_ntlm_final.clone()),
-    );
-    if samba_enabled(data)
-        && samba_ntlm_final != "disabled"
-        && !receipt
-            .get("notes")
-            .and_then(Value::as_array)
-            .map(|l| {
-                l.iter()
-                    .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled"))
-            })
-            .unwrap_or(false)
-    {
-        note(
-            receipt,
-            &format!(
-                "NTLM enabled (ntlm_auth={samba_ntlm_final} opt-in; Kerberos remains primary)"
-            ),
-        );
-    }
-    // Review3 item-4: an app-param-only switch to ntlmv2-only (base_action
-    // none, so no deploy-stage mail) must still reach the normal notify
-    // route as an explicit exception to the silent-success policy.
-    // Review4 item-5: suppress resends (notify only when the samba
-    // generation changed this run), never notify when disabled, and
-    // record the sender outcome honestly (a FAILED send is a loud note,
-    // never a false "sent").
-    // Review5 item-4: a FAILED send must be retried on the next run even
-    // with no changes (the failed marker owns the resend); success or a
-    // disabled posture clears it. Disabled never notifies, never marks.
-    let ntlm_failed_pending = read_state(paths, crate::converge::NTLM_NOTIFY_FAILED_FILE)
-        .and_then(|v| v.get("failed").and_then(Value::as_bool))
-        .unwrap_or(false);
-    let ntlm_switch_changed = changed.iter().any(|p| p.contains("samba"));
-    // Review7 item-2: the dedicated mail fires only while the samba app
-    // is enabled. Flipping enabled true->false with ntlmv2-only kept is
-    // an opt-out: no enable mail, marker cleared below.
-    if samba_enabled(data)
-        && samba_ntlm_final != "disabled"
-        && base_action == "none"
-        && receipt.get("deploy_notify").is_none()
-        && (ntlm_switch_changed || ntlm_failed_pending)
-    {
-        let ntlm_subject = "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)";
-        let ntlm_body = format!(
-            "host: {host}\nevent: NTLM opt-in active\nsamba_ntlm_auth: {ntlm} (NTLM enabled opt-in; Kerberos remains primary)\nbase_action: none (app-param-only switch; no slot redeploy)\n",
-            host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".to_string()),
-            ntlm = samba_ntlm_final,
-        );
-        let ntlm_notify = notify_summary(paths, ntlm_subject, &ntlm_body);
-        receipt.insert(
-            "ntlm_notify".to_string(),
-            Value::String(ntlm_notify.clone()),
-        );
-        if ntlm_notify.starts_with("notify sent")
-            || ntlm_notify.starts_with("notify queued")
-            || ntlm_notify.starts_with("notify skipped")
-        {
-            note(
-                receipt,
-                &format!("NTLM opt-in notification ({ntlm_notify})"),
-            );
-            let _ = std::fs::remove_file(
-                paths
-                    .state_dir
-                    .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
-            );
-        } else {
-            note(
-                receipt,
-                &format!(
-                    "NTLM opt-in notification FAILED to send ({ntlm_notify}); posture stays ntlmv2-only in the receipt"
-                ),
-            );
-            write_state(
-                paths,
-                crate::converge::NTLM_NOTIFY_FAILED_FILE,
-                &Value::Object({
-                    let mut m = Map::new();
-                    m.insert("failed".to_string(), Value::Bool(true));
-                    m
-                }),
-            );
-        }
-    } else if samba_ntlm_final == "disabled" {
-        let _ = std::fs::remove_file(
-            paths
-                .state_dir
-                .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
-        );
-    }
+    let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::DEGRADED_MARKER_FILE));
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results, the deploy-stage completion above, and the NTLM
     // opt-in exception just above notify.
@@ -1397,11 +1804,221 @@ pub(super) fn json_obj_owned(pairs: &[(String, Value)]) -> Value {
     Value::Object(m)
 }
 
+const TRANSITION_MARKER_REL: &str = "dxp4800/site-transition-generation";
+
+/// Live transition marker consumed by `dxp4800-site-generator`: a
+/// systemd `daemon-reload` during convergence re-runs generators with
+/// the old `current` link, so the generator needs the candidate path
+/// without flipping `current` early. The marker lives in volatile /run,
+/// is bound to this boot_id + PID + proc starttime (dead/stale markers
+/// are ignored), and is removed on every success/failure path.
+struct TransitionMarker {
+    path: PathBuf,
+}
+
+impl TransitionMarker {
+    fn install(paths: &Paths, gen_dir: &Path) -> Result<Self, String> {
+        let path = paths.run_dir.join(TRANSITION_MARKER_REL);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("transition marker dir failed: {e}"))?;
+        }
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let pid = std::process::id();
+        let start = proc_starttime(pid);
+        let tmp = path.with_extension(format!("tmp-{pid}"));
+        let line = format!("{boot_id} {pid} {start} {}\n", gen_dir.display());
+        std::fs::write(&tmp, line).map_err(|e| format!("transition marker write failed: {e}"))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("transition marker publish failed: {e}"))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TransitionMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Next-converge recovery for an incomplete rollback: stop any still-running
+/// new-generation units FIRST (candidate links/root are retained until this
+/// stop is confirmed), then remove candidate links/root, restore production
+/// runtime/unit links from `current`, and restart the stopped old units.
+/// Returns loud errors without clearing the marker on any step failure.
+pub(super) fn recover_incomplete_rollback(paths: &Paths) -> Result<(), String> {
+    if !crate::lifecycle::rollback_incomplete_present(&paths.system_persist) {
+        // Marker-absent recovery: a failed marker write (or a crash) can
+        // leave candidate links behind whose units are still running. There
+        // is no marker plan to follow, so stop the running orphans first,
+        // then remove the links and restore production runtime exactly like
+        // the marker path. Inactive leftovers are harmless copies and are
+        // removed with the same cleanup.
+        return recover_orphaned_candidate_units(paths);
+    }
+    let marker = crate::lifecycle::read_rollback_incomplete(&paths.system_persist)?;
+    err(&format!(
+        "recovering incomplete rollback ({}): stopping {} retained new unit(s) before removing candidate links",
+        marker.reason,
+        marker.running_new_units.len()
+    ));
+    for (app, unit) in &marker.running_new_units {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "stop", unit],
+            &format!("rollback recovery: stop new {app} ({unit})"),
+            None,
+        ) {
+            return Err(format!(
+                "incomplete rollback recovery failed: cannot stop retained new unit {unit} for {app} ({e}); candidate links retained, marker kept for next converge"
+            ));
+        }
+    }
+    // New stop confirmed: now remove candidate-only links, restore
+    // production runtime from current, and daemon-reload consistently.
+    let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+    let sysdir = paths.run_dir.join("containers/systemd");
+    if let Ok(rd) = std::fs::read_dir(&sysdir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if let Ok(target) = std::fs::read_link(&path)
+                && target.starts_with(&cand_prefix)
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                return Err(format!(
+                    "incomplete rollback recovery: remove candidate link {} failed: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let mut receipt = Map::new();
+    run_restore_early_config(paths, &mut receipt)?;
+    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    if gen_script_executable(gen_script) {
+        run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "rollback recovery runtime unit restore",
+            None,
+        )?;
+    } else if !allow_env() {
+        return Err(format!(
+            "incomplete rollback recovery: runtime unit restore unavailable ({gen_script} missing or not executable)"
+        ));
+    }
+    run_cmd(
+        &[&paths.systemctl, "daemon-reload"],
+        "rollback recovery daemon-reload",
+        None,
+    )?;
+    if let Ok(rd) = std::fs::read_dir(&cand_prefix) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Err(e) = std::fs::remove_dir_all(&p) {
+                return Err(format!(
+                    "incomplete rollback recovery: remove candidate root {} failed: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    for (app, unit) in &marker.old_restarts {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "start", unit],
+            &format!("rollback recovery: restart old {app} ({unit})"),
+            None,
+        ) {
+            return Err(format!(
+                "incomplete rollback recovery: restart old unit {unit} for {app} failed ({e}); marker kept"
+            ));
+        }
+    }
+    crate::lifecycle::clear_rollback_incomplete(&paths.system_persist)?;
+    err(&format!(
+        "recovered incomplete rollback ({}): new units stopped, candidate links removed, old units restarted",
+        marker.reason
+    ));
+    Ok(())
+}
+
+/// Marker-less orphan recovery for next converge: stop still-running units
+/// defined by leftover candidate links (the marker write failed or the
+/// process died before marking), then remove the links, restore production
+/// runtime, and continue the converge from a clean surface. Loud on every
+/// step; a failed stop keeps the links and fails the converge so the next
+/// run retries instead of silently cleaning.
+fn recover_orphaned_candidate_units(paths: &Paths) -> Result<(), String> {
+    let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+    // Ninth-review finding 5: liveness fail-closed. An unproven unit is
+    // NOT "no orphan": unknown liveness (or an unreadable link directory)
+    // fails the recovery loud + degraded with links retained, never a
+    // silent success that leaves a running new generation behind.
+    let live = candidate_link_liveness(&paths.systemctl, &paths.run_dir, &cand_prefix);
+    if !live.dir_readable {
+        return Err(
+            "orphan candidate recovery failed: candidate link directory unreadable, nothing proven stopped; candidate links retained for next converge"
+                .to_string(),
+        );
+    }
+    if !live.unknown.is_empty() {
+        return Err(format!(
+            "orphan candidate recovery failed: liveness unknown for {} (probe failed, refusing to read as stopped); candidate links retained for next converge",
+            live.unknown.join(", ")
+        ));
+    }
+    let active = live.active;
+    if active.is_empty() {
+        return Ok(());
+    }
+    err(&format!(
+        "recovering marker-less orphaned candidate units (rollback marker missing, {} still running): stopping before removing candidate links",
+        active.join(", ")
+    ));
+    for unit in &active {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "stop", unit],
+            &format!("orphan recovery: stop {unit}"),
+            None,
+        ) {
+            return Err(format!(
+                "orphan candidate recovery failed: cannot stop still-running unit {unit} ({e}); candidate links retained for next converge"
+            ));
+        }
+    }
+    // Stops confirmed: remove every leftover candidate link generation-wide,
+    // restore production runtime from `current`, and drop staged roots.
+    cleanup_candidate_links(paths, &cand_prefix);
+    let mut receipt = Map::new();
+    run_restore_early_config(paths, &mut receipt)?;
+    run_cmd(
+        &[&paths.systemctl, "daemon-reload"],
+        "orphan recovery daemon-reload",
+        None,
+    )?;
+    if let Ok(rd) = std::fs::read_dir(&cand_prefix) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Err(e) = std::fs::remove_dir_all(&p) {
+                return Err(format!(
+                    "orphan candidate recovery: remove candidate root {} failed: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    err(&format!(
+        "recovered marker-less orphaned candidate units: stopped {}, candidate links removed",
+        active.join(", ")
+    ));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_three(
     paths: &Paths,
     receipt: &mut Map<String, Value>,
-    _data: &Value,
+    data: &Value,
     changed: &[String],
     want_enabled: &[String],
     stopped: &[String],
@@ -1411,19 +2028,29 @@ pub(super) fn phase_three(
     want_target: &str,
     tz_etc_link: &Path,
     hook: bool,
+    old_gen_dir: Option<&Path>,
+    new_gen_dir: &Path,
+    apply_entry: bool,
 ) -> Result<(), String> {
+    let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
     let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
     let gen_changed = changed.iter().any(|p| {
         p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
     });
+    // Stage candidate quadlets/runtime under a candidate root; the
+    // production /run and systemd link surfaces are not rewritten before
+    // entry probes succeed. The transition marker resolves this candidate
+    // root only for daemon-reload generator passes during convergence.
+    let candidate_root = prepare_transition_candidate(paths, new_gen_dir)?;
+    let transition_marker = match TransitionMarker::install(paths, &candidate_root) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&candidate_root);
+            return Err(e);
+        }
+    };
     if gen_changed {
-        let present = Path::new(gen_script).is_file()
-            && std::process::Command::new("test")
-                .arg("-x")
-                .arg(gen_script)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+        let present = gen_script_executable(gen_script);
         if !present {
             if allow_env() {
                 note(
@@ -1433,51 +2060,57 @@ pub(super) fn phase_three(
                     ),
                 );
             } else {
+                drop(transition_marker);
+                let _ = restore_production_runtime(paths, &candidate_root, receipt);
                 return Err(format!(
                     "runtime unit sync unavailable ({gen_script} missing or not executable) while generated units changed"
                 ));
             }
         }
     }
-    if gen_changed
-        && Path::new(gen_script).is_file()
-        && std::process::Command::new("test")
-            .arg("-x")
-            .arg(gen_script)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    {
-        run_cmd(
-            &[gen_script, "/run/systemd/system"],
+    if gen_changed && gen_script_executable(gen_script) {
+        // Candidate-only unit sync: the candidate root carries remapped
+        // app quadlets and no timers/services, so production timer/service
+        // links are untouched until probes pass. The old generation's unit
+        // files remain staged (KEEP_STALE=1) through the switch/drain.
+        let mut gen_env = BTreeMap::new();
+        gen_env.insert("DXP4800_GENERATOR_KEEP_STALE".to_string(), "1".to_string());
+        if let Err(e) = run_cmd(
+            &[
+                gen_script,
+                "/run/systemd/system",
+                "--generation-dir",
+                &candidate_root.to_string_lossy(),
+            ],
             "runtime unit sync",
-            None,
-        )?;
+            Some(&gen_env),
+        ) {
+            drop(transition_marker);
+            let restore = restore_production_runtime(paths, &candidate_root, receipt);
+            return Err(match restore {
+                Ok(()) => e,
+                Err(re) => format!("{e}; {re}"),
+            });
+        }
     }
     // PB-2: generated units are enabled BY the generator (its
     // default.target.wants symlink IS the enablement; `systemctl
     // enable` refuses generated units with "transient or generated").
     // So: stop removed/disabled apps while their units are still
     // loaded, THEN reload, then restart starters. `enable/disable
-    // --runtime` must never touch generated units.
-    for name in stopped {
+    // --runtime` must never touch generated units. Instance-suffixed
+    // generation units are resolved from the old generation's quadlets
+    // (plus the legacy unsuffixed fallback), never guessed.
+    for (name, unit) in stopped_units_for_names(old_gen_dir, stopped) {
         match run_cmd(
-            &[
-                &paths.systemctl,
-                "stop",
-                &format!("dxp4800-app-{name}.service"),
-            ],
+            &[&paths.systemctl, "stop", &unit],
             &format!("stop disabled {name}"),
             None,
         ) {
             Ok(_) => {}
             Err(e) => {
                 let probe = std::process::Command::new(&paths.systemctl)
-                    .args([
-                        "is-active",
-                        "--quiet",
-                        &format!("dxp4800-app-{name}.service"),
-                    ])
+                    .args(["is-active", "--quiet", &unit])
                     .output();
                 match probe {
                     Ok(o) if o.status.success() => {
@@ -1492,20 +2125,107 @@ pub(super) fn phase_three(
     }
     if changed.iter().any(|p| {
         p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
-    }) {
-        run_cmd(&[&paths.systemctl, "daemon-reload"], "daemon-reload", None)?;
+    }) && let Err(e) = run_cmd(&[&paths.systemctl, "daemon-reload"], "daemon-reload", None)
+    {
+        drop(transition_marker);
+        let restore = restore_production_runtime(paths, &candidate_root, receipt);
+        return Err(match restore {
+            Ok(()) => e,
+            Err(re) => format!("{e}; {re}"),
+        });
     }
-    for name in apps_start_long {
-        run_cmd(
-            &[
-                &paths.systemctl,
-                "restart",
-                &format!("dxp4800-app-{name}.service"),
-            ],
-            &format!("start {name}"),
-            None,
-        )?;
+    if crate::lifecycle::lifecycle_enforced() {
+        // Alpha.16 B-plan: converge owns startup after mount readback,
+        // ownership checks, dependency ordering and ready probes.
+        let lifecycle_errors = crate::lifecycle::start_enabled_apps(
+            &paths.systemctl,
+            &paths.podman,
+            &paths.state_dir,
+            &paths.system_persist,
+            data,
+            &paths.user_persist,
+            changed,
+            want_enabled,
+            receipt,
+            old_gen_dir,
+            new_gen_dir,
+            apply_entry,
+        );
+        if !lifecycle_errors.is_empty() {
+            let rollback_incomplete =
+                crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+            // Rollback restored current/last-good to the old generation (or
+            // kept a degraded first-deploy candidate current). Drop the
+            // candidate marker first. If rollback could not confirm the new
+            // generation stopped (or old DNAT restore failed), retain
+            // candidate-only unit links/root so running definitions are not
+            // lost; next converge recovers by stopping new first.
+            drop(transition_marker);
+            let mut parts = vec![format!(
+                "lifecycle: {} app(s) failed (degraded): {}",
+                lifecycle_errors.len(),
+                lifecycle_errors.join("; ")
+            )];
+            if rollback_incomplete {
+                parts.push(
+                    "rollback incomplete: new generation may still be running; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)"
+                        .to_string(),
+                );
+            } else {
+                // Marker-absent liveness check: the marker write itself may
+                // have failed while the new generation is still running, so
+                // marker absence alone must not trigger the restore (its
+                // link cleanup would delete running units' definitions).
+                // Fail-closed: confirmed-active, unknown liveness, and an
+                // unreadable link directory ALL defer exactly like the
+                // marked path; only a fully enumerated, all-inactive set
+                // restores. Next converge recovers.
+                let live =
+                    candidate_link_liveness(&paths.systemctl, &paths.run_dir, &candidate_root);
+                let mut unproven = live.active.clone();
+                unproven.extend(live.unknown.iter().cloned());
+                unproven.sort();
+                if !live.dir_readable {
+                    parts.push(
+                        "rollback incomplete (marker unwritten): candidate link directory unreadable, nothing proven stopped; candidate unit links/root retained and production restore/daemon-reload deferred (next converge detects and recovers)"
+                            .to_string(),
+                    );
+                } else if unproven.is_empty() {
+                    if let Err(e) = restore_production_runtime(paths, &candidate_root, receipt) {
+                        parts.push(format!("rollback runtime restore failed: {e}"));
+                    }
+                } else {
+                    parts.push(format!(
+                        "rollback incomplete (marker unwritten): {} still running or unproven; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)",
+                        unproven.join(", ")
+                    ));
+                }
+            }
+            return Err(parts.join("; "));
+        }
+    } else {
+        for name in apps_start_long {
+            run_cmd(
+                &[
+                    &paths.systemctl,
+                    "restart",
+                    &format!("dxp4800-app-{name}.service"),
+                ],
+                &format!("start {name}"),
+                None,
+            )?;
+        }
     }
+    crate::lifecycle::flip_current_link(&paths.system_persist, new_gen_dir)
+        .map_err(|e| format!("current flip failed after entry probes: {e}"))?;
+    crate::lifecycle::advance_last_good(&paths.system_persist, new_gen_dir)
+        .map_err(|e| format!("last-good advance failed after successful convergence: {e}"))?;
+    // Blue/green succeeded and current/last-good point at the new
+    // generation: drop the transition marker, materialize production /run
+    // from the new generation and link/prune production units (old stale
+    // quadlets disappear from systemd) only now, after probes/drain.
+    drop(transition_marker);
+    promote_production_runtime(paths, &candidate_root, gen_script, gen_changed, receipt)?;
     // Timezone canonical is the generation.
     let tz_link_ok = || -> bool {
         let Ok(actual) = std::fs::read_link(tz_etc_link) else {
@@ -1603,21 +2323,23 @@ pub(super) fn phase_three(
             return Err("btrfs root but booted slot not detectable (flag state unknown); refusing a possibly-writable success receipt".to_string());
         }
         if !hook_n {
-            tz_quiet_display_verify(
+            tz_quiet_display_verify_with_timers(
                 paths,
                 receipt,
                 want_tz,
                 false,
                 Some(want_enabled.iter().cloned().collect()),
+                Some(&decl_timers),
             )
             .map_err(|e| format!("stale zone display on normal path: {e}"))?;
             if tz_rezone_pending(paths) {
-                tz_nudge_consumers(
+                tz_nudge_consumers_with_timers(
                     paths,
                     receipt,
                     want_tz,
                     false,
                     Some(want_enabled.iter().cloned().collect()),
+                    Some(&decl_timers),
                 )
                 .map_err(|e| format!("pending timer re-zone on normal path: {e}"))?;
                 note(receipt, "pending timer re-zone completed on normal path");
@@ -1626,7 +2348,14 @@ pub(super) fn phase_three(
     }
     if tz_rebound {
         let want_set: BTreeSet<String> = want_enabled.iter().cloned().collect();
-        tz_nudge_consumers(paths, receipt, want_tz, hook, Some(want_set))?;
+        tz_nudge_consumers_with_timers(
+            paths,
+            receipt,
+            want_tz,
+            hook,
+            Some(want_set),
+            Some(&decl_timers),
+        )?;
     }
     // Changed timers take effect without a reboot: start the ones not active.
     let mut timer_units: Vec<String> = Vec::new();
@@ -1639,19 +2368,13 @@ pub(super) fn phase_three(
         }
     }
     if changed.is_empty() {
-        timer_units.extend(tz_expected_declaration_timers(want_enabled));
+        timer_units.extend(decl_timers.iter().cloned());
     }
     timer_units.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
     let mut seen = std::collections::HashSet::new();
     timer_units.retain(|u| seen.insert(u.clone()));
     timer_units.sort();
     for unit in &timer_units {
-        if unit == "dxp4800-borg-backup.timer" && !want_enabled.iter().any(|n| n == "borg") {
-            continue;
-        }
-        if unit == "dxp4800-smart-collect.timer" && !want_enabled.iter().any(|n| n == "smart") {
-            continue;
-        }
         let en = std::process::Command::new(&paths.systemctl)
             .args(["is-enabled", "--quiet", unit])
             .output()

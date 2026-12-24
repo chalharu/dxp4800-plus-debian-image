@@ -108,7 +108,7 @@ procedure in [docs/release.md](release.md).
 LIO targetcli, borg, the standalone Samba member, the MIT KDC legacy,
 OpenLDAP, and the Heimdal KDC) plus the shared base pin (`base.pin`,
 the digest anchor every `FROM` line must equal). Samba, the MIT KDC,
-LDAP and Heimdal are the exceptions: they track Samba 4.25.3 /
+LDAP and Heimdal are the exceptions: they track Samba 4.25.4 /
 MIT krb5 1.22.3 / OpenLDAP 2.6.14 / Heimdal 7.8, which Debian trixie does
 not carry, so they pin `base-forky.pin` (Debian forky) and exact apt
 versions instead — the OS image stays on trixie.
@@ -117,7 +117,6 @@ image with an in-image probe (`smartctl --version`, `borg --version`,
 `targetcli --version`; samba's destructive `--smoke` runs against a
 throwaway LDAP + Heimdal pod and proves kinit + Kerberos-only SMB +
 NTLM refusal + guest refusal + Private/%U isolation + fruit read/write;
-the MIT kdc's `--smoke` proves realm provisioning + kinit + keytab
 read-back; ldap's `--smoke` proves ldappasswd sync, negatives, ldaps,
 and slapcat; heimdal's `--smoke` proves rotation + drift + keytab — no
 network peer beyond loopback), and saves deterministic

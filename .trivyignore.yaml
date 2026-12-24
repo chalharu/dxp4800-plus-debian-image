@@ -12,3 +12,9 @@ misconfigurations:
       - "tools/tool-images/dxp4800-samba.Containerfile"
     statement: "smbd needs root to switch to each share user's uid; non-root exits 1 (measured)"
     expired_at: "2027-06-30T00:00:00Z"
+  - id: AVD-DS-0002
+    paths:
+      - "dxp4800-discovery.Containerfile"
+      - "tools/tool-images/dxp4800-discovery.Containerfile"
+    statement: "avahi/wsdd2 need root for host-network discovery sockets; measured minimal caps, no share serving"
+    expired_at: "2027-06-30T00:00:00Z"

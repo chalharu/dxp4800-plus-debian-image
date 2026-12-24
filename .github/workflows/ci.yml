@@ -85,8 +85,6 @@ jobs:
             rust/target
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-lint-${{ runner.os }}-
       - name: Verify actions lockfile is current
         env:
           # gh-actions-lock resolves tags via the API; authenticate with the
@@ -95,6 +93,35 @@ jobs:
         run: |
           gh extension install github/gh-actions-lock
           gh actions-lock --no-fix
+      - name: Install pinned Lean 4 toolchain (elan release + lean-toolchain)
+        env:
+          ELAN_TAG: v4.5.0
+          ELAN_INIT_SHA256: a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -fsSL -o elan-init.sh \
+            "https://raw.githubusercontent.com/leanprover/elan/${ELAN_TAG}/elan-init.sh"
+          printf '%s  elan-init.sh\n' "${ELAN_INIT_SHA256}" | sha256sum -c -
+          sh ./elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Lean proofs
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          TOOLCHAIN="$(tr -d '[:space:]' < lean-toolchain)"
+          [[ -n "${TOOLCHAIN}" ]] || { echo "error: lean-toolchain is empty" >&2; exit 1; }
+          elan toolchain install "${TOOLCHAIN}"
+          WANT_LEAN="${TOOLCHAIN##*:}"
+          WANT_LEAN="${WANT_LEAN#v}"
+          LEAN_VERSION="$(lean --version)"
+          echo "${LEAN_VERSION}"
+          [[ "${LEAN_VERSION}" == *"${WANT_LEAN}"* ]] \
+            || { echo "error: lean --version does not match pinned ${TOOLCHAIN}" >&2; exit 1; }
+          for f in proofs/alpha16/*.lean; do
+            echo "== lean ${f}"
+            lean "${f}"
+          done
       - name: Install linters
         run: |
           sudo apt-get update
@@ -177,7 +204,7 @@ jobs:
   # branch-protection checks, and publish-release still needs lint, so a
   # release can never ship unlinted code.
   build:
-    name: build and verify artifacts
+    name: build artifacts (image + tarball + UKIs)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -196,8 +223,6 @@ jobs:
             rust/target
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           key: cargo-build-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-build-${{ runner.os }}-
       # Tag builds only: the tag name is the single source of truth for the
       # version. Overwrite IMAGE_VERSION in the workspace so build.sh, the
       # SBOM step and every artifact name pick it up untouched. Non-tag
@@ -221,12 +246,14 @@ jobs:
           echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
           mkosi --version
       # actions/cache is pinned by .github/workflows/actions.lock (the lint
-      # job verifies the lockfile). The apt key is a static generation
-      # (bump v1 when a package list below changes): hashing this workflow
-      # file would bust the cache on every CI comment/timeout tweak, while a
-      # stale deb can never break an install (missing packages simply
-      # download). restore-keys let feature branches reuse the main
-      # branch's warm cache. The runner-owned dir (not /var/cache) keeps
+      # job verifies the lockfile). The apt key hashes the package list
+      # (.github/apt/ci-build.txt): editing the list busts the cache
+      # automatically, so no manual key bump is needed; hashing this
+      # workflow file instead would bust the cache on every CI
+      # comment/timeout tweak. A stale deb can never break an install
+      # (missing packages simply download). No restore-keys prefix
+      # fallback: a list change rebuilds cold rather than reusing a cache
+      # from another package set. The runner-owned dir (not /var/cache) keeps
       # the tar-as-runner save readable without fighting system perms —
       # a bare /var/cache save fails on the root-owned partial/ subdir.
       - name: Prepare apt cache directory
@@ -244,9 +271,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-build.txt') }}
       - name: Hash builder inputs for mkosi cache key
         # hashFiles() cannot express "the whole builder tree" (a trailing
         # /** is rejected), so use the git tree object instead: any builder/
@@ -262,17 +287,15 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          # Exact key, prefix fallback (restore-keys): an unchanged
-          # builder/ tree hits the exact warm cache; a builder/ change falls
-          # back to the newest cache for the same mkosi version + runner and
-          # rebuilds incrementally instead of from scratch. The fallback
-          # never crosses mkosi versions or runners. No restores on tag
-          # builds (same guard as the apt cache): a published release must
-          # never read a potentially poisoned cache.
+          # Exact key only (no restore-keys prefix fallback): an unchanged
+          # builder/ tree hits the exact warm cache; a builder/ change
+          # rebuilds cold from scratch instead of reusing another tree's
+          # mid-state, so a tested image never inherits stale layers from
+          # a different input set. No restores on tag builds (same guard
+          # as the apt cache): a published release must never read a
+          # potentially poisoned cache.
           path: mkosi-cache
           key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ steps.builder-hash.outputs.hash }}
-          restore-keys: |
-            mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-
       - name: Install build and test dependencies
         run: |
           # The apt package cache below is restored from actions/cache, but
@@ -314,7 +337,7 @@ jobs:
           # on any missing one (a silent gap only surfaces inside mkosi).
           for bin in dxp4800-site-converge dxp4800-site-fetch dxp4800-json \
                      dxp4800-repack-initrd dxp4800-check-image-prereqs \
-                     dxp4800-sbom-generate gate-watch notify-send gmail-auth; do
+                     dxp4800-sbom-generate gate-watch gmail-auth; do
             [[ -x "rust/target/release/${bin}" ]] \
               || { echo "error: missing release bin ${bin}" >&2; exit 1; }
             echo "built: ${bin}"
@@ -384,6 +407,121 @@ jobs:
         run: |
           (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
+      # Content verifications moved to the verify-artifacts job (same steps,
+      # same tarball bytes). Measured 38s off build (13m06s -> 12m28s on
+      # the 537c66c green head), so the QEMU fan-out starts ~38s earlier;
+      # chain 2 (build + 9b serial 17m42s) is unchanged in structure.
+      - name: Verify updater prerequisites in image manifest
+        # The alpha.7 gap: the updater's require gate passed on the DEPLOYING
+        # host (CI runner, rescue stick) while the IMAGE lacked objcopy, so
+        # the next deploy — run from the freshly deployed host — broke. The
+        # QEMU slot-apply test below deploys FROM the host too, so it can
+        # never see the gap either. This step is the deterministic backing:
+        # every package update.sh requires must be in the built manifest.
+        # zfs-zed rides along via --expect (no require line invokes the
+        # daemon at deploy time, but the host must carry it for the
+        # site-specific zedlets). Login management (alpha.9 problem 2) and
+        # host identity minting (problem 1) ride along the same way:
+        # firstboot generates /persist/hostid with zgenhostid and logind
+        # must start and answer, so locales is expected here while the
+        # zgenhostid binary, the logind drop-in and login1 responsiveness
+        # are proven by the tarball file steps and the QEMU probes below.
+        # Alpha.11: openssl rides along too (private GitHub-App helper signs
+        # JWT with the openssl CLI; the helper lives in the site repo, the
+        # crypto CLI is the host's job).
+        # dxp4800-check-image-prereqs (the Rust port) is also run
+        # with fixture manifests in the static gate (positive + negative).
+        run: |
+          set -euo pipefail
+          MANIFEST="out/manifest-tar.json"
+          if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
+          [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
+          echo "manifest: ${MANIFEST}"
+          dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
+            --expect zfs-zed --expect locales --expect openssl updater/update.sh
+      - name: Generate SPDX SBOM
+        run: |
+          MANIFEST="out/manifest-disk.json"
+          if [[ ! -f "${MANIFEST}" ]]; then
+            for m in out/*.manifest.json; do
+              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
+            done
+          fi
+          echo "manifest: ${MANIFEST}"
+          test -f "${MANIFEST}"
+          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
+          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
+          dxp4800-sbom-generate --manifest "${MANIFEST}" \
+            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
+            --output "out/sbom-${VERSION}.spdx.json"
+          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
+          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
+      # Updater proofs moved to the verify-artifacts job (same steps, same
+      # tarball bytes). Measured 38s off build (13m06s -> 12m28s); the QEMU
+      # fan-out starts ~38s earlier, not minutes earlier.
+      - name: Upload raw disk artifact
+        # Split uploads: the raw image is only needed by the boot/bless
+        # QEMU job; every other consumer takes the tarball set. Downloading
+        # one multi-GB bundle everywhere would waste minutes per job.
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-raw
+          path: out/dxp4800-host_*.raw
+          retention-days: 90
+      - name: Upload tarball release set
+        # Debug only (90-day retention, no stable URL). The supported
+        # distribution channel is the GitHub Release published by the
+        # tag-only publish-release job from these exact artifacts. Guest
+        # serial logs are uploaded per QEMU job on failure (distinct names).
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-release
+          path: |
+            out/dxp4800-host_*.tar.gz
+            out/SHA256SUMS
+            out/sbom-*.spdx.json
+            out/manifest-*.json
+          retention-days: 90
+  # Tool images (smart/iscsi/borg), built once here and published with the
+  # host image in the same Release. Host-side builds are NOT a fallback:
+  # Tool images left this pipeline (alpha.13): GHCR distribution via the
+  # independent app-images workflow (per-app versions, digest-pinned pulls).
+
+  # Tarball-content verifications, split from build (sixteenth review,
+  # build off-critical-path work): everything below reads ONLY the
+  # release-set tarball/manifests plus the checkout — no mkosi, no raw
+  # image, no Rust rebuild — so it runs in parallel with all QEMU jobs
+  # instead of holding the build job (and every needs:[build] consumer).
+  # Coverage is identical (same steps, same tarball bytes, same loud
+  # failures); the release still ships nothing until this job AND the
+  # QEMU jobs pass (publish-release needs it below). Measured on the
+  # 537c66c green head: build 12m28s (was 13m06s pre-split, -38s),
+  # verify-artifacts 1m18s parallel, 9b 17m42s serial, CI wall 30m14s.
+  # Chain 2 (build + 9b) dominates the wall; the split moves ~38s off
+  # the build, it does not shorten the 9b serial body. Seventeenth-review
+  # 9b decision: serial kept, split not claimed (see PR body).
+  verify-artifacts:
+    name: verify tarball contents + updater proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: out
+      - name: Install loop/btrfs tools for the updater proofs
+        # The updater slot-apply + hostid proofs mount loop btrfs images
+        # (same as in build). Tiny package, no cache discipline needed;
+        # this job is off the critical path (parallel with QEMU).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs
       - name: List tarball contents once
         # CI-shortening (review 6, item-8): every content proof below used
         # to run its own `tar tzf` — each one re-decompresses the multi-GB
@@ -571,7 +709,6 @@ jobs:
                    usr/libexec/dxp4800/site/dxp4800-site-fetch \
                    usr/libexec/dxp4800/dxp4800-json \
                    usr/libexec/dxp4800/gate-watch \
-                   usr/libexec/dxp4800/notify-send \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
                    etc/systemd/system/zfs-import-scan.service; do
@@ -762,51 +899,6 @@ jobs:
               exit 1
           fi
           echo "no compiler binaries in tarball"
-      - name: Verify updater prerequisites in image manifest
-        # The alpha.7 gap: the updater's require gate passed on the DEPLOYING
-        # host (CI runner, rescue stick) while the IMAGE lacked objcopy, so
-        # the next deploy — run from the freshly deployed host — broke. The
-        # QEMU slot-apply test below deploys FROM the host too, so it can
-        # never see the gap either. This step is the deterministic backing:
-        # every package update.sh requires must be in the built manifest.
-        # zfs-zed rides along via --expect (no require line invokes the
-        # daemon at deploy time, but the host must carry it for the
-        # site-specific zedlets). Login management (alpha.9 problem 2) and
-        # host identity minting (problem 1) ride along the same way:
-        # firstboot generates /persist/hostid with zgenhostid and logind
-        # must start and answer, so locales is expected here while the
-        # zgenhostid binary, the logind drop-in and login1 responsiveness
-        # are proven by the tarball file steps and the QEMU probes below.
-        # Alpha.11: openssl rides along too (private GitHub-App helper signs
-        # JWT with the openssl CLI; the helper lives in the site repo, the
-        # crypto CLI is the host's job).
-        # dxp4800-check-image-prereqs (the Rust port) is also run
-        # with fixture manifests in the static gate (positive + negative).
-        run: |
-          set -euo pipefail
-          MANIFEST="out/manifest-tar.json"
-          if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
-          [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
-          echo "manifest: ${MANIFEST}"
-          dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
-            --expect zfs-zed --expect locales --expect openssl updater/update.sh
-      - name: Generate SPDX SBOM
-        run: |
-          MANIFEST="out/manifest-disk.json"
-          if [[ ! -f "${MANIFEST}" ]]; then
-            for m in out/*.manifest.json; do
-              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
-            done
-          fi
-          echo "manifest: ${MANIFEST}"
-          test -f "${MANIFEST}"
-          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
-          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
-          dxp4800-sbom-generate --manifest "${MANIFEST}" \
-            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
-            --output "out/sbom-${VERSION}.spdx.json"
-          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
-          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Updater slot-apply test on current tarball
         # The deploy path the hardware bug came from: apply update.sh to the
         # just-built tarball (current /boot layout: loose kernel+initrd and
@@ -974,33 +1066,6 @@ jobs:
           [[ ! -e /tmp/seedchk/@persist/hostid ]] \
             || { echo "error: updater planted a short hostid" >&2; exit 1; }
           echo "hostid seeding proof complete (plant / preserve / skip)"
-      - name: Upload raw disk artifact
-        # Split uploads: the raw image is only needed by the boot/bless
-        # QEMU job; every other consumer takes the tarball set. Downloading
-        # one multi-GB bundle everywhere would waste minutes per job.
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dxp4800-host-raw
-          path: out/dxp4800-host_*.raw
-          retention-days: 90
-      - name: Upload tarball release set
-        # Debug only (90-day retention, no stable URL). The supported
-        # distribution channel is the GitHub Release published by the
-        # tag-only publish-release job from these exact artifacts. Guest
-        # serial logs are uploaded per QEMU job on failure (distinct names).
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dxp4800-host-release
-          path: |
-            out/dxp4800-host_*.tar.gz
-            out/SHA256SUMS
-            out/sbom-*.spdx.json
-            out/manifest-*.json
-          retention-days: 90
-  # Tool images (smart/iscsi/borg), built once here and published with the
-  # host image in the same Release. Host-side builds are NOT a fallback:
-  # Tool images left this pipeline (alpha.13): GHCR distribution via the
-  # independent app-images workflow (per-app versions, digest-pinned pulls).
   # The OS Release carries OS assets only; no tool tarballs, no combined
   # SHA256SUMS. QEMU still proves the host image; app pulls are proven by
   # the app workflow (build+smoke+trivy) and the GitOps QEMU loop below
@@ -1033,9 +1098,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-boot-md.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for boot + bless + md-bless (fixed-cost trim): qemu and
         # ovmf to boot; fdisk (sfdisk) to locate the ESP; dosfstools
@@ -1147,16 +1210,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-base.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the deployed-slot harness: qemu+ovmf to boot,
         # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
@@ -1248,16 +1310,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the degraded-root harness: qemu+ovmf to boot,
         # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
@@ -1357,16 +1418,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-base.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the hostid A/B harness: same shape as the
         # deployed-slot job (boot, partition, btrfs+vfat setup, SSH probes,
@@ -1461,16 +1521,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the rollback harness (all three scenarios share
         # qemu-rollback-test.sh): boot + partition + btrfs/vfat setup + SSH
@@ -1559,9 +1618,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Same minimal rollback-harness set as scenario A (boot, partition,
         # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
@@ -1644,9 +1701,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Same minimal rollback-harness set as scenario A (boot, partition,
         # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
@@ -1744,9 +1799,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-gitops.txt') }}
       - name: Install QEMU test dependencies
         # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
         # probes, update.sh slot deploy (systemd-ukify + bootloader
@@ -1783,6 +1836,18 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -1849,9 +1914,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-9x.txt') }}
       - name: Install QEMU test dependencies
         run: |
           sudo apt-get update
@@ -1873,6 +1936,18 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -1910,8 +1985,24 @@ jobs:
     # and the 9c shard (no shared state). The 9b (counted trial +
     # autoreboot loop + fallback + repair) block standalone with the
     # standard healthy setup prepended and its own declaration backup.
-    # ~13 min expected; 25 min stays as headroom (same KVM
-    # fail-fast rule as the sibling QEMU jobs).
+    # ~17.5-20 min observed on KVM runners (18m51s on the a8f92a8 green
+    # head, 17m42s/17.8m/18.1m/19.6m earlier); 25 min stays as headroom
+    # (same KVM fail-fast rule as the sibling QEMU jobs).
+    # Eighteenth-review 9b note — ONE measured breakdown, from job
+    # 158950640892 (run 51436982741, job wall 18m51s; recomputable from
+    # that job's log timestamps): runner/job setup 21:10:21→21:11:53
+    # ≈1.5m; guest prefix (partition→scenario start) 21:11:53→21:13:15
+    # ≈1.4m; counted trial loop (dispatch→fallback proven)
+    # 21:13:47→21:26:09 ≈12.4m; frozen triage + repair surgery
+    # 21:26:09→21:26:40 ≈0.5m; repair boot + post-repair proofs
+    # 21:26:40→21:29:06 ≈2.4m (ALL PASSED). Single-disk serial — every
+    # phase consumes the previous phase's disk state, so no matrix split
+    # shortens the wall (a repair leg re-runs the trials; a stopped-disk
+    # handoff serializes the legs, wall = sum + transfer, strictly longer
+    # with no size assumption). Kept a single job on purpose (operator
+    # re-decision pending); see the PR body for the (b) record. The
+    # 17th-round "prefix≈9m + scenario≈7m" partition is retracted as
+    # unmeasured; the phase-marker breakdown above replaces it.
     timeout-minutes: 25
     needs: [build]
     permissions:
@@ -1935,9 +2026,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-9x.txt') }}
       - name: Install QEMU test dependencies
         run: |
           sudo apt-get update
@@ -1959,6 +2048,18 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -2020,9 +2121,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-9x.txt') }}
       - name: Install QEMU test dependencies
         run: |
           sudo apt-get update
@@ -2044,6 +2143,18 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -2095,6 +2206,7 @@ jobs:
       - qemu-gitops-9a
       - qemu-gitops-9b
       - qemu-gitops-9c
+      - verify-artifacts
       - qemu-rollback-gate
       - qemu-rollback-panic
       - qemu-rollback-samever

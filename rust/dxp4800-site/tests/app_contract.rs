@@ -43,11 +43,12 @@ fn doc_with(apps: Vec<Value>) -> Value {
         }},
         "storage": {{"pools": ["tank"], "mountpoints": ["/mnt/tank"]}},
         "base_image": {{"release": "v0.1.0-alpha.13"}},
+        "healthchecks_url": "https://hc-ping.com/00000000-0000-0000-0000-000000000000",
         "reboot_policy": "manual",
         "fetch": {{"repo": "example/dxp4800-plus-homelab", "ref": "main", "on_calendar": "hourly", "installation_id": 12345678}},
         "apps": {apps},
         "maintenance": {{
-            "smart": {{"on_calendar": "daily", "on_boot": true, "warn_pending": 16, "warn_reallocated": 8, "warn_uncorrectable": 1}},
+            "disk": {{"on_calendar": "daily", "on_boot": true, "warn_pending": 16, "warn_reallocated": 8, "warn_uncorrectable": 1}},
             "scrub": {{"on_calendar": "Sun *-*-1..7 02:00:00"}},
             "backup": {{"on_calendar": "daily"}},
             "tempmon": {{"interval": "5min", "drive_warn_c": 50, "cpu_warn_c": 85}},

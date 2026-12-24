@@ -1,0 +1,63 @@
+# dxp4800-samba shares include (rendered by site-converge from site.yaml).
+#
+# This file carries ONLY share definitions. The entrypoint includes it at
+# the end of the [global] section. Authentication internals and the
+# managed block never live here -- site.yaml decides only which host
+# paths are shared and which LDAP group may use Public (@<public_group>).
+# Identity comes from LDAP at runtime (read-only samba-reader bind),
+# never from YAML or secrets user lists.
+#
+# Placeholders look like @SMB_PUBLIC_PATH@ and are replaced verbatim; any
+# placeholder left unfilled fails the converge (fail-closed: no
+# half-rendered share definition is ever published).
+#
+# Three shares, final form:
+#   [Public]      all natural persons read-write, guests never.
+#   [Private]     per-user %U dirs (0700 enforced by the entrypoint);
+#                 valid users %U + %U path means a session can only ever
+#                 address its own directory (hide unreadable hardens
+#                 listings on top of the kernel-enforced 0700).
+#   [TimeMachine] single Mac target (fruit time machine).
+# shadow_copy2 exposes the visible ZFS snapdir; snapshot names (auto-*)
+# must match the snapshot naming (auto-<freq>-<timestamp>).
+[Public]
+   comment = Public file share
+   path = @SMB_PUBLIC_PATH@
+   read only = no
+   valid users = @SMB_PUBLIC_USERS@
+   guest ok = no
+   vfs objects = shadow_copy2 fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ
+
+[Private]
+   comment = Private home shares (%U)
+   path = @SMB_PRIVATE_PATH@/%U
+   read only = no
+   valid users = %U
+   guest ok = no
+   hide unreadable = yes
+   vfs objects = shadow_copy2 fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ
+
+[TimeMachine]
+   comment = Time Machine target
+   path = @SMB_TM_PATH@
+   read only = no
+   valid users = @SMB_TM_USER@
+   guest ok = no
+   fruit:time machine = yes
+   fruit:time machine max size = @SMB_TM_MAX_SIZE@
+   vfs objects = shadow_copy2 fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ

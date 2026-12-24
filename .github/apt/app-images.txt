@@ -1,0 +1,7 @@
+# Host packages installed by the app-images jobs (one per line; comments start
+# with #). This file is the cache key input for the apt package cache: it
+# must list exactly the packages the build step installs when missing
+# (podman, nftables), so changing the installed set busts the cache and a
+# new set is never installed from stale debs.
+podman
+nftables

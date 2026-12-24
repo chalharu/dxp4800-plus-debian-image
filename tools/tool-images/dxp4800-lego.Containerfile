@@ -15,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         procps \
     && rm -rf /var/lib/apt/lists/* \
     && LEGO_VERSION="v5.10.3" \
-    && curl -fsSL -o /tmp/lego.tar.gz \
+    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+        -o /tmp/lego.tar.gz \
         "https://github.com/go-acme/lego/releases/download/${LEGO_VERSION}/lego_${LEGO_VERSION}_linux_amd64.tar.gz" \
     && tar -xzf /tmp/lego.tar.gz -C /tmp lego \
     && install -m 0755 /tmp/lego /usr/local/bin/lego \
@@ -34,6 +35,10 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-lego \
 # Least privilege: the issuer runs as uid 1736 (non-root, supplementary
 # group 1734 so the LDAP reader traverses the output dir). No
 # capabilities: DNS-01 binds nothing (outbound HTTPS only).
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-lego.app.yaml /app-contract/app.yaml
+
 USER 1736
 # No ports: DNS-01 needs no inbound listener.
 # No in-container liveness probe: issuance state is file-based.

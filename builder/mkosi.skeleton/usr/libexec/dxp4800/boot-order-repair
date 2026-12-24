@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Alpha.16 BootOrder assert/repair (Appendix G G5).
+#
+# When the firmware places an entry labelled `debian` first in BootOrder,
+# and that entry's device path matches BootCurrent's ESP device path
+# exactly (strict label + device path identification — never touch a
+# foreign entry), delete it and recreate it at the end so the generation-
+# ordered dxp4800 entry boots. If recreation does not change the first
+# entry, leave a loud notification (dedup key boot:bootorder:repair-failed).
+set -u
+
+EFIBOOTMGR="${DXP4800_EFIBOOTMGR:-efibootmgr}"
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    EFIBOOTMGR="${DXP4800_EFIBOOTMGR:-efibootmgr}"
+fi
+NOTIFY_ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
+NOTIFY_SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
+
+log() { echo "dxp4800-boot-order-repair: $*"; echo "dxp4800-boot-order-repair: $*" > /dev/console 2>/dev/null || true; }
+loud() {
+    log "ERROR: $*"
+    if [[ -x "${NOTIFY_ENQUEUE}" ]]; then
+        # Bounded enqueue: inner ack timeout (10s) is strictly below the
+        # outer timeout (15s), so the helper cannot hold the boot gate for
+        # the production 180s ack wait when the queue core is unavailable
+        # (e.g. persist-less raw image), while still returning a clear
+        # "timed out" status instead of being killed without a message.
+        if ! timeout 15 "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 10 \
+            --subject "dxp4800 BootOrder repair failed" \
+            --body "BootOrder repair did not take effect: $*" \
+            --severity 4 --dedup-key "boot:bootorder:repair-failed" \
+            >/dev/null 2>&1; then
+            log "ERROR: notify-enqueue failed or timed out while reporting BootOrder failure (loud at console)"
+        fi
+    fi
+}
+
+if ! command -v "${EFIBOOTMGR}" >/dev/null 2>&1; then
+    log "efibootmgr unavailable; cannot assert firmware BootOrder (loud, manual check needed)"
+    exit 0
+fi
+if ! out="$("${EFIBOOTMGR}" -v 2>/dev/null)"; then
+    loud "efibootmgr read failed; BootOrder assertion impossible (manual check needed)"
+    exit 1
+fi
+current="$(awk -F': *' '/^BootCurrent:/ {print $2; exit}' <<<"${out}")"
+order="$(awk -F': *' '/^BootOrder:/ {print $2; exit}' <<<"${out}")"
+[[ -n "${current}" && -n "${order}" ]] \
+    || { loud "no BootCurrent/BootOrder in efibootmgr output; BootOrder assertion impossible"; exit 1; }
+
+entry_line() { # $1 = boot id -> matching BootXXXX line
+    awk -v id="$1" '$1 == "Boot" id || $1 == "Boot" id "*" || $1 == "Boot" id "*" {print; exit}' <<<"${out}"
+}
+device_path_of() { # $1 = boot line -> strict HD(...) token (first match)
+    grep -oE 'HD\([^)]*\)' <<<"$1" | head -n 1
+}
+label_of() { # $1 = boot line -> label before tab/HD
+    local rest="${1#Boot* }"
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    printf '%s' "${rest%%$'\t'*}" | sed 's/[[:space:]]*$//'
+}
+loader_of() { # $1 = boot line -> File(...) path normalized to /EFI/...
+    local f
+    f="$(grep -oE 'File\([^)]*\)' <<<"$1" | head -n 1 || true)"
+    [[ -n "${f}" ]] || return 0
+    f="${f#File(}"; f="${f%)}"
+    f="${f//\\//}"
+    printf '%s' "${f}"
+}
+
+cur_line="$(entry_line "${current}")"
+[[ -n "${cur_line}" ]] \
+    || { loud "BootCurrent ${current} entry not found in efibootmgr output; BootOrder assertion impossible"; exit 1; }
+cur_dev="$(device_path_of "${cur_line}")"
+[[ -n "${cur_dev}" ]] \
+    || { loud "BootCurrent ${current} has no HD() device path; cannot assert/repair BootOrder (refusing to guess)"; exit 1; }
+
+first="${order%%,*}"
+first_line="$(entry_line "${first}")"
+[[ -n "${first_line}" ]] \
+    || { loud "BootOrder first ${first} not found in efibootmgr output; assertion impossible"; exit 1; }
+if [[ "$(label_of "${first_line}" | tr '[:upper:]' '[:lower:]')" != "debian" ]]; then
+    log "BootOrder first entry Boot${first} is not labelled debian; nothing to repair"
+    exit 0
+fi
+first_dev="$(device_path_of "${first_line}")"
+if [[ -z "${first_dev}" || "${first_dev}" != "${cur_dev}" ]]; then
+    # Label matches but device path does not: foreign entry -> never touch.
+    log "first entry is labelled debian but device path differs from BootCurrent (${first_dev:-none} != ${cur_dev}); refusing foreign entry"
+    exit 0
+fi
+first_loader="$(loader_of "${first_line}")"
+if [[ "${first_loader}" != /EFI/debian/* ]]; then
+    log "debian entry loader path ${first_loader:-<none>} is not /EFI/debian/*; refusing"
+    exit 0
+fi
+
+# Parse HD(part,GPT,<partuuid>,...) from BootCurrent device path.
+IFS=',' read -r _hd partnum _ partuuid _rest <<<"${cur_dev#HD(}"
+partnum="${partnum// /}"; partuuid="${partuuid// /}"
+[[ "${partnum}" =~ ^[0-9]+$ && "${partuuid}" =~ ^[0-9a-fA-F-]{36}$ ]] \
+    || { loud "cannot parse ESP partition from device path ${cur_dev}"; exit 1; }
+
+# Identify the disk backing the ESP partition.
+part_dev="$(readlink -f "/dev/disk/by-partuuid/${partuuid}" 2>/dev/null || true)"
+disk=""
+if [[ -n "${part_dev}" && -e "${part_dev}" ]] && command -v lsblk >/dev/null 2>&1; then
+    pk="$(lsblk -no PKNAME "${part_dev}" 2>/dev/null | head -n 1 || true)"
+    [[ -n "${pk}" ]] && disk="/dev/${pk}"
+fi
+if [[ -z "${disk}" ]]; then
+    loud "cannot identify ESP disk for partuuid ${partuuid}; cannot recreate debian entry"
+    exit 1
+fi
+
+loader_win="$(printf '%s' "${first_loader}" | sed 's#/#\\#g')"
+log "deleting matching debian entry Boot${first} (ESP ${cur_dev}) and recreating at the end"
+if ! "${EFIBOOTMGR}" -b "${first}" -B >/dev/null 2>&1; then
+    loud "efibootmgr delete Boot${first} failed"
+    exit 1
+fi
+if ! "${EFIBOOTMGR}" --create --disk "${disk}" --part "${partnum}" \
+        --label "debian" --loader "${loader_win}" >/dev/null 2>&1; then
+    loud "efibootmgr recreate debian entry failed (disk=${disk}, part=${partnum})"
+    exit 1
+fi
+out2="$("${EFIBOOTMGR}" -v 2>/dev/null || true)"
+order2="$(awk -F': *' '/^BootOrder:/ {print $2; exit}' <<<"${out2}")"
+first2="${order2%%,*}"
+line2="$(awk -v id="${first2}" '$1 == "Boot" id || $1 == "Boot" id "*" {print; exit}' <<<"${out2}")"
+label2="$(label_of "${line2}" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+dev2="$(device_path_of "${line2}" 2>/dev/null || true)"
+if [[ -z "${order2}" || -z "${line2}" ]]; then
+    loud "BootOrder readback unavailable after delete/recreate (cannot prove repair; previous first entry Boot${first})"
+    exit 1
+fi
+if [[ "${label2}" == "debian" && "${dev2}" == "${cur_dev}" ]]; then
+    loud "BootOrder still starts with debian after delete/recreate (Boot${first2}); repair ineffective"
+    exit 1
+fi
+log "BootOrder repaired (first entry Boot${first2} is no longer the matching debian entry)"
+exit 0

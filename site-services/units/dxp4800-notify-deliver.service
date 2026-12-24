@@ -1,0 +1,10 @@
+[Unit]
+Description=DXP4800 notification queue delivery pass
+Documentation=file:/etc/dxp4800/README
+After=network-online.target dxp4800-notify-core.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/notify-core deliver --config /run/dxp4800/notify/config.json
+TimeoutStartSec=90

@@ -26,11 +26,12 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
-            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
+            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
-            tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
+            tools/tool-images/dxp4800-samba.sh \
+            tools/tool-images/samba-converge-switch.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
@@ -40,7 +41,9 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             tests/dataset-gate-fixture.sh tests/emergency-reboot-fixture.sh \
+            tests/alpha16-review2-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/boot-order-repair \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup \
@@ -93,7 +96,7 @@ else
 fi
 # Every service implementation must be executable in the tree (the image
 # runs them by path; a missing +x only surfaces at boot).
-NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
+NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.socket' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
 if [[ -z "${NONEXEC_SVC}" ]]; then
     ok "every service implementation is executable"
 else
@@ -167,6 +170,12 @@ if ./tests/emergency-reboot-fixture.sh >/tmp/emergency-reboot-fixture.log 2>&1; 
 else
     bad "emergency reboot terminal fixtures fail (see /tmp/emergency-reboot-fixture.log)"
     tail -n 10 /tmp/emergency-reboot-fixture.log || true
+fi
+if ./tests/alpha16-review2-fixture.sh >/tmp/alpha16-review2-fixture.log 2>&1; then
+    ok "alpha.16 review2 shell fixtures pass (BootOrder loud, LED split, channel guard)"
+else
+    bad "alpha.16 review2 shell fixtures fail (see /tmp/alpha16-review2-fixture.log)"
+    tail -n 15 /tmp/alpha16-review2-fixture.log || true
 fi
 # NOTE: no separate check for the service binaries: the fixture above
 # executes the built gate-watch/notify-send, so a broken binary fails
@@ -730,7 +739,7 @@ gate_make_base() { # $1 = buildroot: classified wall-clock + monotonic wall-cloc
         "${_br}/usr/lib/systemd/system"
     # Every static + fetch-default timer must be enabled (the gate
     # enforces the skeleton set); each carries a wall-clock schedule.
-    for _t in dxp4800-led.timer monthly-report.timer \
+    for _t in dxp4800-led.timer dxp4800-notify-deliver.timer dxp4800-site-converge-periodic.timer monthly-report.timer \
             zfs-snapshot-hourly.timer zfs-snapshot-daily.timer \
             zfs-snapshot-weekly.timer zfs-snapshot-monthly.timer \
             dxp4800-site-fetch.timer; do
@@ -1506,13 +1515,13 @@ fi
 
 echo "== review regression checks =="
 check_grep() { # <file> <pattern> <label>
-    if grep -qE "$2" "$1"; then
+    if grep -qE -- "$2" "$1"; then
         ok "$3"
     else
         bad "$3"
     fi
 }
-check_grep rust/dxp4800-site/src/generate.rs 'DropCapability=ALL' "quadlets drop the default capability set (review2 item-2)"
+check_grep rust/dxp4800-site/src/generate/render.rs 'DropCapability=ALL' "quadlets drop the default capability set (review2 item-2)"
 check_grep site-services/smart/smart-collect 'cap-drop ALL' "smart-collect drops defaults before adding declared caps (review2 item-2)"
 check_grep site-services/borg/borg-backup 'cap-drop ALL' "borg-backup drops defaults (review2 item-2)"
 check_grep site-services/smart/smart-collect 'CAPS-SYS_RAWIO SYS_ADMIN' "smart-collect fallback never resurrects an empty declaration (review3 item-5)"
@@ -1531,7 +1540,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]:
+for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "notify-gmail", "notify-line"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1547,8 +1556,6 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
         if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
             problems.append("samba smoke lacks the production drop-all set")
-    if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
-        problems.append("kdc smoke caps != declaration")
     if app in ("ldap", "heimdal"):
         if declared != ["NET_BIND_SERVICE"]:
             problems.append(f"{app} declaration drift (want [NET_BIND_SERVICE], got {declared})")
@@ -1573,43 +1580,50 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]
             problems.append("lego has no smoke entry in the build script")
         if "--cap-add" in open("tools/tool-images/dxp4800-lego.Containerfile").read().split("USER 1736")[0]:
             problems.append("lego Containerfile grants caps despite an empty declaration")
+    if app in ("notify-gmail", "notify-line"):
+        if declared != []:
+            problems.append(f"{app} declaration drift (want empty, got {declared})")
+        if not has("tools/build-tool-images.sh", app):
+            problems.append(f"{app} has no smoke entry in the build script")
+        if "--cap-add" in open(f"tools/tool-images/dxp4800-{app}.Containerfile").read():
+            problems.append(f"{app} Containerfile grants caps despite an empty declaration")
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
-print("production caps match declarations (iscsi/samba/kdc/smart/borg/ldap/heimdal/lego)")
+print("production caps match declarations (all built apps incl notify channels)")
 PYEOF
 then
     ok "production cap sets match declarations (review4 item-5)"
 else
     bad "production cap sets drift from declarations (review4 item-5)"
 fi
-echo "== kdc dedicated uid + capsh isolation (review5 item-4) =="
-# The KDC runs as the dedicated uid 1733 (non-root) with NET_BIND_SERVICE
+echo "== heimdal dedicated uid + capsh isolation (review5 item-4) =="
+# The Heimdal KDC runs as the dedicated uid 1735 (non-root) with NET_BIND_SERVICE
 # only. Pin the declaration, the image USER, and the exact cap set, then
 # execute the capsh isolation: the same privileged bind is denied without
 # the cap and allowed with it (never a comment-only claim).
-if grep -qE '^user: 1733$' tools/tool-images/dxp4800-kdc.app.yaml; then
-    ok "kdc declaration runs as the dedicated uid 1733 (non-root)"
+if grep -qE '^user: 1735$' tools/tool-images/dxp4800-heimdal.app.yaml; then
+    ok "heimdal declaration runs as the dedicated uid 1735 (non-root)"
 else
-    bad "kdc declaration user is not the dedicated 1733"
+    bad "heimdal declaration user is not the dedicated 1735"
 fi
-if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-kdc.app.yaml; then
-    ok "kdc declaration grants only NET_BIND_SERVICE"
+if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-heimdal.app.yaml; then
+    ok "heimdal declaration grants only NET_BIND_SERVICE"
 else
-    bad "kdc declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
+    bad "heimdal declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
 fi
-if grep -qE '^USER 1733$' tools/tool-images/dxp4800-kdc.Containerfile; then
-    ok "kdc image runs as USER 1733 (non-root)"
+if grep -qE '^USER 1735$' tools/tool-images/dxp4800-heimdal.Containerfile; then
+    ok "heimdal image runs as USER 1735 (non-root)"
 else
-    bad "kdc Containerfile USER is not 1733"
+    bad "heimdal Containerfile USER is not 1735"
 fi
-if grep -qE 'useradd.*-u 1733' tools/tool-images/dxp4800-kdc.Containerfile; then
-    ok "kdc image creates the dedicated uid 1733"
+if grep -qE 'useradd.*-u 1735' tools/tool-images/dxp4800-heimdal.Containerfile; then
+    ok "heimdal image creates the dedicated uid 1735"
 else
-    bad "kdc Containerfile does not create uid 1733"
+    bad "heimdal Containerfile does not create uid 1735"
 fi
 if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 88)); print("bound"); s.close()'
+    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 791)); print("bound"); s.close()'
     if python3 -c "${BIND_PY}" >/dev/null 2>&1; then
         bad "unprivileged bind :88 unexpectedly succeeded (test env already privileged?)"
     else
@@ -1659,10 +1673,10 @@ if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
         fi
         rm -rf "${PYCAP_DIR}"
     else
-        bad "setcap/sudo missing (kdc isolation sufficiency must execute, not skip)"
+        bad "setcap/sudo missing (heimdal isolation sufficiency must execute, not skip)"
     fi
 else
-    bad "capsh or python3 missing (kdc isolation must execute, not skip)"
+    bad "capsh or python3 missing (heimdal isolation must execute, not skip)"
 fi
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '\\"boot_id\\": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
@@ -1722,7 +1736,7 @@ check_grep rust/dxp4800-site/tests/converge.rs 'current must stay on the good ge
 check_grep rust/dxp4800-site/tests/converge.rs 'write_back_base_pin_surgery' "pin write-back test proves comment-preserving idempotent surgery (alpha.15 item-7)"
 check_grep rust/dxp4800-site/tests/converge.rs 'base_pin_written_back_on_deploy' "deploy test proves the verified pin is written back (alpha.15 item-7)"
 check_grep rust/dxp4800-site/tests/converge.rs 'persist_dirs_clamped_invisible' "converge test proves persist roots clamp to 0700 (alpha.15 item-7)"
-check_grep tests/gate-watch-fixture.sh 'enqueue-collision' "fixture proves rapid enqueues never collide (alpha.15 item-6)"
+check_grep rust/dxp4800-queue/tests/queue.rs 'dedup_folded_counts_survive_restart_and_enqueue_retries_same_id' "same-id enqueue retry loop proof present (alpha.15 item-6)"
 check_grep tests/early-config-fixture.sh 'persist-perms' "fixture proves persist roots clamp to 0700 on boot (alpha.15 item-7)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
 check_grep updater/update.sh 'content-match fallback' "updater documents why no bind/content-match is used (v257 single-readlink proof)"
@@ -1731,22 +1745,22 @@ check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "depl
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to fix effective timezone' "early-config reports a TZ rewrite failure loudly instead of silently"
 check_grep rust/dxp4800-site/src/converge.rs 'effective timezone fixed' "converger rewrites the effective timezone live (topmount on read-only slots)"
 check_grep rust/dxp4800-site/src/converge.rs 'tz_rewrite_via_topmount' "converger rewrites TZ through a private top-level mount (no / remount, item-1)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'flag re-asserted' "topmount rewrite re-asserts the flag on failure exits (item-1, finally-equivalent)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'flag re-asserted' "topmount rewrite re-asserts the flag on failure exits (item-1, finally-equivalent)"
 check_grep rust/dxp4800-site/src/converge.rs 'Item-2 loud direct failure' "non-fixture direct rewrite failure is loud (item-2, no silent success)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_ensure_slot_ro' "converger verifies the ro flag on every run even when the zone is correct (item-1)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_btrfs_root' "converger distinguishes btrfs roots from fixture/non-slot roots (review 5, item-1)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_ensure_slot_ro' "converger verifies the ro flag on every run even when the zone is correct (item-1)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_btrfs_root' "converger distinguishes btrfs roots from fixture/non-slot roots (review 5, item-1)"
 check_grep rust/dxp4800-site/src/converge.rs 'not detectable' "undetectable slot on btrfs fails loud before touching anything (review 5, item-1)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_direct_rewrite' "direct rewrite is a shared helper with loud-vs-note decided by hook (review 5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_direct_rewrite' "direct rewrite is a shared helper with loud-vs-note decided by hook (review 5)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_nudge_consumers' "quiet TZ repairs nudge timedated/timers exactly like the normal path (review 5)"
 check_grep rust/dxp4800-site/src/converge.rs 'to_string_lossy\(\) != want_link' "already-correct requires the symlink chain, never bytes alone (review 5, item-3)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'DXP4800_CMDLINE' "cmdline source is a fixture-only hook (production reads /proc/cmdline)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'DXP4800_CMDLINE' "cmdline source is a fixture-only hook (production reads /proc/cmdline)"
 check_grep rust/dxp4800-site/tests/converge.rs 'undetectable_slot_on_btrfs_fails_loud' "undetectable-slot negative test proves loud fail with host untouched (review 5, item-1)"
 check_grep rust/dxp4800-site/tests/converge.rs 'slot_flag_cleared_heals_on_nochange' "flag-cleared no-change test proves heal-or-loud (review 5, item-1)"
 check_grep rust/dxp4800-site/tests/converge.rs 'direct_rewrite_helper_loud_and_quiet' "direct-helper unit test proves loud-vs-note (review 5)"
 check_grep rust/dxp4800-site/tests/converge.rs 'regular_file_with_correct_bytes_still_repairs' "regular-file correct-bytes test proves chain repair (review 5, item-3)"
 check_grep rust/dxp4800-site/tests/converge.rs 'quiet_tz_repair_nudges_timedated' "quiet-repair test proves the timedated nudge (review 5)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'subvolid=5' "top-level rewrite mounts subvolid=5 (flag toggle without touching /)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_slot_subvol' "slot detection parses the UKI rootflags (topmount gate)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'subvolid=5' "top-level rewrite mounts subvolid=5 (flag toggle without touching /)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_slot_subvol' "slot detection parses the UKI rootflags (topmount gate)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'cached zone until restarted' "converger documents the load-bearing timedated restart (nudge is required)"
 check_grep rust/dxp4800-site/src/converge.rs 'unknown zone' "unknown timezone fails closed with refuse+notify (item-2, no stale-zone success)"
 check_grep rust/dxp4800-site/tests/converge.rs 'unknown_timezone_fails_closed' "invalid-TZ negative test proves fail-closed (item-2)"
@@ -1770,13 +1784,13 @@ check_grep tests/gate-watch-fixture.sh 'mirror-story' "fixture proves the mirror
 check_grep tests/early-config-fixture.sh 'ro-heal-nogen' "fixture proves heal runs with no generation (review 5, item-2)"
 check_grep tests/early-config-fixture.sh 'ro-heal-regular' "fixture proves regular-file correct-bytes repair (review 5, item-3)"
 check_grep tests/early-config-fixture.sh 'rw_rc=1' "fixture proves remount-rc failure is loud (review 5)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_root_fs' "root detection is tri-state, unknown never reads as not-btrfs (review 6, item-2)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_root_fs' "root detection is tri-state, unknown never reads as not-btrfs (review 6, item-2)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'tz_proc_mounts_field' "converger falls back to /proc/mounts when findmnt is blind (review 6, item-2)"
 check_grep rust/dxp4800-site/src/converge.rs 'undetectable .findmnt \+ /proc/mounts failed.' "an undetectable root fails loud like an undetectable slot (review 6, item-2)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'PathBuf::from\("/proc/cmdline"\)' "cmdline hook is gated by ALLOW_ENV, production always reads the real cmdline (review 6, item-7)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_umount_tree' "topmount unmount is verified with retry plus lazy plus residue check (review 6, item-6)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'residual rw topmount' "a residual rw topmount fails loud, never a noted warning (review 6, item-6)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'direct rewrite read-back mismatch' "direct rewrite verifies the chain after writing (review 6, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'PathBuf::from\("/proc/cmdline"\)' "cmdline hook is gated by ALLOW_ENV, production always reads the real cmdline (review 6, item-7)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_umount_tree' "topmount unmount is verified with retry plus lazy plus residue check (review 6, item-6)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'residual rw topmount' "a residual rw topmount fails loud, never a noted warning (review 6, item-6)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'direct rewrite read-back mismatch' "direct rewrite verifies the chain after writing (review 6, item-5)"
 check_grep rust/dxp4800-site/src/converge.rs 'refusing a ' "undetectable/unknown root refuses a possibly-writable success receipt (review 6, item-2)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'effective zone read-back' "nudge verifies the effective zone through timedatectl, stale-or-empty is loud (review 6, item-4)"
 check_grep rust/dxp4800-site/src/converge.rs 'DXP4800_TIMEDATECTL_BIN' "timedatectl is a test-gated hook like systemctl (review 6, item-4)"
@@ -1816,9 +1830,9 @@ if CLEANUP_BODY="$(sed -n '/pub fn tz_cleanup_mp/,/^}/p' rust/dxp4800-site/src/c
 else
     ok "converger never rmtree()s a private topmount dir (rmdir-only blocker fix)"
 fi
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_cleanup_mp' "cleanup helper removes the mountpoint only when provably unmounted (review 7 blocker)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'flag clear failed rc=' "flag-clear failure unmounts before returning loud (review 7 blocker)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'live symlink read-back mismatch' "topmount rewrite verifies the live host clock chain, not just the top view (review 7, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_cleanup_mp' "cleanup helper removes the mountpoint only when provably unmounted (review 7 blocker)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'flag clear failed rc=' "flag-clear failure unmounts before returning loud (review 7 blocker)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'live symlink read-back mismatch' "topmount rewrite verifies the live host clock chain, not just the top view (review 7, item-5)"
 # Remount axis: the slot TZ path must never invoke `mount -o remount`
 # (the / mount table stays untouched — the only "remount" strings in the
 # port are receipt/note prose about the lost ro flag, never a mount
@@ -1833,8 +1847,8 @@ check_grep rust/dxp4800-site/src/converge.rs 'stale zone display on quiet path' 
 check_grep rust/dxp4800-site/src/converge.rs 'service probe spawn failed' "a probe that cannot spawn fails loud instead of a no-change success (review 7, item-3)"
 check_grep rust/dxp4800-site/src/converge.rs 'timer probe spawn failed' "a timer probe that cannot spawn fails loud (review 7, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'Some\(3\) \| Some\(4\)' "only rc 3/4 timer probes skip, any other rc is loud (review 7, item-3)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'DXP4800_PROC_MOUNTS' "mounts fallback is an ALLOW_ENV-gated hook so stub detectors agree (review 7, item-5)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'if primary != fallback' "disagreeing root detectors read as unknown, never a confident other (review 7, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'DXP4800_PROC_MOUNTS' "mounts fallback is an ALLOW_ENV-gated hook so stub detectors agree (review 7, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'if primary != fallback' "disagreeing root detectors read as unknown, never a confident other (review 7, item-5)"
 check_grep rust/dxp4800-site/tests/converge.rs 'root_fs_disagreeing_detectors_is_unknown' "unit test proves detector disagreement is unknown (review 7, item-5)"
 check_grep rust/dxp4800-site/tests/converge.rs 'cleanup_mp_never_descends_into_residual' "unit test proves cleanup never descends into a residual mount (review 7 blocker)"
 check_grep rust/dxp4800-site/tests/converge.rs 'quiet_display_verify_stale_empty_and_spawn' "unit test proves the quiet display bar: stale/empty/spawn-fail loud, hook skips (review 7, item-3)"
@@ -1858,10 +1872,10 @@ check_grep tests/early-config-fixture.sh 'topmount-unverifiable' "fixture proves
 check_grep tests/early-config-fixture.sh 'detector-disagree' "fixture proves disagreeing detectors read as unknown loud (review 7, item-5)"
 echo "== review 8 (2026-12-13): normal display, spawn umount, timer state, table truth =="
 check_grep rust/dxp4800-site/src/converge/base.rs 'stale zone display on normal path' "normal-path link-ok runs verify the timedated display too (review 8, item-1)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'unmounted after spawn failure' "every post-mount spawn failure unmounts before returning loud (review 8, item-2)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'unmounted after spawn failure' "every post-mount spawn failure unmounts before returning loud (review 8, item-2)"
 check_grep rust/dxp4800-site/src/converge.rs 'TZ_REZONE_PENDING_FILE' "a pending timer re-zone marker forces retry on link-ok runs (review 8, item-3)"
 check_grep rust/dxp4800-site/src/converge.rs 'pending timer re-zone' "link-ok runs retry a pending timer re-zone instead of a quiet success (review 8, item-3)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'let lone = if' "a lone non-btrfs detector with the other blind is unknown, never other (review 8, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'let lone = if' "a lone non-btrfs detector with the other blind is unknown, never other (review 8, item-5)"
 check_grep rust/dxp4800-site/tests/converge.rs 'normal_path_stale_display_fails_loud_real_run' "real run proves the normal-path stale display fails loud, flag first (review 9, item-5)"
 check_grep rust/dxp4800-site/tests/converge.rs 'topmount_spawn_failure_still_unmounts' "unit test proves a post-mount spawn failure still unmounts (review 8, item-2)"
 check_grep rust/dxp4800-site/tests/converge.rs 'pending_rezone_forces_nudge_on_link_ok' "unit test proves a pending re-zone forces the nudge and clears (review 8, item-3)"
@@ -1876,13 +1890,13 @@ check_grep rust/dxp4800-site/src/converge.rs 'zfs-snapshot-hourly.timer' "static
 check_grep rust/dxp4800-site/src/converge.rs 'OnBootSec/OnUnitActiveSec only' "monotonic-only timers are excluded from re-zone by decision with reason (review 9, item-1)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_rezone_pending' "pending read is existence-based: corrupt/null/unreadable still retries (review 9, item-2)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'pending record unwritable' "an unwritable pending record fails the nudge loud (review 9, item-2)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_residual_topmounts' "success scans for residual private topmounts before the receipt (review 9, item-3)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_residual_topmounts' "success scans for residual private topmounts before the receipt (review 9, item-3)"
 check_grep rust/dxp4800-site/src/converge.rs 'residual private topmount' "a residual topmount fails the success receipt loud (review 9, item-3)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'unmounted after spawn failure' "ensure-ro keeps the umount verdict on post-mount spawn failure (review 9, item-3)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_root_mount_ro' "the / mount options are read back, not just the btrfs flag (review 9, item-4)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'root mount / is' "a writable / under ro=true fails loud (EBUSY/lost remount,ro, review 9, item-4)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_live_link_ok' "the live link read-back is a behaviorally pinned helper (review 9, minor-6)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to create a nested link' "the direct rewrite refuses a directory link path before nesting (review 9, minor-6)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'unmounted after spawn failure' "ensure-ro keeps the umount verdict on post-mount spawn failure (review 9, item-3)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_root_mount_ro' "the / mount options are read back, not just the btrfs flag (review 9, item-4)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'root mount / is' "a writable / under ro=true fails loud (EBUSY/lost remount,ro, review 9, item-4)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_live_link_ok' "the live link read-back is a behaviorally pinned helper (review 9, minor-6)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'refusing to create a nested link' "the direct rewrite refuses a directory link path before nesting (review 9, minor-6)"
 check_grep rust/dxp4800-site/tests/converge.rs 'rezone_targets_match_wants_entities' "unit test pins the nudge set to generated + static OnCalendar + skeleton wants entities (review 9, item-1; review 10, item-1)"
 check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_is_existence_based' "unit test proves corrupt/null/unreadable markers retry (review 9, item-2)"
 check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_write_failure_is_loud' "unit test proves an unwritable pending record is loud (review 9, item-2)"
@@ -1902,11 +1916,11 @@ echo "== review 10 (2026-12-13): wants discovery, deployer residue, dual opts, s
 check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_wants_timer_names' "nudge discovers enabled timers from wants entities across system roots (review 10, item-1; review 11, item-1)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
 check_grep rust/dxp4800-site/src/converge.rs 'TZ_DISTRO_WALLCLOCK_KNOWN' "distro timers are inventoried with carrier reasons (review 10, item-1; review 11, item-1)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'base\.starts_with\(p\)' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'base\.starts_with\(p\)' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
 check_grep rust/dxp4800-site/src/converge.rs 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'dev_find != dev_proc' "converge refuses on disagreeing SOURCE detectors (review 10, item-4)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'fn tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'dev_find != dev_proc' "converge refuses on disagreeing SOURCE detectors (review 10, item-4)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'symlink_metadata\(&path\)' "the pending marker reads via lstat so a dangling symlink still retries (review 10, item-5)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'marker removal failed' "a pending-marker removal failure is loud (review 10, item-5)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'pending record unwritable' "the pending write fsyncs loudly, data and dir (review 10, item-5)"
@@ -1982,8 +1996,26 @@ check_grep rust/dxp4800-site/src/converge.rs 'no realpath dedupe' "runtime docum
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to move through it' "pending dir heal refuses mounts (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/base.rs '"runtime unit sync"' "a failed runtime unit sync fails loud (review 15, minor)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '--generation-dir' "early-config accepts an explicit candidate generation before current flips"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator '--generation-dir' "site generator stages an explicit candidate generation before current flips"
+check_grep rust/dxp4800-site/src/converge/base.rs '"--generation-dir"' "converge passes the candidate generation to runtime sync/replay (fourth review)"
+check_grep tests/early-config-fixture.sh 'stage-only replay applied candidate hostname' "fixture proves candidate generation staging without flipping current"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'requires --stage-dir' "transition replay never queues app starts before lifecycle probes (fourth review)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'site-transition-generation' "generator resolves live transition candidate on systemd daemon-reload"
+check_grep rust/dxp4800-site/src/converge/base.rs 'site-transition-generation' "converge publishes boot/pid/start-bound transition marker"
+check_grep tests/early-config-fixture.sh 'marker-stale: dead marker must not redirect' "fixture proves live transition marker and stale-marker rejection"
+if grep -q 'DXP4800_GENERATION_DIR' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator rust/dxp4800-site/src/converge/base.rs tests/early-config-fixture.sh; then
+    bad "candidate generation must use an explicit argument, never a production env override"
+else
+    ok "candidate generation is an explicit argument (no production env override)"
+fi
 echo "== addendum16 (2026-12-13): no discovery shortcut, continuations, evac heal, static normal path, mask resolution, HOSTNAME =="
-check_grep rust/dxp4800-site/src/converge.rs 'tz_expected_declaration_timers' "guard and startup share one timer list (addendum16, minor)"
+check_grep rust/dxp4800-site/src/generate/contracts.rs 'fn declaration_timer_units' "guard and startup share one timer list (addendum16, minor)"
+if grep -rnwE 'smart|iscsi|borg|samba|kdc|versitygw|ldap|heimdal|lego|discovery' rust/dxp4800-site/src; then
+    bad "site engine still knows an app name (contract separation violated)"
+else
+    ok "site engine contains no app name (fully contract-driven)"
+fi
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to delete unknown' "clear path refuses non-empty marker dirs (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'unevacuable' "dir heal evacuates before replacing (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
@@ -2030,7 +2062,7 @@ check_grep rust/dxp4800-site/src/converge.rs 'WANTS_SUFFIXES' "enablement scan c
 check_grep rust/dxp4800-site/src/converge.rs '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
 check_grep rust/dxp4800-site/src/converge.rs '/usr/local/lib/systemd/system' "system roots cover the local vendor path (review 12, item-2)"
 check_grep rust/dxp4800-site/src/converge.rs 'generator links into /run/systemd/system' "code describes the site generator path accurately (review 12, item-2)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'has no / entry' "umount and residual proofs require the / root entry (review 12, item-5)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'has no / entry' "umount and residual proofs require the / root entry (review 12, item-5)"
 check_grep builder/mkosi.finalize 'dropin_has_oncalendar' "the build gate verifies monotonic drop-ins carry no schedule (review 12, item-1)"
 check_grep builder/mkosi.finalize 'monotonic-classified.*OnCalendar' "the build gate fails monotonic units that gain a wall-clock schedule (review 12, item-1)"
 check_grep builder/mkosi.finalize 'run/systemd/generator' "the build gate scans the generator output (review 12, item-2)"
@@ -2056,7 +2088,7 @@ check_grep rust/dxp4800-site/src/converge/tz.rs 'fn tz_scan_wants_dir' "wants-di
 check_grep rust/dxp4800-site/src/converge/tz.rs 'enablement root .* unreadable' "enablement-root reads fail loud except ENOENT (review 11, minor-5)"
 check_grep rust/dxp4800-site/src/converge.rs 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'dir marker unevacuable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
-check_grep rust/dxp4800-site/src/converge/tz.rs 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
+check_grep rust/dxp4800-site/src/converge/tz/mounts.rs 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
 check_grep builder/mkosi.finalize 'image-timers.allow' "the build gate pins the allow file (review 11, item-1)"
 check_grep builder/image-timers.allow 'fstrim.timer: distro-target' "the allow file classifies distro targets (review 11, item-1)"
 check_grep builder/mkosi.finalize 'unclassified' "the build gate fails on unclassified enabled wall-clock timers (review 11, item-1)"
@@ -2077,7 +2109,7 @@ check_grep tests/early-config-fixture.sh 'ro-heal' "early-config fixture proves 
 check_grep tests/qemu-gitops-test.sh 'btrfs ro flag still cleared' "gitops TZ round-trip asserts verified ro restore (mount + btrfs flag, item-1)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
 check_grep rust/dxp4800-site/src/converge.rs 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
-check_grep rust/dxp4800-site/src/schema.rs 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
+check_grep rust/dxp4800-site/src/schema/sections.rs 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
 check_grep rust/dxp4800-site/src/converge.rs '_resolve_data_ref' "converger falls back between zfs/ and root data refs (B-1)"
 check_grep site-services/zfs/datasets-apply 'fall back to root' "datasets-apply falls back to root when zfs/ is absent (B-1)"
 check_grep site-services/snapshot/snapshot 'fall back' "snapshot falls back to root when zfs/ is absent (B-1)"
@@ -2121,9 +2153,9 @@ check_grep rust/dxp4800-site/tests/converge.rs 'newest_receipt_path' "Rust fixtu
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
 check_grep rust/dxp4800-site/src/converge.rs 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
-check_grep rust/dxp4800-site/src/generate.rs 'env_remove\("SOPS_AGE_KEY"\)' "sops decryptor never inherits a parent SOPS_AGE_KEY"
+check_grep rust/dxp4800-site/src/generate/safe_env.rs 'env_remove\("SOPS_AGE_KEY"\)' "sops decryptor never inherits a parent SOPS_AGE_KEY"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'env -u SOPS_AGE_KEY' "degraded decrypt strips the parent SOPS_AGE_KEY (fixed file only)"
-check_grep rust/dxp4800-site/src/generate.rs 'bundled' "sops lookup prefers the bundled binary (supply chain)"
+check_grep rust/dxp4800-site/src/generate/safe_env.rs 'bundled' "sops lookup prefers the bundled binary (supply chain)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'timer started:' "converge starts timers loudly (no silent half-dark site)"
 check_grep rust/dxp4800-site/src/converge.rs 'timer drift repair' "no-change converge repairs inactive timers (no quiet drift)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'stopping prune' "prune stops when usage is unreadable (never drains everything)"
@@ -2373,7 +2405,7 @@ check_grep builder/mkosi.build 'usr/bin/sops' "mkosi.build stages usr/bin/sops"
 check_grep builder/mkosi.finalize 'usr/bin/sops' "finalize refuses images without sops"
 check_grep .github/workflows/ci.yml 'usr/bin/sops' "ci proves sops ships in the tarball"
 check_grep .github/workflows/ci.yml 'shipped sops executes' "ci executes the shipped sops bytes (--version)"
-check_grep rust/dxp4800-site/src/generate.rs 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
+check_grep rust/dxp4800-site/src/generate/safe_env.rs 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'SOPS_AGE_KEY_FILE=.*secrets/age-key.txt' "early-config decrypts the degraded notify env with the fixed age-key path"
 check_grep .github/workflows/ci.yml 'check-image-prereqs' "ci proves every updater require ships in the image manifest"
 check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy stays out of the tarball (thin host, item-5)"
@@ -2458,12 +2490,84 @@ check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
+# Twelfth-review CI D: every apt cache key hashes a package input file, so
+# the file must list exactly the packages the job installs through the
+# cache. A drift (inline list edited, file forgotten) would install a new
+# set from a stale cache — fail closed by comparing the installed set,
+# not by grepping for a name.
+check_apt_file_in_sync() { # $1 = package file, $2 = workflow, $3 = job name
+    local want got
+    want="$(grep -v '^#' "$1" | grep -v '^[[:space:]]*$' | sort | tr '\n' ' ')"
+    got="$(awk -v job="$3" '
+        /^  [a-zA-Z0-9_.-]+:/ { injob = ($1 == job":") }
+        injob && /Dir::Cache/ { pend = 1 }
+        pend && /install -y/ {
+            line = $0
+            sub(/.*install -y/, "", line)
+            out = out " " line
+            while ($0 ~ /\\$/) { getline; out = out " " $0 }
+            pend = 0
+        }
+        END { print out }
+    ' "$2" | tr -d '\134' | tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ')"
+    if [[ "${got}" == "${want}" ]]; then
+        ok "apt key input $1 matches the $3 install set"
+    else
+        bad "apt key input $1 drifted from the $3 install set (want '${want}', have '${got}')"
+    fi
+}
+check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml publish
+# Thirteenth-review finding 6: the gate covers every install line that
+# reads an apt cache, not just the per-job equality pairs above. Jobs
+# that install a subset through a shared key (loadback-negatives
+# installs only podman through the app-images key) assert containment
+# instead of equality. Installs that never touch a cache (lint tools,
+# conditional host fallbacks) are intentionally outside this gate:
+# with no cache read there is no stale-cache risk to sync.
+check_apt_file_covers() { # $1 = package file, $2 = workflow, $3 = job name
+    local want got missing
+    want="$(grep -v '^#' "$1" | grep -v '^[[:space:]]*$' | sort -u)"
+    got="$(awk -v job="$3" '
+        /^  [a-zA-Z0-9_.-]+:/ { injob = ($1 == job":") }
+        injob && /Dir::Cache/ { pend = 1 }
+        pend && /install -y/ {
+            line = $0
+            sub(/.*install -y/, "", line)
+            out = out " " line
+            while ($0 ~ /\\$/) { getline; out = out " " $0 }
+            pend = 0
+        }
+        END { print out }
+    ' "$2" | tr -d '\134' | tr ' ' '\n' | grep -v '^$' | sort -u)"
+    missing="$(comm -23 <(printf '%s\n' "${got}") <(printf '%s\n' "${want}"))"
+    if [[ -z "${missing}" ]]; then
+        ok "apt key input $1 covers the $3 install set"
+    else
+        bad "apt key input $1 misses packages installed by $3: ${missing}"
+    fi
+}
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml loadback-negatives
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml samba-cells
+check_apt_file_in_sync .github/apt/ci-build.txt .github/workflows/ci.yml build
+check_apt_file_in_sync .github/apt/ci-qemu-boot-md.txt .github/workflows/ci.yml qemu-boot-md
+check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-deployed
+check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-hostid
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-degraded-root
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-rollback-gate
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-rollback-panic
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-rollback-samever
+check_apt_file_in_sync .github/apt/ci-qemu-gitops.txt .github/workflows/ci.yml qemu-gitops
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9a
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9b
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 # Split handoff: the raw disk goes only to the boot/bless job, the
-# tarball release set to the other QEMU jobs; publish pulls both
+# tarball release set to the other QEMU jobs plus the verify-artifacts
+# job (it runs the tarball-content verifications); publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 11 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 12 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 10 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 10 QEMU jobs + verify, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -2916,18 +3020,63 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc, ldap, heimdal, lego\]' "app-images builds ldap+heimdal+lego as normal app images"
-check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
-check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
-check_grep tools/tool-images/dxp4800-kdc.Containerfile 'krb5-kdc=1.22.3-1' "kdc Containerfile pins the MIT krb5 suite exactly"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images publish builds the nine non-samba apps incl notify channel images"
+check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
+# Eighteenth-review item 1: dispatch validation is membership in the
+# actually-building set (publish matrix + publish-samba legs), executed by
+# tools/tool-images/validate-dispatch.sh — the workflow calls the script,
+# and this gate executes (not greps) the identical code.
+check_grep .github/workflows/app-images.yml "validate-dispatch.sh" "dispatch validation runs the shared script (executed, not inlined)"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: null" "versitygw stays declaration-only (no image to publish)"
+echo "== eighteenth-review item 1 dispatch validation real-run =="
+_D18D="$(mktemp -d)"
+# A containerfile-having but unpublished declaration (the reviewer's repro
+# shape): the old file-existence check passed this (rc=0, silent green);
+# the script must reject it loud.
+printf 'contract_schema: 1\napp: zznew\nversion: 0.0.0-p0\nimage: ghcr.io/chalharu/dxp4800-zznew:0.0.0-p0\ncontainerfile: dxp4800-zznew.Containerfile\n' > "${_D18D}/dxp4800-zznew.app.yaml"
+printf 'FROM scratch\n' > "${_D18D}/dxp4800-zznew.Containerfile"
+if ./tools/tool-images/validate-dispatch.sh --app zznew --images-dir "${_D18D}" >/dev/null 2>&1; then
+    bad "dispatch gate must reject a containerfile-having but unpublished declaration (zznew passed)"
+else
+    ok "dispatch gate rejects a containerfile-having but unpublished declaration (zznew fails loud)"
+fi
+# Declaration-only stub against the real tree: versitygw must fail loud
+# and name the reason (read back, not just rc). Capture-then-grep: a live
+# `| grep -q` pipe dies with SIGPIPE 141 under pipefail (banned by the
+# SC2337 gate below).
+_VERS_OUT="$(./tools/tool-images/validate-dispatch.sh --app versitygw 2>&1 || true)"
+if grep -q "not publishable" <<< "${_VERS_OUT}"; then
+    ok "dispatch gate rejects the versitygw stub loud with the reason"
+else
+    bad "dispatch gate must reject the versitygw stub loud with the reason"
+fi
+# Executable members keep passing (no overreach into the shipping flow).
+for _a in all samba smart ldap; do
+    if ./tools/tool-images/validate-dispatch.sh --app "${_a}" >/dev/null 2>&1; then
+        ok "dispatch gate passes executable target '${_a}'"
+    else
+        bad "dispatch gate must pass executable target '${_a}'"
+    fi
+done
+if ./tools/tool-images/validate-dispatch.sh --app bogus00 >/dev/null 2>&1; then
+    bad "dispatch gate must reject unknown app bogus00"
+else
+    ok "dispatch gate rejects unknown app bogus00"
+fi
+rm -rf "${_D18D}"
+check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch\]" "publishing jobs gate on validate-dispatch (invalid input fails before any leg runs)"
+if grep -q "needs: \[validate-dispatch, publish-samba\]" .github/workflows/app-images.yml; then
+    ok "samba cells gate on validate-dispatch plus publish-samba"
+else
+    bad "samba cells must gate on validate-dispatch plus publish-samba"
+fi
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
 check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a standalone member (no AD DC)"
 check_grep tools/tool-images/dxp4800-samba.sh 'kerberos method = dedicated keytab' "samba trusts the KDC keytab (dedicated keytab method)"
-check_grep tools/tool-images/dxp4800-kdc.sh 'kdb5_util create' "kdc provisions a realm with MIT kdb5_util"
-check_grep tools/tool-images/dxp4800-kdc.sh 'ktadd' "kdc exports the cifs/host service keytab"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
-check_grep tools/tool-images/dxp4800-kdc.app.yaml 'expect: "SMOKE-OK"' "kdc declares the realm/kinit smoke"
 # LDAP directory gates (identity台帳 + password source of truth).
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.14-p0' "ldap pins the forky OpenLDAP suite (2.6.14)"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'user: 1734' "ldap runs as the dedicated non-root uid 1734"
@@ -3100,8 +3249,8 @@ check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the prod
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
 check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
-check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to loopback via AddHost (demand-verified ldaps)"
-if grep -q '"Hosts=' rust/dxp4800-site/src/generate.rs; then
+check_grep rust/dxp4800-site/src/generate/render.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to the internal VIP via AddHost"
+if grep -q '"Hosts=' rust/dxp4800-site/src/generate/render.rs; then
     bad "generated quadlets must not use the unsupported Hosts= key"
 else
     ok "generated quadlets never emit Hosts= (Podman quadlet generator rejects it)"
@@ -3110,10 +3259,14 @@ check_grep rust/dxp4800-site/tests/converge.rs 'podman-system-generator' "CI fee
 check_grep rust/dxp4800-site/tests/converge.rs 'DXP4800_QUADLET_GENERATOR' "generator test prefers the pinned real quadlet generator"
 check_grep .github/workflows/ci.yml 'QUADLET_DEB_SHA256' "CI pins and checksum-verifies the real quadlet generator (podman >= 5.3)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
-check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
-check_grep tools/tool-images/dxp4800-kdc.app.yaml ':/keytab:z' "kdc writes the shared keytab dir"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
+check_grep tools/build-tool-images.sh 'load-back image ID mismatch for' "eleventh-review finding 8 load-back fails loud on a torn/foreign/swapped tarball (save-path negative)"
+check_grep tools/build-tool-images.sh 'load-back USER metadata lost for' "eleventh-review finding 8 load-back fails loud on lost USER metadata"
+check_grep tools/build-tool-images.sh 'load-back entrypoint/cmd metadata lost for' "eleventh-review finding 8 load-back fails loud on lost entrypoint metadata"
+check_grep tools/build-tool-images.sh 'declaration promises' "eleventh-review finding 8 reloaded USER must match the declaration"
+check_grep tools/build-tool-images.sh 'DXP4800_SMOKE_MINIMAL' "eleventh-review finding 8 roundtrip re-probe is minimal start (E2E runs once, not re-run)"
+check_grep .github/workflows/app-images.yml 'PR and main run the same shape' "eleventh-review finding 8 PR and main run the same load-back shape (roundtrip unconditional)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
 if grep -q 'tool-images:' .github/workflows/ci.yml; then
@@ -3147,7 +3300,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba kdc ldap heimdal lego"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3164,7 +3317,7 @@ for tool_job in ${BUILT_JOBS}; do
         && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
         && grep -qE "^scan_waivers:" "${decl}" \
-        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^model: (job|service|plugin)$" "${decl}" \
         && grep -qE "^capabilities_max: \[" "${decl}" \
         && grep -qE "^network:$" "${decl}" \
         && grep -qE "^devices:$" "${decl}" \
@@ -3210,19 +3363,19 @@ for tool_job in ${BUILT_JOBS}; do
     fi
     # The declared smoke expectation is what the build script probes.
     smoke_expect="$(grep -E '^  expect: ' "${decl}" | head -n 1 | sed 's/^  expect: //; s/"//g')"
-    if [[ -n "${smoke_expect}" ]] && grep -qF "*${smoke_expect}*)" tools/build-tool-images.sh; then
+    if [[ -n "${smoke_expect}" ]] && grep -qF -- "${smoke_expect}" tools/build-tool-images.sh; then
         ok "declared smoke is the built probe: ${tool_job} (${smoke_expect})"
     else
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: eight built images
+# Declaration <-> Containerfile relation: ten built images
 # (bijection) plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 8 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 9 ]]; then
-    ok "eight Containerfiles, nine declarations (8 built + versitygw)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 10 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
+    ok "ten Containerfiles, eleven declarations (10 built + versitygw)"
 else
-    bad "Containerfile/declaration count broke (want 7 Containerfiles + 8 declarations)"
+    bad "Containerfile/declaration count broke (want 10 Containerfiles + 11 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE
@@ -3230,46 +3383,33 @@ fi
 # the build script. The KDC is a separate member-safe app.
 SAMBA_DECL="tools/tool-images/dxp4800-samba.app.yaml"
 SAMBA_CF="tools/tool-images/dxp4800-samba.Containerfile"
-KDC_DECL="tools/tool-images/dxp4800-kdc.app.yaml"
-KDC_CF="tools/tool-images/dxp4800-kdc.Containerfile"
 if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^containerfile: dxp4800-samba\.Containerfile$' "${SAMBA_DECL}" \
     && grep -qE '^base_pin: base-forky\.pin$' "${SAMBA_DECL}" \
     && grep -qE '^user: 0$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
-    && grep -qF 'samba=2:4.25.3+dfsg-1' "${SAMBA_CF}" \
-    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]' "${SAMBA_DECL}" \
-    && ! grep -qE '^capabilities_max:.*SYS_ADMIN' "${SAMBA_DECL}" \
+    && grep -qF 'samba=2:4.25.4+dfsg-1' "${SAMBA_CF}" \
+    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]' "${SAMBA_DECL}" \
+    && ! grep -qE '^capabilities_max:.*(SYS_ADMIN|NET_ADMIN)' "${SAMBA_DECL}" \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
     ok "samba is a standalone member (forky base, measured caps, smoke proven)"
 else
     bad "samba declaration/Containerfile/build wiring is incomplete"
 fi
-if grep -qE '^version: 1\.2[0-9]+\.[0-9]+-p[0-9]+$' "${KDC_DECL}" \
-    && grep -qE '^containerfile: dxp4800-kdc\.Containerfile$' "${KDC_DECL}" \
-    && grep -qE '^base_pin: base-forky\.pin$' "${KDC_DECL}" \
-    && grep -qE '^user: 1733$' "${KDC_DECL}" \
-    && grep -qE '^USER 1733$' "${KDC_CF}" \
-    && grep -qE '^HEALTHCHECK NONE$' "${KDC_CF}" \
-    && grep -qE '^capabilities_max: \[NET_BIND_SERVICE\]$' "${KDC_DECL}" \
-    && grep -qF 'krb5-kdc=1.22.3-1' "${KDC_CF}" \
-    && grep -qF 'DXP4800_KDC_SMOKE=1' tools/build-tool-images.sh \
-    && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
-    ok "kdc is an independent app (forky base, dedicated uid 1733, NET_BIND_SERVICE only, smoke proven)"
-else
-    bad "kdc declaration/Containerfile/build wiring is incomplete"
-fi
 if [[ "$(grep -E '^FROM ' "${SAMBA_CF}")" \
-    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" \
-    && "$(grep -E '^FROM ' "${KDC_CF}")" \
     == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
-    ok "samba+kdc Containerfiles FROM equal the forky base pin"
+    ok "samba Containerfile FROM equals the forky base pin"
 else
-    bad "samba/kdc Containerfile FROM does not equal base-forky.pin"
+    bad "samba Containerfile FROM does not equal base-forky.pin"
 fi
-check_grep tools/tool-images/dxp4800-samba.Containerfile 'sha256sum -c' "wsdd2 deb is hash-verified before install"
+check_grep tools/tool-images/dxp4800-discovery.Containerfile 'sha256sum -c' "discovery image wsdd2 deb is hash-verified before install"
+if grep -qE 'avahi|wsdd2' tools/tool-images/dxp4800-samba.Containerfile; then
+    bad "samba image still co-locates avahi/wsdd2 (must move to discovery app)"
+else
+    ok "samba image no longer co-locates avahi/wsdd2"
+fi
 if grep -qE '^[[:space:]]+python3-samba([=[:space:]]|$)' tools/tool-images/dxp4800-samba.Containerfile; then
     bad "samba image installs python3-samba (member server must stay interpreter-free)"
 else
@@ -3289,7 +3429,7 @@ check_grep builder/build.sh 'arc_summary' "repack inventory covers the python st
 check_grep builder/mkosi.conf 'repackaged deb' "mkosi declares the interpreter-free host (review3 item-2)"
 check_grep tools/tool-images/dxp4800-samba.sh 'GROUPS_' "entrypoint parses the GROUPS_ contract (dashed usernames included)"
 check_grep rust/dxp4800-outbox/src/lib.rs 'CORRUPT record' "outbox reports corrupt records loudly (minor)"
-check_grep rust/dxp4800-site/src/fetch.rs '\.site-sha write failed' "fetch fails loud when the SHA marker cannot be written (minor)"
+check_grep rust/dxp4800-site/src/fetch/txn.rs '\.site-sha write failed' "fetch fails loud when the SHA marker cannot be written (minor)"
 check_grep updater/update.sh 'UKI read-back hash verified' "updater verifies installed UKI bytes by hash (minor)"
 # Declared-only apps carry the contract without a local build.
 DECLARED_ONLY_JOBS="versitygw"
@@ -3566,11 +3706,11 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site
 check_grep rust/dxp4800-site/src/converge/base.rs 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
 check_grep rust/dxp4800-site/src/converge.rs 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
 check_grep rust/dxp4800-site/src/converge.rs 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
-check_grep rust/dxp4800-site/src/fetch.rs 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
+check_grep rust/dxp4800-site/src/fetch.rs 'validate_bootstrap' "fetcher validates the bootstrap snapshot before install (last-known-good kept)"
 check_grep rust/dxp4800-site/src/fetch.rs 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
 check_grep rust/dxp4800-site/src/generate.rs 'require_safe' "generation re-validates timer/env/device values (injection defense in depth)"
 check_grep rust/dxp4800-site/src/schema.rs 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
-check_grep rust/dxp4800-site/src/generate.rs 'ALL is forbidden' "capabilities ALL is forbidden (least privilege)"
+check_grep rust/dxp4800-site/src/generate/render.rs 'ALL is forbidden' "capabilities ALL is forbidden (least privilege)"
 check_grep rust/dxp4800-site/src/fetch.rs 'dest_rel == "site\.yaml"' "fetcher places site.yaml 0600 (not world-readable)"
 check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
@@ -3580,7 +3720,13 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.p
 # build loudly — never a silent guest). The declarations ride along in
 # app-declarations/ (same versioning).
 check_grep builder/mkosi.build 'dxp4800-site-converge' "image stages the site binaries (guest converge runs compiled code)"
-check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
+if grep -q 'app-declarations' builder/mkosi.build; then
+    bad "Base still stages app declarations (contracts belong in app images)"
+else
+    ok "Base no longer stages app declarations (contract separation)"
+fi
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'COPY dxp4800-ldap.app.yaml /app-contract/app.yaml' "ldap contract is baked into the app image"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'COPY shares.conf.tmpl /app-contract/shares.conf.tmpl' "samba template is baked into the app image"
 # Payload-list parity: builder/build.sh stages the Rust bins into
 # .site-payload while builder/mkosi.build installs them — the site-bin
 # loops name the same set on both sides (a bin missing from either
@@ -3592,7 +3738,11 @@ check_grep builder/build.sh 'for bin in dxp4800-site-converge dxp4800-site-fetch
 check_grep builder/mkosi.build 'for bin in dxp4800-site-converge dxp4800-site-fetch' "image installs the site binaries"
 check_grep builder/build.sh 'dxp4800-json' "build payload stages the JSON helper"
 check_grep builder/mkosi.build 'dxp4800-json' "image installs the JSON helper"
-check_grep builder/build.sh 'dxp4800-\*.app.yaml' "build payload carries the app declarations"
+if grep -qF 'dxp4800-*.app.yaml' builder/build.sh; then
+    bad "build payload still carries app declarations"
+else
+    ok "build payload carries no app declarations (contract separation)"
+fi
 check_grep builder/build.sh 'missing Rust bin' "build payload fails loud on a missing Rust bin (no silent guest gap)"
 check_grep builder/mkosi.build 'mkosi\.build\(site[a-z-]*\): missing' "image staging fails loud on a missing payload input (no silent guest gap)"
 if grep -nE 'Command::new\("git"\)|git clone|git fetch' rust/dxp4800-site/src/fetch.rs; then
@@ -3656,8 +3806,12 @@ fi
 # for image services like site-fetch). A repo-tree-only .service (the old
 # smart-collect location) passes a naive find but leaves the guest timer
 # refusing to start ("unit to trigger not loaded").
-GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' rust/dxp4800-site/src/generate.rs | sed 's#timers/##; s#\.timer##' | sort -u)"
+GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' rust/dxp4800-site/src/generate.rs rust/dxp4800-site/src/generate/ 2>/dev/null | sed 's#timers/##; s#\.timer##' | sort -u || true)"
 TIMER_OK=1
+if [[ -z "${GEN_TIMERS}" ]]; then
+    echo "no generated timers found under rust/dxp4800-site/src/generate* (gate must scan the split modules)"
+    TIMER_OK=0
+fi
 for t in ${GEN_TIMERS}; do
     FOUND_UNIT="$(find site-services/units builder/mkosi.skeleton -name "${t}.service" -print -quit 2>/dev/null || true)"
     if [[ -z "${FOUND_UNIT}" ]]; then
@@ -3732,8 +3886,8 @@ fi
 
 echo "== review7 proofs (NTLM enabled gate, KDC perms, secrets loud, wrong-service, HOSTNAME chain, InRelease pin) =="
 # NTLM: every judgement keys on the app being ENABLED, not just the param.
-check_grep rust/dxp4800-site/src/converge/base.rs 'samba_enabled\(data\)' "NTLM judgements require the samba app enabled (deploy note, receipt note, dedicated mail)"
-check_grep rust/dxp4800-site/src/converge.rs 'base::samba_enabled\(data\)' "NTLM fast-path resend requires the samba app enabled"
+check_grep rust/dxp4800-site/src/converge/base.rs 'contract_optins\(data\)' "parameter opt-in judgements are contract-declared and require app enabled"
+check_grep rust/dxp4800-site/src/converge.rs 'contract_optins\(data\)' "parameter opt-in fast-path resend requires an active contract opt-in"
 # NTLM: disabling the app with ntlmv2-only kept sends no enable mail.
 check_grep rust/dxp4800-site/tests/converge.rs 'fn ntlm_disable_app_sends_no_enable_mail' "enabled:true->false with ntlmv2-only kept sends no NTLM enable mail"
 # KDC secrets: pod smoke uses production 1733:600 (no smoke-only chmod).
@@ -3746,20 +3900,14 @@ else
     ok "no smoke-only samba.env chmod (production 1733:600 travels)"
 fi
 # KDC: empty file, directory and zero-account secrets fail loud.
-check_grep tools/tool-images/dxp4800-kdc.sh 'is not a regular file' "KDC parse_secrets fails loud on a directory secrets file"
-check_grep tools/tool-images/dxp4800-kdc.sh 'holds no ACCOUNT_ entries' "KDC parse_secrets fails loud on zero accounts"
-check_grep tools/tool-images/dxp4800-kdc.sh 'secrets-empty.env' "KDC smoke proves the empty-secrets negative"
 # Samba (LDAP-canonical): reader credential required, legacy refused loud.
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_READ_PASS.*is missing' "samba load_secrets requires the reader credential (fail loud when absent)"
 check_grep tools/tool-images/dxp4800-samba.sh 'holds legacy' "samba load_secrets refuses legacy ACCOUNT_ material loud (no dual ledger)"
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_ADMIN_PASS.*must never reach Samba' "samba refuses the admin password (least privilege: reader only)"
 # KDC generation: the KDC consumes the shared samba.env, never a kdc.env;
 # a lone KDC without it fails loud.
-check_grep rust/dxp4800-site/src/generate.rs 'kdc enabled but secrets/samba.env is not rendered' "lone KDC without account material fails loud"
-check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_without_secrets_ref_fails_loud' "lone-KDC negative cell exists"
-check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_alone_renders_shared_samba_env' "lone-KDC shared-secret positive cell exists"
 # Generation ownership: real-file read-back + loud chown + reuse repair.
-check_grep rust/dxp4800-site/src/generate.rs 'fn secret_ownership_plan' "ownership plan is a pure function of the rendered files"
+check_grep rust/dxp4800-site/src/generate/contracts.rs 'fn secret_ownership_plan' "ownership plan is a pure function of the rendered files"
 check_grep rust/dxp4800-site/src/converge/base.rs 'generation staging failed: {e}' "staging chown failure is loud (no swallow)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'generation reuse' "same-fingerprint reuse repairs ownership or fails loud"
 check_grep rust/dxp4800-site/tests/converge.rs 'fn secret_ownership_correct_or_loud' "real-file owner/mode cell exists (or loud refusal)"
@@ -3792,7 +3940,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'useradd -u .* -g ' "samba uses LD
 check_grep tools/tool-images/dxp4800-samba.sh 'chown .*LDAP_USER_GIDS' "samba Private dirs are owned uidNumber:gidNumber"
 check_grep tools/tool-images/dxp4800-samba.sh 'DXP4800_SAMBA_SMOKE_CTL_DIR' "samba smoke uses the host-side LDAP operator proxy (admin never in Samba)"
 check_grep tools/build-tool-images.sh 'DXP4800_SAMBA_SMOKE_CTL_DIR=/smoke-ctl' "pod smoke wires the LDAP operator proxy"
-check_grep rust/dxp4800-site/src/generate.rs 'lacks required key' "secrets generation validates required keys after filtering"
+check_grep rust/dxp4800-site/src/generate/render.rs 'lacks required key' "secrets generation validates required keys after filtering"
 check_grep rust/dxp4800-site/src/generate.rs 'shared auth credentials must match' "secrets generation checks cross-app credential agreement"
 check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_missing_admin_credential_fails_closed' "missing-admin required-key test exists"
 check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_missing_reader_credential_fails_closed' "missing-reader required-key test exists"
@@ -3817,9 +3965,7 @@ else
     bad "wrong-service effective read-back is not ordered after startup"
 fi
 # KDC: unreadable secrets fail loud (never silent empty accounts).
-check_grep tools/tool-images/dxp4800-kdc.sh 'is not readable by uid' "KDC parse_secrets fails loud on unreadable secrets"
 # KDC: production 644 export (no smoke-only chmod in the samba pod path).
-check_grep tools/tool-images/dxp4800-kdc.sh 'Production perms: 0644' "KDC exports the service keytab with production perms"
 # Standalone member, never AD: the old AD-bound wording is gone from the
 # shipped docs and declarations (this gate file names the rule, so it is
 # excluded from its own search).
@@ -3839,12 +3985,11 @@ else
     ok "no smoke-only keytab chmod (production perms travel)"
 fi
 # KDC: :88 bind proof inside the container.
-check_grep tools/tool-images/dxp4800-kdc.sh 'inside the container .bind proven' "KDC proves :88 bind inside the container (TCP+UDP via ss -ln)"
 # Production caps on every probe (smart/borg/iscsi).
 check_grep tools/build-tool-images.sh 'SYS_RAWIO --cap-add SYS_ADMIN' "smart probe runs with production caps"
 check_grep tools/build-tool-images.sh 'borg. cap_args=' "borg probe runs with production caps"
 # samba secret owned by the KDC uid.
-check_grep rust/dxp4800-site/src/generate.rs '"samba", 1733' "generated samba.env is owned by the KDC uid"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'uid: 1733' "samba secret contract declares the KDC uid 1733"
 # InRelease signature presence + keyring verification attempt.
 check_grep builder/build.sh 'BEGIN PGP SIGNATURE' "deb supply chain checks the InRelease signature block"
 
@@ -3863,6 +4008,703 @@ else
 fi
 rm -f /tmp/manifest-test.json /tmp/sbom-test.spdx.json
 
+echo "== alpha.16 addendum v2 =="
+check_grep builder/mkosi.skeleton/etc/ssh/sshd_config.d/20-kex-pqc.conf '^KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com$' "SSH KEX is PQC hybrid only (mlkem + sntrup, no non-PQC fallback)"
+check_grep tests/qemu-gitops-test.sh 'PQC_KEX=.*sshd -T' "QEMU acceptance reads sshd -T effective KEX"
+check_grep tests/qemu-gitops-test.sh 'KexAlgorithms=sntrup761x25519-sha512@openssh.com' "QEMU acceptance connects a sntrup-only client"
+check_grep tests/qemu-gitops-test.sh 'KexAlgorithms=curve25519-sha256' "QEMU acceptance rejects a non-PQC-only client"
+check_grep tests/provision-admin-test.sh 'PQC KEX drop-in' "provision test includes PQC config when supported"
+check_grep tools/tool-images/dxp4800-ldap.sh 'moduleload syncprov.so' "LDAP generator provides provider-side syncprov"
+check_grep tools/tool-images/dxp4800-ldap.sh 'overlay syncprov' "LDAP generator installs syncprov overlay"
+check_grep tools/tool-images/dxp4800-ldap.sh 'converted OLC tree lacks the syncprov overlay' "LDAP readback verifies syncprov conversion"
+check_grep tools/tool-images/dxp4800-ldap.sh 'no syncrepl consumer' "LDAP readback ensures no replica consumer configured"
+check_grep tools/tool-images/dxp4800-ldap.sh 'local cfg_version=2' "LDAP state-volume upgrade regenerates OLC for syncprov readiness"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'assert_iprop_readiness' "Heimdal generated profile has iprop readback"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'iprop\.log' "Heimdal readback checks the iprop log file"
+check_grep rust/dxp4800-site/src/app_contract.rs 'host_path param' "contract validation rejects host params as guest paths"
+check_grep rust/dxp4800-site/src/app_contract.rs 'must not contain control characters' "param validation rejects control characters"
+check_grep rust/dxp4800-site/src/generate/generate_regex.rs 'x00.*x1f.*x7f' "quadlet generation independently rejects control characters"
+check_grep rust/dxp4800-site/tests/converge.rs 'generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator' "real quadlet generator regression present"
+check_grep rust/dxp4800-site/tests/converge.rs '"discovery"' "real quadlet generator regression includes discovery"
+check_grep rust/dxp4800-site/tests/converge.rs 'X-Container' "generated unit key set is read back"
+check_grep rust/dxp4800-site/tests/converge.rs 'ssh_multiple_keys_regenerate_exactly' "SSH multi-key full regeneration regression present"
+check_grep rust/dxp4800-site/tests/converge.rs 'app_sops_decrypt_failure_is_loud' "sops failure loud/empty-secret negative test present"
+check_grep tools/build-tool-images.sh 'host!=guest readback OK: ldap' "LDAP smoke proves host!=guest persistent readback"
+check_grep tools/build-tool-images.sh 'host!=guest readback OK: heimdal' "Heimdal smoke proves host!=guest persistent readback"
+check_grep tools/build-tool-images.sh 'host!=guest readback OK: lego' "Lego smoke proves host!=guest persistent readback"
+check_grep tools/tool-images/dxp4800-discovery.app.yaml 'advertise/vip' "discovery probe reads current entry VIP marker"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'ctdb status' "Samba converge probe includes ctdb status readback"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'drain:' "Samba contract declares drain policy"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'cert_monitor:' "LDAP contract declares certificate expiry monitors"
+check_grep rust/dxp4800-site/src/certmon.rs 'classify_failed_thresholds' "certificate expiry severity escalation implementation present"
+check_grep rust/dxp4800-site/src/entry.rs 'drain_overrun_steps' "drain abort/force overrun state machine present"
+check_grep rust/dxp4800-site/src/entry.rs 'FenceBothGenerations' "CTDB lock loss fences both generations"
+check_grep rust/dxp4800-site/src/entry.rs 'ctdb_status_healthy' "CTDB status parser present"
+check_grep rust/dxp4800-site/src/entry.rs 'chain forward' "entry table carries forward filter accepts for committed DNAT flows"
+check_grep rust/dxp4800-site/src/entry.rs 'masquerade' "entry table masquerades bridge hairpins so no MAC flap hides the DNAT target"
+check_grep rust/dxp4800-site/src/entry.rs 'ensure_entry_vips' "entry VIPs are claimed on the bridge for ARP before DNAT commit"
+check_grep rust/dxp4800-queue/src/config.rs 'CRITICAL_SEVERITY' "queue critical severity constant present"
+check_grep rust/dxp4800-queue/src/config.rs 'critical has no expiry|never expires|never expired' "queue config documents critical no-expiry"
+check_grep rust/dxp4800-queue/src/spool.rs 'StorageFull' "spool capacity rejects without ack"
+check_grep rust/dxp4800-queue/src/spool.rs 'expired' "expired messages retained and counted"
+check_grep rust/dxp4800-queue/src/server.rs 'critical rate limit|critical_per_minute' "critical dedicated rate bucket present"
+check_grep rust/dxp4800-queue/src/clock.rs 'CLOCK_MONOTONIC' "queue intervals use monotonic clock"
+check_grep site-services/notify/send-monthly-report 'check_ntp' "monthly report monitors NTP synchronization"
+check_grep site-services/notify/send-monthly-report 'expired=' "monthly report counts expired queue items"
+check_grep rust/dxp4800-site/src/generate/notify.rs 'notify/config.json' "site generates queue policy config"
+check_grep builder/mkosi.build 'units/\*\.socket' "mkosi stages socket units (notify core socket activation)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'NOTIFY_DEFAULTS' "early-config seeds default notify queue policy for degraded boot"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/converge-onfailure 'notify-enqueue' "converge OnFailure notifier uses the durable queue"
+check_grep tests/early-config-fixture.sh 'notify queue defaults not seeded' "fixture proves degraded boot has notify queue defaults"
+check_grep rust/dxp4800-site/src/fetch.rs 'fetched site.yaml generation .* is quarantined' "fetch checks staged declaration quarantine"
+check_grep rust/dxp4800-site/src/converge.rs 'quarantine_declaration' "converge quarantines rejected/counted-rollback declaration generations"
+check_grep docs/alpha16.md 'P1.*fsync' "premises table documents P1 fallback"
+check_grep docs/alpha16.md 'GHCR/CI compromise' "digest pin trust boundary documented"
+check_grep docs/alpha16.md 'Lean models referenced by appendices' "Lean model positioning documented"
+check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failures retry loudly with exponential backoff"
+check_grep tools/tool-images/dxp4800-lego.sh 'initial_delay=.*\* 2' "lego initial backoff doubles"
+check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-only lego negative cell preserves terminal exit contract"
+
+echo "== alpha.16 second review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/generate/render.rs 'let container_name = format!\("dxp4800-app-\{name\}-\{instance\}"\)' "unit/container names are instance-suffixed"
+check_grep rust/dxp4800-site/src/lifecycle/state.rs 'DirectProbe' "blue/green direct-probe stage present"
+if grep -q 'dxp4800_entry_probe' rust/dxp4800-site/src/lifecycle.rs rust/dxp4800-site/src/entry.rs; then
+    bad "probe shadow DNAT table still present (two-stage semantics requires direct probe before commit)"
+else
+    ok "probe shadow DNAT table removed (two-stage probe semantics)"
+fi
+check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
+check_grep rust/dxp4800-site/src/lifecycle/switch/settle.rs 'wait_old_ctdb_settled' "new ctdbd boots only after old CTDB settles (no overlapping recoveries)"
+check_grep rust/dxp4800-site/src/lifecycle/switch/watchdog.rs 'reset_wedged_ctdb_transport' "wedged CTDB join heals dead cross-generation transport (ss -K) while the probe polls"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'mark_ctdb_switch_active' "CTDB switch overlap marker suppresses the lock-loss fence mid-join"
+check_grep tools/tool-images/dxp4800-samba.sh 'ctdb_switch_overlap' "lock-loss fence honors the switch overlap marker"
+check_grep rust/dxp4800-site/src/entry/drain.rs 'ctdb_unhealthy_peer_ips' "CTDB status parser reports wedged remote peers for transport reset"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_join_watchdog_resets_wedged_transport_while_probe_polls' "CTDB join watchdog integration test present"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
+check_grep rust/dxp4800-site/src/lifecycle/state.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'read_bridge_ifname' "live bridge interface readback feeds nftables rules"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/entry-apply 'table inet dxp4800_entry' "boot-time entry apply validates/stages production table"
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-entry.service ]]; then
+    ok "boot entry apply unit is enabled"
+else
+    bad "boot entry apply unit symlink missing"
+fi
+check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^model: plugin$' "notify-gmail is a contract plugin image"
+check_grep tools/tool-images/dxp4800-notify-line.app.yaml '^user: 1741$' "notify-line runs as dedicated non-root uid"
+check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^version: 0\.1\.0-p0$' "notify-gmail has a public version pin placeholder"
+check_grep tools/tool-images/dxp4800-notify-channel.sh 'foreign LINE credential' "channel image refuses foreign credentials"
+check_grep tools/tool-images/dxp4800-notify-channel.sh 'classify_http' "channel plugin classifies permanent vs transient HTTP status"
+check_grep rust/dxp4800-notify/src/sender.rs 'permanent_http_status' "Rust sender classifies permanent HTTP failures"
+check_grep rust/dxp4800-notify/src/bin/notify_channel.rs 'std::process::exit\(2\)' "notify-channel exits 2 on permanent failure"
+if [[ -e rust/dxp4800-notify/src/bin/notify_send.rs || -e site-services/units/notify-flush.service ]]; then
+    bad "legacy notify-send route/notify-flush unit still present"
+else
+    ok "legacy notify-send route and notify-flush removed"
+fi
+if grep -RInE 'env::var\("NOTIFY_|NOTIFY_SECRETS_FILE|NOTIFY_OUTBOX_DIR|NOTIFY_GMAIL_TOKEN_URL|NOTIFY_LINE_URL' rust/dxp4800-notify/src 2>/dev/null >/dev/null; then
+    bad "notify sender still reads ambient NOTIFY_* env override paths"
+else
+    ok "notify sender has no ambient NOTIFY_* credential/path overrides"
+fi
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--network", network' "channel plugin runs with contract-declared network"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--pull=never' "channel plugin runs digest-pinned image with --pull=never"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs 'channels_config' "core loads contract-pinned channel plugin map"
+check_grep rust/dxp4800-queue/src/server.rs 'mountinfo_has_persist' "core refuses ingress when /persist is not a real mount"
+check_grep rust/dxp4800-queue/src/dedup.rs 'last_delivered_id' "dedup tracks active delivered id (dead history cannot disable dedup)"
+check_grep rust/dxp4800-queue/src/dedup.rs 'rebase_boot' "dedup bounds survive reboot without wiping folded history"
+check_grep rust/dxp4800-queue/tests/queue.rs 'deliver_plugin_uses_non_root_own_secret' "plugin dispatch + permanent critical dead-letter E2E test present"
+check_grep rust/dxp4800-queue/tests/queue.rs 'mountinfo_persist_predicate_requires_real_mount' "persist mount predicate negative test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'datasets_apply_consumes_approval_only_after_destroy' "approval consumed at apply time + stale held clear E2E test present"
+check_grep rust/dxp4800-tools/tests/json_cli.rs 'int_field_reads_pretty_json_and_fails_loud' "JSON held-count helper parse/error test present"
+check_grep site-services/notify/send-monthly-report 'int-field' "monthly report parses held count via JSON helper"
+if grep -q "sed -n 's/.*\"held\"" site-services/notify/send-monthly-report; then
+    bad "monthly report still parses held count with sed"
+else
+    ok "monthly report no longer parses held count with sed"
+fi
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'validate_environment_file_path' "environment_file path injection validation present"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'symlink .* targets host root/proc' "volume symlink root/proc lexical guard present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_and_old_stop' "blue/green parallel entry-through negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_to_new' "blue/green LAN-unreachable rollback test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_lifecycle_drain_abort_rolls_back_and_force_cuts_sessions_explicitly' "blue/green drain abort/force integration test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_two_generation_peers_file_switches_and_prunes' "CTDB two-generation peers integration test present"
+check_grep tests/alpha16-review2-fixture.sh 'BootOrder unable-to-assert' "BootOrder unable-to-assert loud fixture present"
+check_grep tests/alpha16-review2-fixture.sh 'LED partial controller' "LED absent-vs-partial fixture present"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem second_claim_fails' "Lean proof has real claim-exclusivity theorem"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_ack_rejected' "Lean proof has stale epoch ack rejection theorem"
+if [[ -f lean-toolchain ]]; then
+    ok "Lean toolchain pinned in lean-toolchain"
+else
+    bad "lean-toolchain pin missing"
+fi
+check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer by SHA256"
+check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
+check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
+
+
+echo "== alpha.16 fourth review (2026-12-19) =="
+check_grep tools/tool-images/dxp4800-discovery.app.yaml 'switch: single-writer' "discovery contract is single-writer"
+check_grep tools/tool-images/dxp4800-iscsi.app.yaml 'switch: single-writer' "iscsi contract is single-writer"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'switch: single-writer' "lego contract is single-writer"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml "ldaps://\{host\}:\{port\}" "LDAP probe binds the direct target host"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'verify_hostname \{server_fqdn\}' "LDAP direct probe verifies TLS hostname against server_fqdn"
+check_grep rust/dxp4800-site/src/lifecycle/state.rs 'dependency_ordered' "dependency-ordered direct probe/commit wiring present"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'check_generation_ip_collisions' "old-vs-new generation IP collision check present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'refusing to restart old generation' "new-stop nonzero refuses old restart (no double writer)"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'aborting rollback before stopping new' "old DNAT restore failure aborts before new stop"
+if grep -qE '"destroy", "-r"' rust/dxp4800-site/src/datasets.rs; then
+    bad "datasets still uses recursive zfs destroy -r"
+else
+    ok "datasets destroy is non-recursive and plan-scoped"
+fi
+check_grep rust/dxp4800-site/src/datasets.rs 'snapshots? .*explicit approval|snapshot\(s\)' "datasets preflight blocks unapproved snapshot destroy"
+check_grep rust/dxp4800-site/src/generate.rs 'safe_staging_dest' "generation staging path/symlink escape validation present"
+check_grep rust/dxp4800-site/src/fetch.rs 'recover_interrupted_transaction' "fetch durable crash journal recovery present"
+check_grep rust/dxp4800-site/src/fetch.rs 'release downgrade rejected' "fetch rejects release downgrade"
+check_grep rust/dxp4800-queue/src/spool.rs 'state_lock' "spool mutex serializes epoch check through ack removal"
+check_grep rust/dxp4800-queue/tests/queue.rs 'ack_lock_prevents_reclaim_toctou_discard' "ack lock TOCTOU negative race test present"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem no_undelivered_delivered_record' "Lean two-stage general trace invariant proved"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_two_stage_ack_rejected' "Lean two-stage stale ack rejection proved"
+check_grep site-services/led/led-policy 'current_boot' "LED policy forces sysfs rewrite on a new boot id"
+check_grep tools/tool-images/dxp4800-notify-channel.sh '\^3\[0-9\]\[0-9\]\$' "channel plugin classifies 3xx as permanent"
+check_grep rust/dxp4800-notify/src/sender.rs '300\.\.=399' "Rust sender classifies 3xx as permanent"
+if grep -q 'ack_timeout.max(180)' rust/dxp4800-queue/src/bin/notify_enqueue.rs; then
+    bad "notify-enqueue still clamps explicit BootOrder ack timeout to 180s"
+else
+    ok "notify-enqueue honors explicit bounded ack timeout (BootOrder 10s/15s aligned)"
+fi
+check_grep tests/qemu-gitops-test.sh 'apps-manifest' "QEMU switch scenario asserts generation apps-manifest readback"
+check_grep rust/dxp4800-site/tests/converge.rs 'auth_chain_dependency_ordered_rollout' "auth three-point dependency-ordered switch E2E present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blocked_old_generation_stops_old_unit_and_closes_dnat_entry' "blocked old generation closes DNAT test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'datasets_approved_destroy_never_removes_declared_child_or_snapshot' "datasets approval-scope negative test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'crash_mid_install_recovers_old_snapshot' "fetch crash recovery E2E test present"
+check_grep docs/alpha16.md 'Fourth review remediation' "docs record fourth-review remediation and boundaries"
+echo "== alpha.16 fifth review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'old_inst == &spec.instance_id' "same-app unchanged instance+IP allowed (partial update), cross-instance collisions fatal"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'probe_app_in\(podman, &r.container' "rollback old ready probe uses old-generation container name"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'conntrack_reply_sessions_for_ports' "drain conntrack counts only declared proto+service port reply tuples"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'entry_dirty' "blocked/dirty old DNAT triggers filtered old table restore on early failure"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'close_generation_entries' "rollback/early failure rewrites old generation boot replay entry closed"
+check_grep rust/dxp4800-site/src/lifecycle.rs '127\.0\.0\.1' "host-network probe falls back to host loopback on DHCP"
+check_grep rust/dxp4800-site/src/entry.rs 'pub fn lan_ipv4_ips' "IPv4-only LAN selection for probes/advertisements"
+check_grep rust/dxp4800-site/src/advertisements.rs 'lan_ipv4_ips' "advertisements prefer IPv4 LAN addresses (IPv6 never wins lexically)"
+check_grep rust/dxp4800-site/src/converge.rs 'recover_interrupted_transaction' "converge recovers interrupted fetch transaction before reading declaration"
+check_grep rust/dxp4800-site/src/fetch/txn.rs 'fn fsync_dir' "fetch install fsyncs files and parent directories with propagated errors"
+check_grep rust/dxp4800-site/src/converge.rs 'cannot be compared' "converge rejects incomparable release comparison"
+check_grep rust/dxp4800-site/src/fetch.rs 'cannot be compared' "fetch rejects incomparable release comparison"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs 'reserved generation namespace' "template destinations reject renderer-owned reserved namespaces"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs 'resolves outside the contract bundle' "template sources confined inside canonical contract bundle"
+check_grep rust/dxp4800-site/src/datasets.rs 'destroy preflight could not list' "datasets destroy preflight failures become held items with approval retained"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'fn walk_host_nofollow' "quadlet volume host path walked with O_NOFOLLOW descriptors"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'O_NOFOLLOW' "quadlet volume symlink TOCTOU hardening uses O_NOFOLLOW openat"
+check_grep rust/dxp4800-queue/src/spool.rs 'fn bump_counter_locked' "spool counter read-modify-rename serialized under state lock"
+check_grep rust/dxp4800-queue/src/spool.rs 'sync_boot_epoch' "spool boot epoch sync locked"
+check_grep site-services/led/led-policy 'printf .absent' "LED absent hardware records explicit absent state"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'requires --stage-dir' "transition early-config is stage-only and refuses apply without stage dir"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'materialize-production' "converge promotion materializes production runtime without boot PB-1 replay deadlock"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'materialize-network' "converge materializes declared network early and prunes stale site network files"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '10-site-\*.network' "early-config prunes stale 10-site network files on restore/no-generation"
+check_grep rust/dxp4800-site/src/converge/base.rs 'CandidateProductionGuard' "pre-promotion failure guard restores production runtime/network and clears candidate root"
+check_grep rust/dxp4800-site/src/converge/base.rs 'materialize-network' "phase_zero applies declared network before restart/probes"
+check_grep rust/dxp4800-site/src/converge/base.rs 'prepare_transition_candidate' "candidate runtime root staged before probes"
+check_grep rust/dxp4800-site/src/converge/base.rs 'restore_production_runtime' "candidate failure restores production runtime/units"
+check_grep tests/early-config-fixture.sh 'stage-only replay applied candidate hostname' "fixture proves stage-only early-config never mutates host"
+check_grep rust/dxp4800-site/tests/converge.rs 'partial_update_converge_allows_unchanged_same_instance_ip_cell' "partial-update unchanged instance/IP converge E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blocked_early_failure_closes_entry_and_old_generation_boot_replay_cannot_resurrect_dead_ip' "early-failure blocked DNAT close/boot replay E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_old_ready_probe_uses_old_generation_container_name_real_podman_path' "old-container rollback probe negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'iscsi_host_network_direct_probe_falls_back_to_loopback_under_dhcp' "iscsi host-network DHCP probe test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_never_touches_production_runtime_before_probe_and_restores_after_failure' "candidate stage/restore integration test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'generation_ip_collision_allows_unchanged_same_instance_same_ip' "same-instance same-IP collision allowance test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'ipv6_lan_never_hijacks_ipv4_probe_or_advertisement_selection' "IPv6 lexical hijack IPv4 selection test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'conntrack_reply_sessions_for_ports' "conntrack port/proto filter + CTDB peer exclusion test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'fetch_rejects_incomparable_release_comparison_cell' "fetch incomparable release rejection test present"
+check_grep rust/dxp4800-queue/tests/queue.rs 'concurrent_counter_updates_are_serialized_under_spool_lock' "spool concurrent counter lock test present"
+check_grep tests/alpha16-review2-fixture.sh 'same boot' "LED absent same-boot hardware-appearance fixture present"
+check_grep tests/qemu-gitops-test.sh 'ISCSI_LOOPBACK_PROBES' "QEMU iscsi host-network probe target assertion present"
+check_grep tools/tool-images/samba-converge-switch.sh 'readback_auth' "real-image auth switch uses real ldaps/kinit/SMB readbacks on the converge path"
+check_grep tools/tool-images/dxp4800-samba.sh 'existing-state startup retained' "samba smoke asserts retained-state switch startup"
+check_grep docs/alpha16.md 'Fifth review remediation' "docs record fifth-review remediation and honest boundaries"
+check_grep docs/alpha16.md 'CTDB mixed-version stop point' "docs preserve explicit CTDB mixed-version decision stop point"
+
+echo "== alpha.16 sixth review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/converge/base.rs 'candidate staging failed' "candidate staging failure is loud/non-success"
+check_grep rust/dxp4800-site/src/converge/base.rs 'failure-path restore failed' "guard restore spawn/exit failure is loud degraded"
+check_grep rust/dxp4800-site/src/converge/base.rs 'recover_incomplete_rollback' "next converge recovers incomplete rollback after confirmed stop"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'ROLLBACK_INCOMPLETE_FILE' "incomplete rollback marker retains candidate links"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'rollback old-entry table render failed' "rollback table render failure is loud without full old table fallback"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'close generation entries render failed' "close_generation_entries propagates failures"
+check_grep rust/dxp4800-site/src/fetch/txn.rs 'journal durability unconfirmed' "fetch refuses snapshot acceptance when journal fsync fails"
+check_grep rust/dxp4800-site/src/fetch/txn.rs 'DXP4800_FETCH_FSYNC_FAIL' "fetch fsync fault injection is allow-env test-only"
+check_grep rust/dxp4800-site/src/converge.rs 'dry-run is read-only' "dry-run refuses pending recovery writes"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs "outside this app's own generation namespace" "template destinations confined to own app namespace"
+check_grep rust/dxp4800-site/src/generate/render.rs 'duplicate template dest' "template duplicate destinations rejected"
+check_grep rust/dxp4800-site/src/lifecycle/drain.rs 'fn drain_port_filter' "drain filter includes old+new generation ports"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'load_old_app_plan' "rollback old ready probe uses persisted old contract"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'revalidate_quadlet_volumes_before_start' "quadlet volume paths revalidated immediately before start"
+check_grep tools/tool-images/samba-converge-switch.sh 'samba-converge-switch' "samba real-image switch runs through converge path"
+check_grep tools/tool-images/samba-converge-switch.sh 'ambiguous generated quadlet' "real-image switch selects exact unit stem and rejects conflicting quadlets"
+check_grep tools/tool-images/samba-converge-switch.sh 'dpkg-query -W samba ctdb' "real-image switch reads exact Samba/CTDB package versions on both generations"
+check_grep tools/tool-images/samba-converge-switch.sh 'ldaps://\$\{fqdn\}:636/' "real-image switch ldaps readback uses FQDN through internal VIP DNAT"
+check_grep tools/tool-images/samba-converge-switch.sh 'ldapwhoami' "real-image switch ldaps bind readback uses real client"
+# Pattern intentionally matches a literal $variable in shell source.
+# shellcheck disable=SC2016
+check_grep tools/tool-images/samba-converge-switch.sh 'smbclient -k --use-krb5-ccache=.*-I "\$lan_ip"' "real-image switch SMB readback uses real LAN DNAT entry"
+check_grep tools/tool-images/samba-converge-switch.sh 'list table inet dxp4800_entry' "real-image switch reads back live nftables production table"
+check_grep tools/tool-images/samba-converge-switch.sh 'dnat( ip6?)? to' "nft readback matches both dnat spellings (renderer vs live list)"
+check_grep tools/tool-images/samba-converge-switch.sh 'gen2-meta.env' "real-image switch predicts collision-free gen2 instance/IP before switch"
+check_grep tools/build-tool-images.sh 'samba-converge-switch.sh' "Samba smoke delegates switch proof to converge path"
+check_grep tools/tool-images/dxp4800-samba.sh 'AllowMixedVersions=1' "CTDB explicit AllowMixedVersions opt-in"
+check_grep tools/tool-images/dxp4800-samba.sh 'allow unsafe cluster upgrade = true' "CTDB explicit unsafe cluster upgrade opt-in"
+ctdb_conf_body="$(awk '/cat > *\/etc\/ctdb\/ctdb\.conf/{f=1} f{print} f&&/^EOF$/{exit}' tools/tool-images/dxp4800-samba.sh)"
+if grep -q 'unsafe cluster upgrade' <<<"${ctdb_conf_body}"; then
+    bad "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
+else
+    ok "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
+fi
+check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/smb.conf' "CTDB contract probe reads smb.conf unsafe opt-in"
+# Pattern intentionally matches a literal ${variable} in shell source.
+# shellcheck disable=SC2016
+check_grep tools/tool-images/dxp4800-samba.sh 'CTDB_GEN_DIR="\${CTDB_BASE}/nodes/' "CTDB per-generation TDB/state separation"
+check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes' "CTDB expected node count check"
+check_grep tools/tool-images/dxp4800-samba.sh 'kill -TERM -- -' "CTDB fence stops the whole sync process group, not just the loop parent"
+check_grep tools/tool-images/dxp4800-samba.sh 'require_ctdb_lock_for_first_sync' "startup passdb sync gated on a responsive cluster lock"
+check_grep tools/tool-images/dxp4800-samba.sh 'fence left a sync process-group member alive' "fence stops in-flight sync child E2E fixture present"
+check_grep rust/dxp4800-site/src/entry/drain.rs 'strip_prefix\("Recovery mode:"\)' "solo determination requires completed recovery"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'generations {old_ip}/{new_ip}' "overlap marker is bound to the overlapping generations"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'overlap marker NOT set' "overlap marker write failures are loud"
+check_grep tools/tool-images/dxp4800-samba.sh 'honored only for the generations named in it' "fence honors the marker only for its bound generations"
+check_grep tools/tool-images/dxp4800-samba.sh 'unrelated generations must not suppress' "leftover marker does not suppress an unrelated generation (negative fixture)"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'ctdb_status_solo_healthy_requires_completed_recovery' "seventh-review finding 7 solo-recovery negative test present"
+check_grep tools/tool-images/dxp4800-samba.sh 'fence_local_samba_writes' "CTDB fence stops passdb sync loop"
+check_grep tools/tool-images/dxp4800-samba.sh 'peer node revert failed' "CTDB reload retry reverts the nodes file so a failed reloadnodes is retried (no silent stale list)"
+check_grep tools/tool-images/dxp4800-samba.sh 'merge_ctdb_nodes' "CTDB peers merge preserves PNN positions (comment-out, never delete/reorder)"
+check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes.*grep -c' "CTDB expected count ignores removed-peer comments"
+check_grep tools/tool-images/samba-converge-switch.sh 'grep -v "\^#" /etc/ctdb/nodes' "solo health gate compares active nodes ignoring removed-peer comments"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes.*grep -c' "CTDB contract probe counts active nodes ignoring removed-peer comments"
+check_grep tools/tool-images/dxp4800-samba.sh 'smoke_ctdb_contract_checks' "Samba smoke runs CTDB PNN/state/node-count/fence script fixture"
+check_grep tools/tool-images/dxp4800-samba.sh 'differ from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
+check_grep tools/tool-images/dxp4800-samba.sh 'active nodes.*differ from /etc/ctdb/nodes active lines' "CTDB startup gate verifies the live set against active nodes-file lines"
+check_grep tools/tool-images/dxp4800-samba.sh 'including 1 deleted nodes' "CTDB tombstone second-switch startup fixture present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/settle.rs 'ctdb_old_settled_output' "CTDB join gate compares the active node count, not a count substring"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes' "CTDB contract probe checks expected node count"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'deleted_nodes' "CTDB contract probe subtracts deleted nodes from the status count"
+# Pattern intentionally matches a literal ${variable} in shell source.
+# shellcheck disable=SC2016
+check_grep tools/tool-images/samba-converge-switch.sh 'total - \${deleted' "solo health gate subtracts deleted nodes from the status count"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'ctdb_status_solo_healthy_accepts_commented_out_shrink' "solo health accepts comment-out shrink E2E test present"
+check_grep rust/dxp4800-site/src/converge/base/transition.rs 'UnitLiveness::Unknown' "ninth-review finding 5 retention is fail-closed on unknown liveness (old active_candidate_units removed)"
+check_grep rust/dxp4800-site/src/converge/base/transition.rs 'remove_inactive_candidate_links' "failure-path link removal never deletes running units definitions"
+check_grep rust/dxp4800-site/src/converge/base.rs 'recover_orphaned_candidate_units' "marker-less orphan recovery stops running units before link removal"
+check_grep rust/dxp4800-site/src/converge/base.rs 'marker unwritten' "marker-write failure defers production restore like the marked path"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_marker_write_failure_retains_running_new_links' "seventh-review finding 2 marker-write-failure negative/E2E test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'replace_entry_file' "blocked close replaces the authoritative nft before the plan (no mixed pair)"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'close_generation_entries_nft_failure_removes_nft_loud' "blocked close removes the nft on replace failure (no replay resurrection)"
+check_grep rust/dxp4800-site/src/lifecycle/state.rs 'closing the blocked entry fail-closed' "eighth-review finding 4 unconfirmed old target closes fail-closed into the degraded terminal"
+check_grep rust/dxp4800-site/tests/converge.rs 'dep_rebuild_failure_keeps_only_confirmed_running_old_target' "seventh-review finding 4 rebuild-liveness negative/E2E test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/watchdog.rs 'ctdb_status_lists_peer' "watchdog distinguishes absent peer from healthy peer"
+check_grep rust/dxp4800-site/src/lifecycle/switch/watchdog.rs 'drops sockets toward the NEWCOMER' "old-side watchdog reset targets the newcomer, not its own IP"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_join_watchdog_resets_old_side_toward_newcomer_when_peer_absent' "seventh-review finding 6 absent-peer/old-side-direction negative/E2E test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'merge_ctdb_peers' "peers file merge is append-only with tombstones (PNN never renumbers)"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_second_switch_appends_without_renumbering' "two-switch PNN stability unit test present"
+check_grep tools/tool-images/dxp4800-samba.sh 'as PNN slots' "newcomer node list keeps tombstones as PNN slots"
+check_grep tools/tool-images/samba-converge-switch.sh 'tombstone the stopped generation' "switch asserts tombstone prune, not single-IP prune"
+check_grep tools/tool-images/samba-converge-switch.sh 'second consecutive switch E2E' "second consecutive switch (gen2->gen3) E2E present"
+check_grep tools/tool-images/samba-converge-switch.sh 'pnn-overlap-gen3.log' "overlap PNN sampler captures the second-switch window"
+check_grep tools/tool-images/samba-converge-switch.sh 'PNN agreement OK' "overlap analysis proves survivor/newcomer PNN slot agreement"
+check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_failure_is_loud_no_success_receipt_and_guard_restore_spawn_is_loud' "sixth-review finding 1 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_dnat_failure_retains_candidate_links_and_next_converge_recovers_after_stop' "sixth-review finding 2 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate' "sixth-review finding 3 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'journal_fsync_failure_refuses_partial_snapshot_acceptance' "sixth-review finding 5 fetch fsync negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'drain_counts_old_and_new_ports_and_rollback_probe_uses_old_contract' "sixth-review finding 6 drain/probe test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'drain_union_counts_old_generation_ports' "sixth-review finding 6 old-port drain negative test present"
+check_grep docs/alpha16.md 'Sixth review remediation' "docs record sixth-review remediation and CTDB same-minor proof/boundaries"
+check_grep tools/tool-images/dxp4800-samba.sh 'Never sort/reorder' "eighth-review finding 1 desired nodes keep peers order (no tombstone hoisting)"
+check_grep tools/tool-images/dxp4800-samba.sh 'keeps its PNN slot' "eighth-review finding 1 rollback-retry order fixture present"
+check_grep tools/tool-images/samba-converge-switch.sh 'rollback then retry with a different IP' "eighth-review finding 1 rollback-retry E2E present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_retry_keeps_middle_tombstone_in_place' "eighth-review finding 1 retry-merge order unit test present"
+# Thirteenth-review finding 6: the tombstone-skip loudness is proven by the
+# real-path unit test lifecycle::tests::rollback_tombstone_skips_are_loud_not_silent
+# (drives rollback_switch with a plan-less and an IP-less restart and reads
+# the loud errors back), not by grepping the message text here.
+check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "lock directory"' "ninth-review finding 1 lock dir asserted by testparm effective value"
+check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "ncalrpc dir"' "ninth-review finding 1 ncalrpc dir asserted by testparm effective value"
+check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "cache directory"' "ninth-review finding 1 cache dir asserted by testparm effective value"
+if grep -qE 'ncalrpc dir = \$\{STATE_DIR\}/ncalrpc' tools/tool-images/dxp4800-samba.sh; then
+    bad "ninth-review finding 1 stale shared ncalrpc line must be absent (later wins: it would shadow the per-generation path)"
+else
+    ok "ninth-review finding 1 stale shared ncalrpc line is absent"
+fi
+check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "pid directory"' "ninth-review finding 7 pid dir asserted by testparm effective value"
+check_grep tools/tool-images/dxp4800-samba.sh 'pid directory = \$\{CTDB_GEN_DIR\}/pid' "ninth-review finding 7 pid directory is per-generation"
+if grep -qE '^[[:space:]]*pid directory = \$\{STATE_DIR\}' tools/tool-images/dxp4800-samba.sh; then
+    bad "ninth-review finding 7 stale shared pid directory must be absent (a new generation must not delete the survivor's pid files)"
+else
+    ok "ninth-review finding 7 stale shared pid directory is absent"
+fi
+check_grep tools/tool-images/samba-converge-switch.sh 'prove_ctdb_overlap.py' "tenth-review finding 1 bundled clustered-join proof runs in the overlap E2E"
+check_grep tools/tool-images/samba-converge-switch.sh 'newcomer \$\{_c\} ctdb status' "tenth-review finding 1 sampler captures newcomer status for same-sample bundling"
+check_grep tools/tool-images/samba-converge-switch.sh 'BUNDLE-SPLIT' "eleventh-review finding 4 capture uses one exec per side (survivor-first latency cut)"
+echo "== tenth-review finding 1 clustered-join proof fixtures =="
+F1D="$(mktemp -d)"
+_F1G2="10.89.1.2"; _F1G3="10.89.1.3"
+_F1MAP='dbid:0x12345678 name:locking.tdb path:/var/lib/ctdb/locking.tdb.0
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0
+dbid:0x11111111 name:registry.tdb path:/var/lib/ctdb/registry.tdb.0'
+_F1JOINED="Number of nodes:2
+pnn:0 ${_F1G2} OK (THIS NODE)
+pnn:1 ${_F1G3} OK
+Size:2
+Recovery mode:NORMAL
+The cluster is healthy"
+_F1SINGLE="Number of nodes:1
+pnn:0 ${_F1G2} OK (THIS NODE)
+Size:1
+Recovery mode:NORMAL
+The cluster is healthy"
+_F1SINGLEMAP='dbid:0x12345678 name:locking.tdb path:/var/lib/ctdb/locking.tdb.0
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0'
+_F1SPLIT="Number of nodes:2
+pnn:0 ${_F1G2} OK (THIS NODE)
+pnn:1 ${_F1G3} DISCONNECTED
+Size:1
+Recovery mode:RECOVERY
+The cluster is unhealthy"
+# ctdb retains dead generations in its known-nodes list: after a
+# tombstoned switch the survivor status reads nodes=3/size=2 with the
+# dead generation DISCONNECTED. The proof must pass this (fail-before:
+# the nodes==2 pin failed it) while failing a resurrected third live
+# node (three OK lines / Size=3).
+_F1G1="10.89.1.1"
+_F1TOMB="Number of nodes:3
+pnn:0 ${_F1G1} DISCONNECTED
+pnn:1 ${_F1G2} OK (THIS NODE)
+pnn:2 ${_F1G3} OK
+Size:2
+Recovery mode:NORMAL
+The cluster is healthy"
+_F1TRIPLE="Number of nodes:3
+pnn:0 ${_F1G1} OK
+pnn:1 ${_F1G2} OK (THIS NODE)
+pnn:2 ${_F1G3} OK
+Size:3
+Recovery mode:NORMAL
+The cluster is healthy"
+_f1mk() { # $1 file, $2 survivor status, $3 newcomer status, $4 map
+    printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+        "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "$2" "$4" "${_F1G2}" "${_F1G3}" "$3" "$4" > "$1"
+}
+_f1mk "${F1D}/unjoined.log" "${_F1SINGLE}" "${_F1SINGLE}" "${_F1MAP}"
+_f1mk "${F1D}/split.log" "${_F1SPLIT}" "${_F1SPLIT}" "${_F1MAP}"
+_f1mk "${F1D}/joined.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/tombstone.log" "${_F1TOMB}" "${_F1TOMB}" "${_F1MAP}"
+_f1mk "${F1D}/triple.log" "${_F1TRIPLE}" "${_F1TRIPLE}" "${_F1MAP}"
+_f1mk "${F1D}/disagree.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+printf 'dbid:0xdeadbeef name:other.tdb path:/var/lib/ctdb/other.tdb.0\n' >> "${F1D}/disagree.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/unjoined.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on agreeing dbids with an unjoined singleton"
+else
+    ok "tenth-review finding 1 proof fails on agreeing dbids with an unjoined singleton"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/split.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on agreeing dbids with a split view"
+else
+    ok "tenth-review finding 1 proof fails on agreeing dbids with a split view"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/disagree.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on disagreeing dbid sets"
+else
+    ok "tenth-review finding 1 proof fails on disagreeing dbid sets"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/joined.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "tenth-review finding 1 proof passes on a joined Size=2/NORMAL cluster with agreeing lock dbmaps"
+else
+    bad "tenth-review finding 1 proof passes on a joined Size=2/NORMAL cluster with agreeing lock dbmaps"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/tombstone.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "tenth-review finding 1 proof passes with a dead tombstone entry (nodes=3/size=2, only members OK)"
+else
+    bad "tenth-review finding 1 proof passes with a dead tombstone entry (nodes=3/size=2, only members OK)"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/triple.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on a resurrected third live node"
+else
+    ok "tenth-review finding 1 proof fails on a resurrected third live node"
+fi
+# Eleventh-review finding 4: status and map sections bundle PER CONTAINER.
+# Newcomer cA shows the joined status but serves a non-agreeing
+# (singleton) map while newcomer cB shows a singleton status but serves
+# the agreeing map: pooling either side across containers would pass,
+# bundling must fail. (Fail-before: the pooled proof passed this.)
+printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer cA nodes:\n%s\n%s\n--- newcomer cA ctdb status:\n%s\n--- newcomer cA getdbmap:\n%s\n--- newcomer cB nodes:\n%s\n%s\n--- newcomer cB ctdb status:\n%s\n--- newcomer cB getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1MAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1SINGLE}" "${_F1MAP}" > "${F1D}/mixed.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/mixed.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "eleventh-review finding 4 proof must fail when joined status and agreeing map come from different containers"
+else
+    ok "eleventh-review finding 4 proof fails when joined status and agreeing map come from different containers"
+fi
+# Eleventh-review finding 4: required DB names match exactly on the
+# `name:` field — unlocking.tdb must not satisfy locking.tdb.
+# Twelfth-review finding 3: the dbids agree here on purpose, so only the
+# exact-name check can fail this (the old substring match passed it);
+# the survivor side keeps the full map so the failure is attributed to
+# the newcomer names, and the mirror cell (survivor swapped, newcomer
+# full) is covered by survnames.log below.
+# (Fail-before: the substring match passed this.)
+_F1SUBMAP='dbid:0x12345678 name:unlocking.tdb path:/var/lib/ctdb/unlocking.tdb.0
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0
+dbid:0x11111111 name:registry.tdb path:/var/lib/ctdb/registry.tdb.0'
+_f1mkab() { # $1 file, $2 survivor status, $3 newcomer status, $4 survivor map, $5 newcomer map
+    printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+        "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "$2" "$4" "${_F1G2}" "${_F1G3}" "$3" "$5" > "$1"
+}
+_f1mkab "${F1D}/substr.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}" "${_F1SUBMAP}"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/substr.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "eleventh-review finding 4 proof must fail when a required DB name only matches as a substring"
+else
+    ok "eleventh-review finding 4 proof fails when a required DB name only matches as a substring"
+fi
+# Twelfth-review finding 3: the survivor map is name-checked too. Same
+# agreeing dbids, but the survivor swapped locking.tdb for
+# unlocking.tdb while the newcomer serves the full clustered map.
+# (Fail-before: the survivor-side names were never checked, so the
+# newcomer bundled cleanly and this passed.)
+_f1mkab "${F1D}/survnames.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1SUBMAP}" "${_F1MAP}"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/survnames.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "twelfth-review finding 3 proof must fail when only the survivor map lacks a required DB name"
+else
+    ok "twelfth-review finding 3 proof fails when only the survivor map lacks a required DB name"
+fi
+# Twelfth-review finding 3: every sampled newcomer must bundle. Newcomer
+# c2 is fully joined with the agreeing map, but a third live samba writer
+# c3 shows a joined status with a diverging map in the same sample.
+# (Fail-before: one proving newcomer carried the sample and c3 was
+# never examined, so this passed.)
+printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n--- newcomer c3 nodes:\n%s\n%s\n--- newcomer c3 ctdb status:\n%s\n--- newcomer c3 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1MAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1MAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" > "${F1D}/thirdwriter.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/thirdwriter.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "twelfth-review finding 3 proof must fail when a third live writer diverges next to a joined newcomer"
+else
+    ok "twelfth-review finding 3 proof fails when a third live writer diverges next to a joined newcomer"
+fi
+# Thirteenth-review finding 2: clean + divergent concatenation. Sample 1
+# proves via newcomer c2; sample 2 shows the same newcomer c2 with a
+# joined-shaped status but a split-view map (extra dbid). Skipping the
+# divergent sample while the clean one proves must NOT pass: a joined
+# claim served with a diverging map is split-brain evidence (fatal),
+# while merely unjoined/transitional samples stay tolerable.
+# (Fail-before: the divergent sample was skipped and the clean one
+# proved, so this passed.)
+_f1mk "${F1D}/concat-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/concat-b.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+printf 'dbid:0xdeadbeef name:other.tdb path:/var/lib/ctdb/other.tdb.0\n' >> "${F1D}/concat-b.log"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/concat-b.log" > "${F1D}/concat-b2.log"
+cat "${F1D}/concat-a.log" "${F1D}/concat-b2.log" > "${F1D}/concat.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/concat.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "thirteenth-review finding 2 proof must fail on clean + divergent concatenation"
+else
+    ok "thirteenth-review finding 2 proof fails on clean + divergent concatenation"
+fi
+# Thirteenth-review finding 2: a third writer presenting a COMPLETE
+# bundle. Sample 1 proves via newcomer c2; sample 2 proves via newcomer
+# c3 with an identical joined status and agreeing map. The bundle
+# capturer writes one newcomer per sample, so two writers never share
+# a sample in real logs — per-sample checks alone pass this. Two
+# distinct proving newcomers for one pair means two writers (fatal).
+# (Fail-before: each sample proved independently, so this passed.)
+_f1mk "${F1D}/third-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+sed -e 's/^=== sample 1/=== sample 2/' -e 's/newcomer c2/newcomer c3/g' "${F1D}/third-a.log" > "${F1D}/third-b.log"
+cat "${F1D}/third-a.log" "${F1D}/third-b.log" > "${F1D}/thirdcomplete.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/thirdcomplete.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "thirteenth-review finding 2 proof must fail when a third writer presents a complete bundle"
+else
+    ok "thirteenth-review finding 2 proof fails when a third writer presents a complete bundle"
+fi
+# Thirteenth-review finding 2 guard: transitional tolerance. A clean
+# proof plus unjoined (singleton/RECOVERY) samples must still pass —
+# the 2s sampler legitimately catches mid-switch states, and the fatal
+# rules above must not overreach into them. (Passes both before and
+# after; guards the fatal rules.)
+_f1mk "${F1D}/trans-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/trans-b.log" "${_F1JOINED}" "${_F1SINGLE}" "${_F1MAP}"
+_f1mk "${F1D}/trans-c.log" "${_F1JOINED}" "${_F1SPLIT}" "${_F1MAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/trans-b.log" > "${F1D}/trans-b2.log"
+sed 's/^=== sample 1/=== sample 3/' "${F1D}/trans-c.log" > "${F1D}/trans-c3.log"
+cat "${F1D}/trans-a.log" "${F1D}/trans-b2.log" "${F1D}/trans-c3.log" > "${F1D}/trans.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/trans.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "thirteenth-review finding 2 proof still passes with transitional unjoined samples alongside a clean proof"
+else
+    bad "thirteenth-review finding 2 proof still passes with transitional unjoined samples alongside a clean proof"
+fi
+# Fourteenth-review finding 3: the fatal checks must also fire on
+# transitional samples. Sample 1 proves clean; sample 2 has a TRANSITIONAL
+# survivor (singleton status — the sampler catches mid-switch shapes) but
+# the co-sampled newcomer claims a joined cluster while serving a
+# diverging dbmap. The survivor gate skips sample 2, so the newcomer-side
+# fatal must be evaluated before the skip. (Fail-before: the divergent
+# sample was skipped at the survivor gate and the clean one proved, so
+# this passed.)
+_f1mk "${F1D}/td-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mkab "${F1D}/td-b.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1MAP}" "${_F1SINGLEMAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-b.log" > "${F1D}/td-b2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-b2.log" > "${F1D}/transdiv.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transdiv.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fourteenth-review finding 3 proof must fail when a transitional sample hides a diverging newcomer map"
+else
+    ok "fourteenth-review finding 3 proof fails when a transitional sample hides a diverging newcomer map"
+fi
+# Fourteenth-review finding 3, second shape: no survivor map at all, and
+# the co-sampled newcomer shows an unexpected live (third) node. Absence
+# of the survivor map is tolerable by itself, but the third OK line is
+# split-brain evidence in any sample. (Fail-before: same skip, same pass.)
+printf '=== sample 2 2026-12-22T00:00:01Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1TRIPLE}" "${_F1MAP}" > "${F1D}/td-c2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-c2.log" > "${F1D}/transok.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transok.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fourteenth-review finding 3 proof must fail when a map-less transitional sample hides a third live node"
+else
+    ok "fourteenth-review finding 3 proof fails when a map-less transitional sample hides a third live node"
+fi
+# Fourteenth-review finding 3 guard: genuine transitional tolerance is
+# preserved — a clean proof plus a fully unjoined sample (singleton on
+# both sides, agreeing maps, no third node) must still pass.
+_f1mkab "${F1D}/td-d.log" "${_F1SINGLE}" "${_F1SINGLE}" "${_F1MAP}" "${_F1MAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-d.log" > "${F1D}/td-d2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-d2.log" > "${F1D}/transclean.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transclean.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "fourteenth-review finding 3 proof still passes with fully unjoined transitional samples alongside a clean proof"
+else
+    bad "fourteenth-review finding 3 proof still passes with fully unjoined transitional samples alongside a clean proof"
+fi
+# Fifteenth-review item 2: cross-sample judgment for map-less
+# transitional samples. Sample 1 proves clean; sample 2 carries NO
+# survivor map at all, but its newcomer claims a joined cluster while
+# serving a SUBSET map (a required DB missing). Nothing same-sample can
+# judge it, yet the clean sample proves what the survivor side serves —
+# the subset is a split view and must fail. (Fail-before: the
+# map-less sample was skipped at the survivor gate and the clean one
+# proved, so this passed with rc=0.)
+printf '=== sample 2 2026-12-22T00:00:01Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" > "${F1D}/td-e2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-e2.log" > "${F1D}/transsubset.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transsubset.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fifteenth-review item 2 proof must fail when a map-less transitional sample hides a subset newcomer map"
+else
+    ok "fifteenth-review item 2 proof fails when a map-less transitional sample hides a subset newcomer map"
+fi
+# Fifteenth-review item 2, empty-map shape: sample 2 carries no survivor
+# map AND its joined-claiming newcomer serves no dbmap at all (missing
+# section). A joined claim with no dbmap evidence is fatal, not
+# tolerable. (Fail-before: same skip, same rc=0 pass.)
+printf '=== sample 2 2026-12-22T00:00:01Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" > "${F1D}/td-f2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-f2.log" > "${F1D}/transempty.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transempty.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fifteenth-review item 2 proof must fail when a map-less transitional sample hides a dbmap-less joined claim"
+else
+    ok "fifteenth-review item 2 proof fails when a map-less transitional sample hides a dbmap-less joined claim"
+fi
+# Sixteenth-review item 1 (rationale corrected eighteenth-review item 2):
+# a transitional sample whose survivor serves a SUBSET map mid-switch must
+# not launder that subset into the baseline.
+# Chain: clean (proves the full map) + transitional singleton survivor
+# serving the subset with a joined subset newcomer (never proving: the
+# survivor status is transitional, so the sample is skipped at the
+# joined-status gate — not because the subset fails the required-names
+# gate, which a locking+brlock-carrying subset still passes) + map-less
+# survivor with a joined subset newcomer (matches ONLY the laundered map).
+# The subset matches no proved-only baseline and must fail. (Fail-before:
+# the subset registered from the unproven sample, so the chained input
+# passed with rc=0.)
+_f1mk "${F1D}/td-g2.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1SINGLEMAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-g2.log" > "${F1D}/td-g2b.log"
+printf '=== sample 3 2026-12-22T00:00:02Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" > "${F1D}/td-g3.log"
+cat "${F1D}/td-a.log" "${F1D}/td-g2b.log" "${F1D}/td-g3.log" > "${F1D}/translaunder.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/translaunder.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "sixteenth-review item 1 proof must fail when a transitional subset launders a later joined subset claim"
+else
+    ok "sixteenth-review item 1 proof fails when a transitional subset launders a later joined subset claim"
+fi
+# Seventeenth-review item 2: monotonicity. Clean (proving full map) plus
+# a transitional sample (survivor singleton + subset map, newcomer joined
+# + matching subset map) must FAIL: the joined claim diverges from the
+# proved baseline even though it agrees same-sample. Map-less was already
+# fatal; adding divergent evidence must never flip the verdict to pass.
+# (Fail-before: the survivor-map leg skipped pass 2, same-sample agreed,
+# so the linked input passed with rc=0.)
+_f1mk "${F1D}/mono-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mkab "${F1D}/mono-b.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1SINGLEMAP}" "${_F1SINGLEMAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/mono-b.log" > "${F1D}/mono-b2.log"
+cat "${F1D}/mono-a.log" "${F1D}/mono-b2.log" > "${F1D}/monotonic.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/monotonic.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "seventeenth-review item 2 proof must fail on clean + transitional-subset concatenation (monotonicity)"
+else
+    ok "seventeenth-review item 2 proof fails on clean + transitional-subset concatenation (monotonicity)"
+fi
+rm -rf "${F1D}"
+# Seventeenth-review item 3: the D3 degraded read must not mask
+# non-NotFound errors as empty. Existence is asserted just above, so any
+# read failure is loud (no 2>/dev/null || true on the marker cat).
+check_grep tools/tool-images/samba-converge-switch.sh 'NotFound-excluded read error' "D3 degraded read fails loud on non-NotFound errors"
+# Seventeenth-review 9b/item-3 accuracy: the ~1.5m claim is gone
+# (measured 38s), 9b observes 17m42s.
+check_grep .github/workflows/ci.yml 'Measured 38s off build' "build split saving is the measured 38s, not ~1.5m"
+check_grep .github/workflows/ci.yml '17m42s' "9b timing cites the 17m42s green-head measurement"
+if grep -q '~1\.5m earlier' .github/workflows/ci.yml; then
+    bad "stale ~1.5m-earlier claim must be gone (measured 38s)"
+else
+    ok "stale ~1.5m-earlier claim is gone (measured 38s)"
+fi
+check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
+check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
+check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "eighth-review finding 2 startup gate refuses on a fence flag"
+check_grep tools/tool-images/dxp4800-samba.sh 'smbd exited while ctdbd is gone' "ninth-review finding 2 supervisor fences when smbd suicide beats the poller"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervise_smbd_exit' "tenth-review finding 5 supervisor backstop function present"
+check_grep tools/tool-images/dxp4800-samba.sh 'refusing success terminal after lock loss' "tenth-review finding 5 fenced exit never reports success"
+check_grep tools/tool-images/dxp4800-samba.sh 'cannot write the fence flag' "tenth-review finding 5 unwritable flag fails loud"
+# shellcheck disable=SC2016 # single quotes deliberate: \$ must stay literal for grep -E
+check_grep tools/tool-images/samba-converge-switch.sh '-f "\${_D1_FLAG}"' "twelfth-review finding 5 D1/D2 fence waits assert the flag file, not mere existence"
+# Thirteenth-review finding 6: reify the D1/D2 flag asserts per cell.
+# Both fence waits must test the flag FILE (-f), so the pattern occurs
+# exactly twice (D1 wait and D2 wait); a regression of either cell to
+# mere existence (-e) fails this gate.
+# shellcheck disable=SC2016 # single quotes deliberate: ${_D1_FLAG} must stay literal for grep -F
+if [[ "$(grep -c -F -- '-f "${_D1_FLAG}"' tools/tool-images/samba-converge-switch.sh)" == 2 ]]; then
+    ok "thirteenth-review finding 6 D1 and D2 fence waits each assert the flag file"
+else
+    bad "thirteenth-review finding 6 D1/D2 fence waits must each assert the flag file (-f)"
+fi
+check_grep tools/tool-images/dxp4800-samba.sh 'supervisor backstop passed a degraded-cluster smbd death' "tenth-review finding 5 degraded-cell fence smoke present"
+check_grep tools/tool-images/dxp4800-samba.sh 'Recovery mode:NORMAL' "tenth-review finding 2 fully-healthy requires merged recovery"
+check_grep tools/tool-images/dxp4800-samba.sh 'OK\.\*\\\(THIS NODE\\\)' "tenth-review finding 2 fully-healthy requires self OK"
+check_grep tools/tool-images/dxp4800-samba.sh 'startup gate cleared a fence flag during recovery' "tenth-review finding 2 recovery-time fence refusal negative test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'live entry table cleared as fallback' "tenth-review finding 3 live fallback clear on close failure"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'LIVE MISMATCH: live clear also failed' "tenth-review finding 3 live mismatch named explicitly"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'tenth-review finding 6' "tenth-review finding 6 early return closes live on pre-commit rollback"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_restore_failure_applies_closed_view_live_pre_commit' "tenth-review finding 6 pre-commit live-close test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'close_failure_attempts_live_clear_with_explicit_reason' "tenth-review finding 3 live-close fallback test present"
+check_grep rust/dxp4800-site/src/converge/base.rs 'failure-path production restore skipped' "tenth-review finding 7 production restore skipped under retained units"
+check_grep tools/tool-images/samba-converge-switch.sh 'phase cellD1-start' "tenth-review finding 4 fenced-old rollback cell present"
+check_grep tools/tool-images/samba-converge-switch.sh 'phase cellD2-start' "tenth-review finding 4 same-IP retry plus flag-clear cell present"
+check_grep tools/tool-images/samba-converge-switch.sh 'phase cellD3-start' "tenth-review finding 4 drain-failure rollback cell present"
+check_grep tools/tool-images/samba-converge-switch.sh 'smbd_kill_after_solo_healthy' "tenth-review finding 4 solo-healthy killer present"
+check_grep rust/dxp4800-site/src/lifecycle/state.rs 'enum UnitLiveness' "eighth-review finding 3 three-state unit liveness (fail-closed)"
+check_grep rust/dxp4800-site/src/converge/base/transition.rs 'candidate_link_liveness' "eighth-review finding 3 retention consults liveness, not marker presence"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_marker_write_failure_with_unknown_liveness_retains_links_fail_closed' "eighth-review finding 3 unknown-liveness negative/E2E test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/entries.rs 'nft removed so replay stays closed' "eighth-review finding 4 nft replace failure removes the file (no replay resurrection)"
+check_grep rust/dxp4800-site/tests/converge.rs 'dep_rebuild_failure_keeps_only_confirmed_running_old_target' "eighth-review finding 4 dep-fail degraded-terminal negative/E2E test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'mark_ctdb_switch_active\(plan.*-> Result' "eighth-review finding 6 marker failure returns Result (degraded terminal)"
+check_grep rust/dxp4800-site/src/lifecycle/switch/watchdog.rs 'ss_kill_no_match_is_not_a_success' "eighth-review finding 6 ss no-match is not a success"
+check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_unreadable_does_not_drop_tombstones' "eighth-review finding 6 peers-read failure keeps tombstones loud"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_overlap_marker_write_failure_degrades_and_rolls_back' "eighth-review finding 6 marker-failure degraded-terminal negative/E2E test present"
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

@@ -16,7 +16,7 @@ Debian forky, pinned — same versions as the LDAP image:
 - `samba.schema`: Samba LDAP schema (sambaSamAccount and friends —
   consumed by the smbk5pwd overlay for the NT-hash sync and read by the
   Heimdal hdb-ldap backend itself), extracted from
-  `samba_4.25.3+dfsg-1_amd64.deb`
+  `samba_4.25.4+dfsg-1_amd64.deb`
   (`/usr/share/doc/samba/examples/LDAP/samba.schema`).
 
 Do NOT hand-edit the schema bodies: re-extract from the pinned .debs

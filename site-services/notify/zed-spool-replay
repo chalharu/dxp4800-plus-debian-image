@@ -1,24 +1,24 @@
 #!/bin/sh
-# Replay spooled zedlet notices into the outbox (POSIX shell only).
+# Replay spooled zedlet notices into the durable notification queue
+# (POSIX shell only).
 #
 # Each *.spool file holds one pre-enqueue death (see dxp4800-lib.sh):
 #   line 1: tag (always "zedlet")
 #   line 2: subject (single line)
 #   lines 3+: body
-# Replay uses `notify-send.py queue` (enqueue-only: needs no secrets, so it
-# works while credentials are still broken — spool -> outbox now, deliver
-# later via flush) and deletes the spool file ONLY when queue confirms
-# (exit 0). A failed queue keeps the spool for the next boot/timer run.
-# The final flush is NOT done here: callers (notify-flush.service boot,
-# monthly-report.service) flush after this replays.
+# Replay uses notify-enqueue (no secrets needed; the queue core delivers
+# later via its timer) and deletes the spool file ONLY when enqueue returns
+# a durable ack (exit 0). A failed enqueue keeps the spool for the next
+# monthly/timer run. The legacy notify-send/outbox/flush route is removed.
 #
 # Usage: zed-spool-replay.sh [--dry-run]
-# Test hooks: DXP4800_NOTIFY_SEND, DXP4800_SPOOL_DIR, NOTIFY_OUTBOX_DIR.
+# Test hooks: DXP4800_NOTIFY_ENQUEUE, DXP4800_NOTIFY_SOCKET, DXP4800_SPOOL_DIR.
 
 DRY_RUN=0
 if [ "${1:-}" = "--dry-run" ]; then DRY_RUN=1; fi
 
-SENDER="${DXP4800_NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
+ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
+SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
 SPOOL_DIR="${DXP4800_SPOOL_DIR:-/persist/dxp4800-notify/zed-spool}"
 
 if [ ! -d "${SPOOL_DIR}" ]; then
@@ -32,7 +32,6 @@ count=0; replayed=0
 for spool in "${SPOOL_DIR}"/*.spool; do
     [ -e "${spool}" ] || continue
     count=$((count + 1))
-    tag="$(sed -n '1p' "${spool}" 2>/dev/null || echo zedlet)"
     subject="$(sed -n '2p' "${spool}" 2>/dev/null || echo "")"
     if [ -z "${subject}" ]; then
         echo "zed-spool-replay: skipping malformed spool ${spool} (no subject)" >&2
@@ -45,7 +44,16 @@ for spool in "${SPOOL_DIR}"/*.spool; do
         rm -f "${body_file}" 2>/dev/null
         continue
     fi
-    if "${SENDER}" queue --subject "${subject}" --body-file "${body_file}" --tag "${tag:-zedlet}" >/dev/null 2>&1; then
+    _ok=0
+    if [ -x "${ENQUEUE}" ]; then
+        _dedup="zed:$(printf '%s' "${subject}" | tr -c 'A-Za-z0-9-_.' '_')"
+        if "${ENQUEUE}" --socket "${SOCKET}" --subject "${subject}" \
+            --body-file "${body_file}" --severity 3 --dedup-key "${_dedup}" \
+            --ack-timeout 180 >/dev/null 2>&1; then
+            _ok=1
+        fi
+    fi
+    if [ "${_ok}" -eq 1 ]; then
         rm -f "${spool}" "${body_file}" 2>/dev/null
         replayed=$((replayed + 1))
     else

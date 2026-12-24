@@ -229,6 +229,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxp4800-queue"
+version = "0.1.0"
+dependencies = [
+ "dxp4800-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "time",
+]
+
+[[package]]
 name = "dxp4800-site"
 version = "0.1.0"
 dependencies = [

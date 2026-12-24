@@ -13,11 +13,14 @@
 # read-only and refuses to start if the keytab is missing (start/enable
 # the KDC first).
 #
-# Discovery (avahi mDNS/Finder + wsdd2 WS-Discovery/Windows) is part of
-# this image; Time Machine rides the same SMB shares with the fruit VFS.
+# Time Machine rides the same SMB shares with the fruit VFS. Discovery
+# (mDNS/WS-Discovery) is a separate host-network app generated from the
+# contract `discovery` declarations (alpha.16); this image carries no
+# avahi/wsdd2 and no NET_ADMIN.
+contract_schema: 1
 app: samba
-version: 4.25.3-p2
-image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p2
+version: 4.25.4-p2
+image: ghcr.io/chalharu/dxp4800-samba:4.25.4-p2
 containerfile: dxp4800-samba.Containerfile
 base_pin: base-forky.pin
 # Service: smbd is the long-running process holding
@@ -35,10 +38,10 @@ user: 0
 # smoke failed loud without it — root with a dropped DAC_OVERRIDE cannot
 # read 1733-owned 0600), NET_ADMIN for wsdd2 multicast. SYS_ADMIN/NET_RAW/FOWNER were
 # dropped and Kerberos login + fruit/streams_xattr read-write still passed.
-capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]
+capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]
 network:
-  allow: [host]
-  default: host
+  allow: [host, bridge]
+  default: bridge
 devices:
   patterns: []
 volumes:
@@ -80,6 +83,11 @@ params:
     default: nas.home.arpa
     pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
     description: "SMB service FQDN (cifs/<fqdn> in the keytab; first label is NetBIOS)"
+  - name: kdc_fqdn
+    type: string
+    default: kdc.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "KDC name resolved via AddHost to the heimdal app's stable entry VIP (never loopback)"
   - name: ntlm_auth
     type: string
     default: disabled
@@ -156,6 +164,14 @@ params:
     default: 1024G
     pattern: "^[0-9]+[GMKT]$"
     description: "fruit:time machine max size"
+  - name: ctdb_nodes
+    type: string-list
+    default: []
+    item_pattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
+    description: >-
+      additional CTDB peer node addresses; each generation injects its own
+      bridge IP, and live old/new peers are exchanged through the shared state
+      volume (never loopback-only)
 # Build-time proof: provisions a throwaway MIT KDC + keytab INSIDE the
 # build container and proves kinit + Kerberos-only SMB + NTLM refusal +
 # a fruit/streams_xattr read/write + discovery binds. Destructive, so
@@ -180,8 +196,6 @@ privileges:
     reason: groupadd/useradd reconcile dynamic accounts at startup (measured - /etc/gshadow fails without it)
   - grant: capability DAC_OVERRIDE
     reason: read the 0600 KDC-owned samba.env (measured - pod smoke fails loud without it)
-  - grant: capability NET_ADMIN
-    reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
   - grant: the state volume holds passdb/tdbsam
     reason: account data; 0700 on the host, backed up like other app data
 scan_waivers:
@@ -194,3 +208,108 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+secrets:
+  file: samba.env
+  uid: 1733
+  keys: [LDAP_READ_PASS]
+  forbidden_prefixes: [ACCOUNT_, UID_, GROUP_, GROUPS_]
+  require_keys: true
+requires_mounts_for: [public_host_path, private_host_path, tm_host_path, state_host_path, keytab_host_dir, ca_host_dir]
+quadlet:
+  hostname_from: server_fqdn
+  hostname_short: true
+  # Bridge container reaches the directory through ldap's stable entry
+  # VIP (internal DNAT); server_fqdn resolves there for ldaps.
+  add_hosts:
+    - {param: server_fqdn, app: ldap}
+    - {param: kdc_fqdn, app: heimdal}
+requires_match:
+  - {app: ldap, param: realm}
+  - {app: heimdal, param: realm}
+notify_on_param:
+  param: ntlm_auth
+  when: ntlmv2-only
+  disabled: disabled
+  subject: "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)"
+  event: "NTLM opt-in active"
+  note: "NTLM enabled (ntlm_auth={value} opt-in; Kerberos remains primary)"
+templates:
+  - source: shares.conf.tmpl
+    dest: samba/dxp4800-shares.conf
+    vars:
+      SMB_PUBLIC_PATH: {param: public_guest_path}
+      SMB_PUBLIC_USERS: {prefix: "@", param: public_group}
+      SMB_PRIVATE_PATH: {param: private_guest_path}
+      SMB_TM_PATH: {param: tm_guest_path}
+      SMB_TM_USER: {param: tm_user}
+      SMB_TM_MAX_SIZE: {param: tm_max_size}
+host_paths:
+  - {param: state_host_path, uid: 0, gid: 0, mode: "0700"}
+  - {param: ca_host_dir, uid: 1734, gid: 1735, mode: "0750"}
+required_datasets:
+  - tank/share
+  - tank/private
+  - tank/timemachine
+  - tank/appdata/samba
+  - tank/appdata/krb5
+  - tank/appdata/ldap-ca
+data_dependencies: [ldap, heimdal]
+entry:
+  vip: 10.89.0.30
+  ip_octet: 30
+  switch: ctdb
+  # Drain overrun policy: default abort, site may override only within
+  # the declared grace range (force is not allowed for CTDB shares).
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {proto: tcp, port: 139, scope: lan}
+    - {proto: tcp, port: 445, scope: lan}
+  probe:
+    kind: command
+    host_param: server_fqdn
+    port: 445
+    # Kerberos session proof without user credentials: kinit -k proves the
+    # KDC answers for this generation and the keytab matches, kvno proves
+    # the KDC issues service tickets for the exact SMB SPN, and the TCP
+    # connect proves smbd listens on the new container IP. A full smbclient
+    # session is deliberately NOT attempted here: smbclient cannot do
+    # session auth with a bare machine-principal TGT (it needs a machine
+    # password from the secrets db, which a standalone server has not),
+    # so that combination always fails client-side. The user-credential
+    # SMB login/write/read is proven post-switch by the harness readback
+    # and in-image by the smoke.
+    command: >-
+      test -s /etc/ctdb/nodes || { echo nodes-file-missing >&2; exit 1; };
+      grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables || { echo mixed-version-tunable-missing >&2; exit 1; };
+      grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' /etc/samba/smb.conf ||
+      { echo unsafe-upgrade-flag-missing >&2; exit 1; };
+      st="$(ctdb status 2>&1)" || { echo "ctdb-status-failed: $st" >&2; exit 1; };
+      printf '%s\n' "$st" | grep -q '^Number of nodes:' || { echo "ctdb-no-node-count: $st" >&2; exit 1; };
+      total_nodes="$(printf '%s\n' "$st" | grep -o '^Number of nodes:[[:space:]]*[0-9][0-9]*' |
+      grep -o '[0-9][0-9]*$' || true)";
+      deleted_nodes="$(printf '%s\n' "$st" | grep -o 'including [0-9][0-9]*' | grep -o '[0-9][0-9]*$' || true)";
+      deleted_nodes="${deleted_nodes:-0}";
+      got_nodes=""; case "${total_nodes}" in ''|*[!0-9]*) ;; *) got_nodes="$(( total_nodes - deleted_nodes ))";; esac;
+      want_nodes="$(grep -c '^[^#]' /etc/ctdb/nodes)";
+      test -n "$got_nodes" && test "$got_nodes" -eq "$want_nodes" ||
+      { echo "ctdb-node-count-mismatch: got=${got_nodes} want=${want_nodes}: $st" >&2; exit 1; };
+      printf '%s\n' "$st" |
+      grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' &&
+      { echo "ctdb-unhealthy: $st" >&2; exit 1; };
+      test -S /var/run/ctdb/ctdbd.socket || { echo ctdb-socket-missing >&2; exit 1; };
+      grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf || { echo kdc-conf-missing >&2; exit 1; };
+      export KRB5CCNAME=/tmp/dxp4800-probe.ccache;
+      if kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}'
+      2>/tmp/dxp4800-probe-kinit.err >/dev/null; then
+      if timeout 30 kvno 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kvno.err >/dev/null; then
+      if timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null; then exit 0; fi;
+      echo tcp-probe-failed >&2; exit 1; fi;
+      cat /tmp/dxp4800-probe-kvno.err >&2; echo kvno-probe-failed >&2; exit 1; fi;
+      cat /tmp/dxp4800-probe-kinit.err >&2; echo samba-probe-kinit-failed >&2; exit 1
+advertise:
+  mdns: {service: _smb._tcp, port: 445, param: server_fqdn}
+  wsdd: {port: 445, param: server_fqdn}

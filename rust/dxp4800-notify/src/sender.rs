@@ -39,7 +39,55 @@ pub struct RunConfig {
 
 pub type Config = BTreeMap<String, String>;
 
-/// Read KEY=VALUE secrets file, overlaid by NOTIFY_* environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendError {
+    pub message: String,
+    pub permanent: bool,
+}
+
+impl SendError {
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: false,
+        }
+    }
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: true,
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SendError {}
+
+fn permanent_http_status(code: u16) -> bool {
+    // Any redirect is an endpoint/config misconfiguration (the hardcoded API
+    // endpoints never redirect legitimately), not a transient network fault.
+    (300..=399).contains(&code) || ((400..=499).contains(&code) && code != 408 && code != 429)
+}
+
+fn http_error(e: &ureq::Error) -> SendError {
+    let label = short_error(e);
+    match e {
+        ureq::Error::StatusCode(code) if permanent_http_status(*code) => {
+            SendError::permanent(format!("HTTPError({code})"))
+        }
+        _ => SendError::transient(label),
+    }
+}
+
+/// Read KEY=VALUE secrets file. There is deliberately NO environment
+/// overlay: the channel process runs in its own contract-pinned image with
+/// exactly one read-only secret file mounted, so ambient env keys cannot
+/// override or poison credentials.
 pub fn load_config(secrets_path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(secrets_path)
         .map_err(|e| format!("cannot read secrets file {}: {e}", secrets_path.display()))?;
@@ -56,11 +104,6 @@ pub fn load_config(secrets_path: &Path) -> Result<Config, String> {
         let value = value.trim().trim_matches('\'').trim_matches('"');
         if !key.is_empty() {
             conf.insert(key.to_string(), value.to_string());
-        }
-    }
-    for key in SECRET_KEYS {
-        if let Ok(override_value) = std::env::var(format!("NOTIFY_{key}")) {
-            conf.insert(key.to_string(), override_value);
         }
     }
     Ok(conf)
@@ -96,33 +139,23 @@ pub fn check_config(conf: &Config) -> Result<(), String> {
 }
 
 pub fn gmail_token_url(conf: &Config) -> String {
-    for key in ["GMAIL_TOKEN_URL", "NOTIFY_GMAIL_TOKEN_URL"] {
-        if let Some(v) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
-            return v;
-        }
-    }
-    if let Some(v) = conf.get("GMAIL_TOKEN_URL").filter(|v| !v.is_empty()) {
-        return v.clone();
-    }
-    GMAIL_TOKEN_URL_DEFAULT.to_string()
+    conf.get("GMAIL_TOKEN_URL")
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| GMAIL_TOKEN_URL_DEFAULT.to_string())
 }
 
 pub fn gmail_api_url(conf: &Config) -> String {
-    for key in ["GMAIL_API_URL", "NOTIFY_GMAIL_API_URL"] {
-        if let Some(v) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
-            return v;
-        }
-    }
-    if let Some(v) = conf.get("GMAIL_API_URL").filter(|v| !v.is_empty()) {
-        return v.clone();
-    }
-    GMAIL_API_URL_DEFAULT.to_string()
+    conf.get("GMAIL_API_URL")
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| GMAIL_API_URL_DEFAULT.to_string())
 }
 
-pub fn line_url() -> String {
-    std::env::var("NOTIFY_LINE_URL")
-        .ok()
+pub fn line_url(conf: &Config) -> String {
+    conf.get("LINE_PUSH_URL")
         .filter(|v| !v.is_empty())
+        .cloned()
         .unwrap_or_else(|| LINE_PUSH_URL.to_string())
 }
 
@@ -158,7 +191,7 @@ fn http_client() -> ureq::Agent {
 
 /// Exchange the refresh token for a short-lived access token.
 /// The token lives in process memory only (never persisted, never logged).
-pub fn get_access_token(conf: &Config) -> Result<String, String> {
+pub fn get_access_token(conf: &Config) -> Result<String, SendError> {
     let form = form_encode(&[
         (
             "client_id",
@@ -184,11 +217,17 @@ pub fn get_access_token(conf: &Config) -> Result<String, String> {
         .post(gmail_token_url(conf))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send(form.as_str())
-        .map_err(|e| format!("token exchange failed ({})", short_error(&e)))?;
+        .map_err(|e| {
+            let tagged = http_error(&e);
+            SendError {
+                message: format!("token exchange failed ({tagged})"),
+                permanent: tagged.permanent,
+            }
+        })?;
     let data: Value = resp
         .into_body()
         .read_json()
-        .map_err(|e| format!("token exchange failed ({e:?})"))?;
+        .map_err(|e| SendError::transient(format!("token exchange failed ({e:?})")))?;
     match data
         .get("access_token")
         .and_then(Value::as_str)
@@ -200,7 +239,20 @@ pub fn get_access_token(conf: &Config) -> Result<String, String> {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("no access_token");
-            Err(format!("token exchange refused ({err})"))
+            let permanent = matches!(
+                err,
+                "invalid_grant"
+                    | "invalid_client"
+                    | "unauthorized_client"
+                    | "invalid_request"
+                    | "access_denied"
+            );
+            let message = format!("token exchange refused ({err})");
+            if permanent {
+                Err(SendError::permanent(message))
+            } else {
+                Err(SendError::transient(message))
+            }
         }
     }
 }
@@ -246,7 +298,7 @@ fn mime_header_value(value: &str) -> String {
 }
 
 /// Send one mail via the Gmail API. Raises on failure; never logs secrets.
-pub fn send_mail(conf: &Config, subject: &str, body: &str) -> Result<(), String> {
+pub fn send_mail(conf: &Config, subject: &str, body: &str) -> Result<(), SendError> {
     let msg = mime_bytes(
         conf.get("REPORT_EMAIL_FROM")
             .map(String::as_str)
@@ -266,19 +318,25 @@ pub fn send_mail(conf: &Config, subject: &str, body: &str) -> Result<(), String>
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .send_json(payload)
-        .map_err(|e| format!("gmail send failed ({})", short_error(&e)))?;
+        .map_err(|e| {
+            let tagged = http_error(&e);
+            SendError {
+                message: format!("gmail send failed ({tagged})"),
+                permanent: tagged.permanent,
+            }
+        })?;
     Ok(())
 }
 
 /// Push one LINE message. Raises on any failure; never logs the token.
-pub fn send_line(conf: &Config, body: &str) -> Result<(), String> {
+pub fn send_line(conf: &Config, body: &str) -> Result<(), SendError> {
     let text: String = body.chars().take(LINE_BODY_LIMIT).collect();
     let payload = serde_json::json!({
         "to": conf.get("LINE_NOTIFY_ID").map(String::as_str).unwrap_or(""),
         "messages": [{ "type": "text", "text": text }],
     });
     http_client()
-        .post(line_url())
+        .post(line_url(conf))
         .header(
             "Authorization",
             format!(
@@ -290,7 +348,13 @@ pub fn send_line(conf: &Config, body: &str) -> Result<(), String> {
         )
         .header("Content-Type", "application/json")
         .send_json(payload)
-        .map_err(|e| format!("line send failed ({})", short_error(&e)))?;
+        .map_err(|e| {
+            let tagged = http_error(&e);
+            SendError {
+                message: format!("line send failed ({tagged})"),
+                permanent: tagged.permanent,
+            }
+        })?;
     Ok(())
 }
 

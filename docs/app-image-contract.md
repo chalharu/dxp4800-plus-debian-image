@@ -9,7 +9,7 @@ site-mutable surface without a contract revision.
 
 ## 1. Execution models
 
-Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
+Three models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
 
 - `job` — run-to-completion oneshot. No listener, no ports.
   Triggered by a systemd timer + static oneshot service in the image,
@@ -20,18 +20,26 @@ Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
   Declares its listen surface (`ports:`) and probe (`healthcheck:`).
   Examples: `iscsi` (kernel LIO, host network, no published ports),
   `samba` (standalone SMB member, host network for SMB + discovery; no
-  `PublishPort=`), `kdc` (MIT Kerberos KDC, host network for port 88 —
+  `PublishPort=`) (MIT Kerberos KDC, host network for port 88 —
   LEGACY, deprecated), `ldap` (directory, host network for 389/636;
   loopback by default, LAN when declared), `heimdal` (KDC, host
   network for port 88), `lego` (ACME issuer, host network outbound
   only, no listener).
+
+- `plugin` — short-lived notification channel sender invoked by the
+  queue core (not a timer/quadlet), e.g. `notify-gmail`/`notify-line`.
+  Declares `plugin.channel`, its own secret file/uid, non-root runtime
+  and `capabilities_max: []`; the core runs the pinned image read-only,
+  cap-drop ALL, with only that channel's secret file mounted read-only
+  and no credential environment overrides. The image smoke is
+  `--version` (`SMOKE-OK notify-<channel>`), HEALTHCHECK NONE.
 
 A `job` MUST NOT gain ports or a listener; a `service` MUST declare
 every listen port and a genuine probe (or `none` with a reason when the
 kernel, not the process, is the data plane — iscsi documents this —
 or when every observable is authenticated (Kerberos/SMB/LDAP) or
 file-based (lego issuance state) so a TCP/pid probe would assert
-nothing — samba, kdc, ldap, heimdal and lego document this, and prove
+nothing — samba, ldap, heimdal, lego and discovery document this, and prove
 the stack with build-time `--smoke` runs (throwaway realm + kinit + a
 Kerberos-only SMB session / keytab read-back; lego proves version +
 SAN + P-384 + ARI + token shape offline).
@@ -43,13 +51,13 @@ Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
 | Key | Meaning |
 | --- | --- |
 | `app` / `version` / `image` / `containerfile` / `base_pin` | identity (GHCR ref `<upstream>-p<patch>`) |
-| `model` | `job` or `service` |
+| `model` | `job`, `service`, or `plugin` |
 | `user` | numeric uid the image runs as (`USER <uid>` in the Containerfile, verified by CI; non-root except where the app’s own model requires root inside the container — the Samba member’s smbd switches users and exits 1 as non-root even with SETUID/SETGID) |
 | `capabilities_max` | closed upper bound; the runtime grants a subset, never more; `ALL` forbidden |
-| `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg/iscsi/samba `[host]`); the site does NOT choose |
+| `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg `[host]`, ldap/heimdal/samba `[host, bridge]` default `bridge`, iscsi `[host]`; discovery host network); the site does NOT choose |
 | `devices` | `{ patterns: [...] }` — fixed host-enumerated globs (smart by-id); the site does NOT list devices |
 | `volumes` | fixed mount templates with `{{param}}` holes (paths come from site params, never raw volume strings) |
-| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba: SMB/discovery ports; kdc: port 88 — documented in `privileges`) |
+| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba/ldap/heimdal: documented in `privileges`) |
 | `params` | changeable parameters (see §3) — the ONLY site-overridable surface |
 | `healthcheck` | `none` (job) or exec probe (service) |
 | `smoke` | `{ run, expect }` harmless in-image probe + optional `smoke_caps`; CI executes it on build AND on the reloaded tarball |
@@ -105,6 +113,13 @@ rejected, so an arbitrary image can never ride the declaration-fixed
 caps/devices. `versitygw` additionally pins `enableable: false`: the
 validator refuses `enabled: true` for the stub.
 
+The digest pin guarantees only "these are the intended image bytes".
+Contract authenticity (that the image was built from the reviewed Public
+contract and workflow) relies on CI and code review; a compromise of GHCR
+or CI is a premise collapse (P7 in `docs/alpha16.md`) and is documented as
+an accepted boundary. Signature verification (e.g. cosign) is a future
+decision, not an alpha.16 claim.
+
 Forbidden in `apps[]` (rejected with a migration hint):
 `network`, `devices`, `capabilities` (now declaration-fixed) and the
 old `config` structural keys (`volume`, `exec`, `user`, `publish`,
@@ -131,7 +146,7 @@ operator error in review, not from the decryptor.
 Per-app params (alpha.13):
 
 - `smart` (job): NO site params (devices, network, caps are fixed;
-  thresholds live under `maintenance.smart`, not in `apps[]`).
+  thresholds live under `maintenance.disk`, not in `apps[]`).
 - `iscsi` (service): NO site params (zvol path, user, exec, network
   are fixed by contract; IQN/ACL/CHAP arrive via `secrets_ref`).
 - `borg` (job): `source_dirs` (string-list, each `^/mnt/[A-Za-z0-9_./-]+$`,
@@ -170,7 +185,6 @@ Per-app params (alpha.13):
   reconciliation, so an empty `state_host_path` initializes
   `private/passdb.tdb` + `secrets.tdb`; `smbpasswd`/`pdbedit` failures
   fail closed and log the tool's stderr (never swallowed).
-- `kdc` (service, MIT legacy): `realm`, `server_fqdn`,
   `state_host_path` (realm DB + master-key stash), `keytab_host_dir`
   (shared with Samba). The same account secrets file feeds principals;
   keytab export is local. New deployments use `heimdal`.
@@ -217,13 +231,23 @@ Per-app params (alpha.13):
 
 The converger renders ONLY from declaration + validated site params:
 
-- service: `quadlets/dxp4800-app-<name>.container` — `Network=` from
-  declaration default, `AddCapability=` = declaration max subset,
-  `User=` = declaration user name, `AddDevice=` = declaration patterns
-  (jobs enumerate at run time; services use none), `Volume=` from
-  template + params, `PublishPort=` from declaration, `Exec=` from
-  declaration, `EnvironmentFile=` when `secrets_ref` is set,
-  `Environment=` = validated string params only.
+- service: `quadlets/dxp4800-app-<name>-<instance>.container` — the
+  instance id is sha256(app+contract) so old/new generations have
+  distinct unit/container names and container IPs; `ContainerName=`
+  `dxp4800-app-<name>-<instance>`, `Network=` from declaration default
+  (distinct IP per image+instance for bridge apps), `AddCapability=` =
+  declaration max subset, `User=` = declaration user name, `AddDevice=`
+  = declaration patterns (jobs enumerate at run time; services use
+  none), `Volume=` single-pass from template + params (host root/symlink
+  /proc escapes rejected), `PublishPort=` from declaration, `Exec=`
+  from declaration, `EnvironmentFile=` only from a contract-declared
+  absolute normal path when `secrets_ref` is set (newline/traversal
+  rejected), `Environment=` = validated string params only.
+- plugin: no quadlet/timer; `notify/channels.json` maps the channel to
+  its digest-pinned image, non-root uid and own secrets file, and each
+  enabled plugin contributes its own `secret-owners.json` entry. The
+  generated `secrets/notify-gmail.env` / `notify-line.env` are split so
+  no file carries both channels' credentials.
 - job: `services/<svc>.env` — `IMAGE`, `NETWORK`/`DEV_GLOBS`/`CAPS`
   from the declaration, thresholds from `maintenance.*`, `STATE_DIR`
   fixed, plus validated params.
@@ -242,7 +266,6 @@ The converger renders ONLY from declaration + validated site params:
   destructive `--smoke` against a throwaway LDAP + Heimdal pod: provision
   the directory and realm, prove kinit, a Kerberos-only SMB session,
   NTLM refusal, guest refusal, Private/%U isolation and a fruit
-  read/write (`SMOKE-OK`); the MIT kdc’s smoke proves realm + kinit +
   keytab read-back; ldap’s smoke proves ldappasswd sync + negatives +
   ldaps + slapcat; heimdal’s smoke proves rotation + drift + keytab.
   Trivy scans the saved tarball before it is pushed, with the
@@ -264,7 +287,7 @@ The converger renders ONLY from declaration + validated site params:
 - Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
   app (built or stub); tags are `<upstream>-p<patch>` for
   built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`,
-  `samba 4.25.3-p2`, `kdc 1.22.3-p0`, `ldap 2.6.14-p0`,
+  `samba 4.25.4-p2`, `ldap 2.6.14-p0`,
   `heimdal 7.8-p1`; each tracks its upstream release), and `0.0.0-p0`
   for declared-only placeholders
   (versitygw stub). A rename needs a declaration change (which the

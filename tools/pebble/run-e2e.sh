@@ -301,7 +301,7 @@ if "${BUILDER}" run --rm --pod "${POD}" \
     -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
     -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
     -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
-    "${LEGO_BASE_ENV[@]}" -e "E2E_CORRUPT=1" \
+    "${LEGO_BASE_ENV[@]}" -e "E2E_CORRUPT=1" -e "DXP4800_LEGO_INITIAL_BACKOFF=0" \
     localhost/dxp4800-lego:1 >/dev/null 2>"${WORK}/neg.log"; then
     die "PN: issuance with a wrong TXT SUCCEEDED (must fail loud)"
 fi
@@ -886,6 +886,9 @@ while (( E_IDX < ${#LEGO_BASE_ENV[@]} )); do
     fi
 done
 E_ENV+=(-e "DXP4800_LEGO_ACME_SERVER=${E_SERVER}")
+# CI-only negative cell: this call is one retry attempt; keep the terminal
+# exit-code contract instead of sleeping the 300s production first retry.
+E_ENV+=(-e "DXP4800_LEGO_INITIAL_BACKOFF=0")
 for attempt in 1 2; do
     set +e
     "${BUILDER}" run --rm --pod "${POD}" --name "e2e-lego-e${attempt}" \

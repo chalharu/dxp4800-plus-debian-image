@@ -1,0 +1,798 @@
+//! Alpha.16 converge-owned application lifecycle:
+//! full mount-source readback (never path existence), dependency/ready
+//! probes, host-path ownership check, and strict success accounting.
+
+use crate::app_contract::ContractStore;
+use crate::entry::{DrainPolicy, EntrySpec};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+mod probe;
+pub use probe::render_probe_script;
+pub(crate) use probe::{probe_app, probe_app_in, probe_spec, probe_targets};
+mod drain;
+pub use drain::{conntrack_reply_sessions, conntrack_reply_sessions_for_ports};
+pub(crate) use drain::{drain_port_filter, drain_wait};
+mod state;
+pub(crate) use state::{
+    UnitLiveness, advance_last_good, apply_old_production_nft, clear_rollback_incomplete,
+    flip_current_link, mark_rollback_incomplete, read_rollback_incomplete,
+    rollback_incomplete_present, run_systemctl_ok, set_named_link, stop_unit_checked,
+    unit_is_active, unit_liveness,
+};
+pub use state::{start_enabled_apps, verify_quiescent};
+mod switch;
+pub use switch::check_generation_ip_collisions;
+pub(crate) use switch::{
+    build_rollback_old_nft, clear_ctdb_switch_active, close_and_apply_old_entries,
+    close_generation_entries, commit_entry_specs, ctdb_post_switch_settled, effective_commit_specs,
+    entry_specs_from, mark_ctdb_switch_active, push_switch_trace, quadlet_ip,
+    reset_wedged_ctdb_transport, restore_ctdb_old_peers, revalidate_quadlet_volumes_before_start,
+    rollback_switch, stale_peer_holders, stop_blocked_app, verify_close_set_absent_from_files,
+    wait_new_ctdb_solo, wait_old_ctdb_settled, write_ctdb_peers_file,
+};
+
+pub fn lifecycle_enforced() -> bool {
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() != Ok("1") {
+        return true;
+    }
+    std::env::var("DXP4800_ENFORCE_LIFECYCLE").as_deref() == Ok("1")
+}
+
+fn allow_env() -> bool {
+    std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1")
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    if allow_env() {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    } else {
+        default.to_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPlan {
+    pub name: String,
+    pub contract: Value,
+    pub params: BTreeMap<String, Value>,
+    pub deps: Vec<String>,
+    pub required_datasets: Vec<String>,
+    pub service: bool,
+    pub instance_id: String,
+    pub container: String,
+    pub unit: String,
+    pub drain: DrainPolicy,
+}
+
+fn merged_params(contract: &Value, app: &Value) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for (k, v) in crate::app_contract::site_defaults_from_contract(contract) {
+        out.insert(k, v);
+    }
+    if let Some(Value::Object(m)) = app.get("params") {
+        for (k, v) in m {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// Parse `zfs/datasets.yaml` (same strict subset the boot gate consumes)
+/// into dataset-name -> mountpoint (filesystem entries only).
+pub fn dataset_mount_map(user_persist: &Path) -> Result<BTreeMap<String, String>, String> {
+    let candidates = [
+        user_persist.join("zfs/datasets.yaml"),
+        user_persist.join("datasets.yaml"),
+    ];
+    let Some(path) = candidates.iter().find(|p| p.is_file()) else {
+        return Ok(BTreeMap::new());
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut out = BTreeMap::new();
+    let (mut name, mut kind, mut mp, mut in_entry) =
+        (String::new(), String::new(), String::new(), false);
+    let mut flush = |name: &mut String,
+                     kind: &mut String,
+                     mp: &mut String,
+                     in_entry: &mut bool|
+     -> Result<(), String> {
+        if !*in_entry {
+            return Ok(());
+        }
+        if name.is_empty() {
+            return Err("datasets file: entry without name".to_string());
+        }
+        let eff = if kind.is_empty() {
+            "filesystem"
+        } else {
+            kind.as_str()
+        };
+        if eff == "filesystem" {
+            if mp.is_empty() {
+                return Err(format!("datasets file: {name} has no mountpoint"));
+            }
+            out.insert(name.clone(), mp.clone());
+        } else if eff != "zvol" {
+            return Err(format!("datasets file: {name} has unknown type {eff:?}"));
+        }
+        name.clear();
+        kind.clear();
+        mp.clear();
+        *in_entry = false;
+        Ok(())
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- name:") {
+            flush(&mut name, &mut kind, &mut mp, &mut in_entry)?;
+            name = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_string();
+            in_entry = true;
+        } else if in_entry {
+            if let Some(rest) = line.strip_prefix("type:") {
+                kind = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("mountpoint:") {
+                mp = rest
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string();
+            }
+        }
+    }
+    flush(&mut name, &mut kind, &mut mp, &mut in_entry)?;
+    Ok(out)
+}
+
+pub(crate) fn resolve_plans(data: &Value) -> Vec<AppPlan> {
+    let store = ContractStore::default();
+    let mut out = Vec::new();
+    let Some(apps) = data.get("apps").and_then(Value::as_array) else {
+        return out;
+    };
+    for app in apps {
+        if app.get("enabled") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(name) = app.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let image = app.get("image").and_then(Value::as_str).unwrap_or("");
+        let Ok(contract) = store.resolve(name, image) else {
+            continue;
+        };
+        let deps = contract
+            .decl
+            .get("data_dependencies")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let required_datasets = contract
+            .decl
+            .get("required_datasets")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let instance_id = crate::entry::instance_id(app, &contract.decl);
+        let drain = crate::entry::resolve_drain_policy(name, &contract.decl, app.get("drain"))
+            .unwrap_or_default();
+        out.push(AppPlan {
+            name: name.to_string(),
+            params: merged_params(&contract.decl, app),
+            service: contract.decl.get("model").and_then(Value::as_str) == Some("service"),
+            container: format!("dxp4800-app-{name}-{instance_id}"),
+            unit: format!("dxp4800-app-{name}-{instance_id}.service"),
+            instance_id,
+            contract: contract.decl,
+            deps,
+            required_datasets,
+            drain,
+        });
+    }
+    out
+}
+
+/// Topological order (parents before dependents); cycles/missing deps are loud.
+pub fn startup_order(plans: &[AppPlan]) -> Result<Vec<String>, String> {
+    let by_name: BTreeMap<&str, &AppPlan> = plans.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut out = Vec::new();
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 1 visiting, 2 done
+    fn visit<'a>(
+        name: &'a str,
+        by_name: &BTreeMap<&'a str, &'a AppPlan>,
+        state: &mut BTreeMap<&'a str, u8>,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match state.get(name).copied() {
+            Some(2) => return Ok(()),
+            Some(1) => return Err(format!("dependency cycle involving app {name}")),
+            _ => {}
+        }
+        let Some(plan) = by_name.get(name) else {
+            return Err(format!("unknown dependency app {name}"));
+        };
+        state.insert(name, 1);
+        for dep in &plan.deps {
+            if !by_name.contains_key(dep.as_str()) {
+                return Err(format!(
+                    "app {name} depends on enabled app {dep} which is missing"
+                ));
+            }
+            visit(dep, by_name, state, out)?;
+        }
+        state.insert(name, 2);
+        out.push(name.to_string());
+        Ok(())
+    }
+    for plan in plans {
+        visit(&plan.name, &by_name, &mut state, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Startup order for resolved plans while tolerating enabled apps whose
+/// contract failed to resolve (they are loud/degraded, not a reason to
+/// stop every unrelated app; dependents are blocked by the caller).
+pub fn startup_order_with_unresolved(
+    plans: &[AppPlan],
+    unresolved: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let by_name: BTreeMap<&str, &AppPlan> = plans.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut out = Vec::new();
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    fn visit<'a>(
+        name: &'a str,
+        by_name: &BTreeMap<&'a str, &'a AppPlan>,
+        unresolved: &BTreeSet<String>,
+        state: &mut BTreeMap<&'a str, u8>,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match state.get(name).copied() {
+            Some(2) => return Ok(()),
+            Some(1) => return Err(format!("dependency cycle involving app {name}")),
+            _ => {}
+        }
+        let Some(plan) = by_name.get(name) else {
+            return Err(format!("unknown dependency app {name}"));
+        };
+        state.insert(name, 1);
+        for dep in &plan.deps {
+            if !by_name.contains_key(dep.as_str()) {
+                if unresolved.contains(dep) {
+                    // Contract resolution failed for the dependency; the
+                    // caller marks this app blocked/degraded rather than
+                    // aborting the startup of every app on the host.
+                    continue;
+                }
+                return Err(format!(
+                    "app {name} depends on enabled app {dep} which is missing"
+                ));
+            }
+            visit(dep, by_name, unresolved, state, out)?;
+        }
+        state.insert(name, 2);
+        out.push(name.to_string());
+        Ok(())
+    }
+    for plan in plans {
+        visit(&plan.name, &by_name, unresolved, &mut state, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn findmnt_source(findmnt: &str, mountpoint: &str) -> Option<String> {
+    let out = std::process::Command::new(findmnt)
+        .args(["-n", "-o", "SOURCE", mountpoint])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Mount readback by SOURCE dataset identity (path existence is never
+/// enough). Returns per-app failure messages.
+pub fn verify_mounts(plans: &[AppPlan], user_persist: &Path) -> Vec<String> {
+    if !lifecycle_enforced() {
+        return Vec::new();
+    }
+    let findmnt = env_or("DXP4800_FINDMNT_BIN", "findmnt");
+    let mounts = match dataset_mount_map(user_persist) {
+        Ok(m) => m,
+        Err(e) => return vec![format!("datasets declaration unreadable: {e}")],
+    };
+    let mut errors = Vec::new();
+    for plan in plans {
+        for ds in &plan.required_datasets {
+            let Some(mp) = mounts.get(ds) else {
+                errors.push(format!(
+                    "app {}: required dataset {ds} is not declared in zfs/datasets.yaml",
+                    plan.name
+                ));
+                continue;
+            };
+            match findmnt_source(&findmnt, mp) {
+                Some(src) if src == *ds => {}
+                Some(src) => errors.push(format!(
+                    "app {}: dataset {ds} at {mp} has effective source {src} (not mounted from {ds})",
+                    plan.name
+                )),
+                None => errors.push(format!(
+                    "app {}: dataset {ds} at {mp} is not mounted (source readback failed)",
+                    plan.name
+                )),
+            }
+        }
+    }
+    errors
+}
+
+/// Contract-declared host path ownership/mode readback (F/E6). Returns
+/// per-app errors; fixture mode skips unless explicitly enforced.
+pub fn verify_host_paths(plans: &[AppPlan]) -> Vec<String> {
+    if !lifecycle_enforced() {
+        return Vec::new();
+    }
+    use std::os::unix::fs::MetadataExt;
+    let mut errors = Vec::new();
+    for plan in plans {
+        let Some(paths) = plan.contract.get("host_paths").and_then(Value::as_array) else {
+            continue;
+        };
+        for spec in paths {
+            let Some(param) = spec.get("param").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(Value::String(path)) = plan.params.get(param) else {
+                continue;
+            };
+            let want_uid = spec.get("uid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let want_gid = spec
+                .get("gid")
+                .and_then(Value::as_u64)
+                .unwrap_or(want_uid as u64) as u32;
+            let want_mode = spec
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(|m| u32::from_str_radix(m.trim_start_matches('0'), 8).ok())
+                .unwrap_or(0o700);
+            match std::fs::metadata(path) {
+                Ok(m) => {
+                    let mode = m.mode() & 0o777;
+                    if m.uid() != want_uid || m.gid() != want_gid || mode != want_mode {
+                        errors.push(format!(
+                            "app {}: host path {} ownership mismatch (uid:gid={}:{} mode={:04o}; want {}:{} {:04o})",
+                            plan.name, path, m.uid(), m.gid(), mode, want_uid, want_gid, want_mode
+                        ));
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "app {}: host path {} unreadable ({e}); refusing to start on unverified appdata ownership",
+                    plan.name, path
+                )),
+            }
+        }
+    }
+    errors
+}
+
+fn app_error_owner(e: &str) -> Option<String> {
+    let rest = e.strip_prefix("app ")?;
+    let (name, _) = rest.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn held_datasets(user_persist: &Path, state_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(state_dir.join("datasets-held.json"))
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+        && let Some(list) = v.get("datasets").and_then(Value::as_array)
+    {
+        out.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    // Also scan datasets declaration? Held state is the authoritative list.
+    let _ = user_persist;
+    out
+}
+
+fn entry_probe_target(data: &Value, plan: &AppPlan, host_param: Option<&str>) -> String {
+    let lan6 = crate::entry::lan_ips(data);
+    let lan4 = crate::entry::lan_ipv4_ips(data);
+    let lan = if lan4.is_empty() { &lan6 } else { &lan4 };
+    if probe_targets(plan) {
+        // Host-network apps listen in the host namespace: there is no
+        // bridge container IP and the DNS-only VIP is not a host address.
+        // Prefer the declared IPv4 LAN address; on DHCP deployments (no
+        // declared address) reach the listener via host loopback. IPv6 is
+        // never selected for the IPv4 entry contract.
+        return lan4
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+    }
+    if plan.contract.get("entry").is_some() {
+        let ports = plan
+            .contract
+            .pointer("/entry/ports")
+            .and_then(Value::as_array);
+        let needs_lan = ports
+            .map(|l| {
+                l.iter()
+                    .any(|p| p.get("scope").and_then(Value::as_str) == Some("lan"))
+            })
+            .unwrap_or(true);
+        if needs_lan && let Some(ip) = lan.first() {
+            return ip.clone();
+        }
+        if let Some(vip) = plan.contract.pointer("/entry/vip").and_then(Value::as_str) {
+            return vip.to_string();
+        }
+        if let Some(ip) = lan.first() {
+            return ip.clone();
+        }
+    }
+    host_param
+        .and_then(|p| plan.params.get(p))
+        .and_then(Value::as_str)
+        .unwrap_or(&plan.name)
+        .to_string()
+}
+
+fn app_plan_block_reasons(
+    data: &Value,
+    plans: &[AppPlan],
+    user_persist: &Path,
+    state_dir: &Path,
+) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
+    let pools_declared = data
+        .pointer("/storage/pools")
+        .and_then(Value::as_array)
+        .is_some_and(|l| !l.is_empty());
+    let mut mount_errors = if pools_declared {
+        verify_mounts(plans, user_persist)
+    } else {
+        Vec::new()
+    };
+    mount_errors.extend(verify_host_paths(plans));
+    let held = held_datasets(user_persist, state_dir);
+    let mut by_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in mount_errors {
+        if let Some(owner) = app_error_owner(&e) {
+            by_app.entry(owner).or_default().push(e);
+        } else {
+            // Dataset declaration unreadable has no app owner: block every
+            // app that requires a dataset (and jobs that read mounts).
+            for p in plans {
+                if !p.required_datasets.is_empty() {
+                    by_app.entry(p.name.clone()).or_default().push(e.clone());
+                }
+            }
+        }
+    }
+    for p in plans {
+        for ds in &p.required_datasets {
+            if held.iter().any(|h| h == ds) {
+                by_app.entry(p.name.clone()).or_default().push(format!(
+                    "app {}: dataset {ds} is held (datasets-apply degraded); refusing to start",
+                    p.name
+                ));
+            }
+        }
+    }
+    (by_app, Vec::new())
+}
+
+/// App names blocked by mount/host-path/held-dataset verification this
+/// run (used by generation preservation so a blocked app keeps its old
+/// artifacts and never contributes a new-generation entry IP).
+pub fn blocked_app_names(data: &Value, user_persist: &Path, state_dir: &Path) -> BTreeSet<String> {
+    let plans = resolve_plans(data);
+    let (blocked, _) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
+    blocked.into_keys().collect()
+}
+
+/// Converge-owned startup: enforce mount readback + ownership, then start
+/// services in dependency order and gate dependents on a real ready probe.
+/// Failures are dependency-scoped: an app with a mount/ownership/hold
+/// failure is not started, and its dependents are blocked, while unrelated
+/// apps still converge. Returns loud errors; callers keep successful apps
+/// running and end the convergence degraded (never silent success).
+fn note_receipt(receipt: &mut serde_json::Map<String, Value>, text: &str) {
+    if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
+        notes.push(Value::String(text.to_string()));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OldUnit {
+    unit: String,
+    container: String,
+    instance_id: String,
+    container_ip: Option<String>,
+}
+
+fn parse_quadlet_old(path: &Path, unit_stem: &str, instance_id: &str) -> OldUnit {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let container = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("ContainerName=")
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| unit_stem.to_string());
+    let container_ip = text.lines().find_map(|l| {
+        l.strip_prefix("Network=dxp4800-net:ip=")
+            .map(|s| s.trim().to_string())
+    });
+    OldUnit {
+        unit: format!("{unit_stem}.service"),
+        container,
+        instance_id: instance_id.to_string(),
+        container_ip,
+    }
+}
+
+fn old_app_units(old_gen: Option<&Path>, plans: &[AppPlan]) -> BTreeMap<String, OldUnit> {
+    let mut out = BTreeMap::new();
+    let Some(old_gen) = old_gen else {
+        return out;
+    };
+    let quad_dir = old_gen.join("quadlets");
+    let Ok(rd) = std::fs::read_dir(&quad_dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix("dxp4800-app-")
+            .and_then(|s| s.strip_suffix(".container"))
+        else {
+            continue;
+        };
+        // Match the longest app name prefix (app names may contain '-').
+        let Some(plan) = plans
+            .iter()
+            .filter(|p| rest == p.name || rest.starts_with(&format!("{}-", p.name)))
+            .max_by_key(|p| p.name.len())
+        else {
+            continue;
+        };
+        let instance = if rest == plan.name {
+            // Legacy pre-generation-id quadlet: no instance suffix.
+            String::new()
+        } else {
+            rest[plan.name.len() + 1..].to_string()
+        };
+        let stem = format!("dxp4800-app-{rest}");
+        out.insert(
+            plan.name.clone(),
+            parse_quadlet_old(&path, &stem, &instance),
+        );
+    }
+    // Old entry plan fills in IPs when a quadlet lacks Network= (e.g. host network).
+    if let Some(path) = old_gen.join("entry/plan.json").to_str()
+        && let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text)
+    {
+        for (app, val) in map {
+            if let Ok(spec) = serde_json::from_value::<EntrySpec>(val)
+                && let Some(old) = out.get_mut(&app)
+                && old.container_ip.is_none()
+            {
+                old.container_ip = Some(spec.container_ip);
+            }
+        }
+    }
+    out
+}
+
+fn read_bridge_ifname(podman: &str) -> Result<String, String> {
+    if allow_env()
+        && let Ok(v) = std::env::var("DXP4800_BRIDGE_IFNAME")
+        && !v.is_empty()
+    {
+        return Ok(v);
+    }
+    let out = std::process::Command::new(podman)
+        .args([
+            "network",
+            "inspect",
+            "dxp4800-net",
+            "--format",
+            "{{.NetworkInterface}}",
+        ])
+        .output();
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        let got = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !got.is_empty() {
+            return Ok(got);
+        }
+    }
+    if allow_env() {
+        // Fixture/QEMU podman stub does not run a live network plugin; the
+        // generated .network unit pins the bridge name option to this
+        // constant and the production path above reads the live value.
+        return Ok(crate::entry::BRIDGE_INTERFACE_NAME.to_string());
+    }
+    Err(format!(
+        "entry: cannot read live bridge interface name for dxp4800-net via {podman} network inspect"
+    ))
+}
+
+pub(crate) const ROLLBACK_INCOMPLETE_FILE: &str = ".rollback-incomplete.json";
+
+#[derive(Debug, Clone)]
+pub(crate) struct RollbackIncompleteMarker {
+    pub reason: String,
+    pub running_new_units: Vec<(String, String)>,
+    pub old_restarts: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoppedOld {
+    name: String,
+    unit: String,
+    container: String,
+    container_ip: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_start_volume_revalidation_rejects_post_generation_change() {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-lifecycle-vol-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let gen_root = root.join("gen-test");
+        let qdir = gen_root.join("quadlets");
+        std::fs::create_dir_all(&qdir).unwrap();
+        let q = qdir.join("dxp4800-app-appx-abc.container");
+        std::fs::write(&q, "Volume=/mnt/tank/share:/mnt/share:z\n").unwrap();
+        assert!(
+            revalidate_quadlet_volumes_before_start(
+                Some(&gen_root),
+                "appx",
+                "dxp4800-app-appx-abc.service"
+            )
+            .is_ok()
+        );
+        // Simulate a generation-time valid path being replaced with an
+        // out-of-roots path before start.
+        std::fs::write(&q, "Volume=/etc:/mnt/etc\n").unwrap();
+        let err = revalidate_quadlet_volumes_before_start(
+            Some(&gen_root),
+            "appx",
+            "dxp4800-app-appx-abc.service",
+        )
+        .expect_err("invalid post-generation volume must be rejected before start");
+        assert!(
+            err.contains("volume revalidation failed before start"),
+            "{err}"
+        );
+        // Missing unit quadlet is loud too (never silently skip validation).
+        let err =
+            revalidate_quadlet_volumes_before_start(Some(&gen_root), "appx", "missing.service")
+                .expect_err("missing quadlet must fail validation");
+        assert!(
+            err.contains("unreadable for pre-start volume revalidation"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn tombstone_test_plan(name: &str) -> AppPlan {
+        AppPlan {
+            name: name.to_string(),
+            contract: serde_json::json!({}),
+            params: Default::default(),
+            deps: vec![],
+            required_datasets: vec![],
+            service: true,
+            instance_id: "testinst".to_string(),
+            container: format!("c-{name}"),
+            unit: format!("u-{name}.service"),
+            drain: Default::default(),
+        }
+    }
+
+    #[test]
+    fn rollback_tombstone_skips_are_loud_not_silent() {
+        // Thirteenth-review finding 6: the pre-restart peer tombstone
+        // skips (no matching plan in the current config / no container
+        // IP recorded) must be loud errors, never silent continues.
+        // Drives the real rollback_switch with a plan-less restart and
+        // an IP-less restart and reads the loud messages back out of
+        // the error list. (Fail-before: the grep-only static check
+        // passed without ever executing this path.)
+        let dir =
+            std::env::temp_dir().join(format!("dxp4800-tombstone-loud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut errors: Vec<String> = Vec::new();
+        switch::rollback_switch(
+            "true",
+            "true",
+            &dir,
+            None,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            &[
+                StoppedOld {
+                    name: "ghost".to_string(),
+                    unit: "u-ghost.service".to_string(),
+                    container: "c-ghost".to_string(),
+                    container_ip: Some("10.89.9.1".to_string()),
+                },
+                StoppedOld {
+                    name: "noip".to_string(),
+                    unit: "u-noip.service".to_string(),
+                    container: "c-noip".to_string(),
+                    container_ip: None,
+                },
+            ],
+            &["ghost".to_string(), "noip".to_string()],
+            &[tombstone_test_plan("noip")],
+            &serde_json::json!({"apps": []}),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            &mut errors,
+        );
+        let joined = errors.join("\n");
+        assert!(
+            joined.contains(
+                "rollback pre-restart peer tombstone skipped for app ghost: no matching plan"
+            ),
+            "plan-less tombstone skip must be loud: {joined}"
+        );
+        assert!(
+            joined.contains(
+                "rollback pre-restart peer tombstone skipped for app noip: no container IP recorded"
+            ),
+            "IP-less tombstone skip must be loud: {joined}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

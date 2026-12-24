@@ -44,7 +44,7 @@ realm="${realm:-}"
 suffix="${suffix:-}"
 server_fqdn="${server_fqdn:-}"
 alt_fqdn="${alt_fqdn:-}"
-listen="${listen:-loopback}"
+listen="${listen:-bridge}"
 tls_source="${tls_source:-site-ca}"
 LE_DIR="${DXP4800_LDAP_LE_DIR:-/tls-le/ldap}"
 
@@ -86,8 +86,8 @@ require_site() {
         [[ "${alt_fqdn}" == *.* ]] || die "alt_fqdn must be an FQDN"
     fi
     case "${listen}" in
-        loopback|lan) : ;;
-        *) die "listen must be loopback or lan (got ${listen})" ;;
+        bridge|loopback|lan) : ;;
+        *) die "listen must be bridge, loopback or lan (got ${listen})" ;;
     esac
     case "${tls_source}" in
         site-ca|letsencrypt) : ;;
@@ -126,6 +126,26 @@ assert_san_set() { # $1 = cert path; fails loud on any mismatch
         || die "leaf SAN set differs: got [${leaf_dns//$'\n'/,}] want [${want_dns//$'\n'/,}] (${cert})"
 }
 
+prepare_trust_bundle() {
+    # Alpha.16: LDAP's own ldaps read-back must verify the same way its
+    # clients do: the published CA/chain PLUS the system trust bundle
+    # (Let's Encrypt serves an intermediate chain; its root lives in the
+    # system bundle, while a site CA is self-signed in the published file).
+    # Trusting only the published file failed with tls_source=letsencrypt.
+    local bundle="${STATE_DIR}/ldap-trust-bundle.pem"
+    local tmp="${bundle}.tmp.$$"
+    [[ -s "${CA_PUB_FILE}" ]] || die "CA publish file ${CA_PUB_FILE} is missing"
+    local sysbundle="/etc/ssl/certs/ca-certificates.crt"
+    {
+        cat "${CA_PUB_FILE}"
+        printf '\n'
+        [[ -r "${sysbundle}" ]] && cat "${sysbundle}"
+    } >"${tmp}" || die "cannot build LDAP trust bundle"
+    chmod 644 "${tmp}"
+    mv -f -- "${tmp}" "${bundle}"
+    printf '%s' "${bundle}"
+}
+
 ldap_bind_urls() {
     # Declaration-selected scope: loopback binds 127.0.0.1 only
     # (fail-closed default); lan binds ldaps://0.0.0.0 (LAN) while
@@ -133,11 +153,20 @@ ldap_bind_urls() {
     # (review-2 major-1): opening 389 to the LAN would serve
     # unauthenticated plaintext binds; LAN clients must use ldaps
     # (636) only. 389 on the LAN stays refused in both modes.
-    if [[ "${listen}" == "lan" ]]; then
-        printf 'ldap://127.0.0.1:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
-    else
-        printf 'ldap://127.0.0.1:%s/ ldaps://127.0.0.1:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
-    fi
+    case "${listen}" in
+        bridge)
+            # Alpha.16 bridge entry: the container listens on its own
+            # bridge interface; host nftables DNAT controls LAN/internal
+            # exposure (389 internal only, 636 LAN). No host-network bind.
+            printf 'ldap://0.0.0.0:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+            ;;
+        lan)
+            printf 'ldap://127.0.0.1:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+            ;;
+        *)
+            printf 'ldap://127.0.0.1:%s/ ldaps://127.0.0.1:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+            ;;
+    esac
 }
 
 # Shell-safe secrets only (slapd.conf rootpw line cannot quote).
@@ -234,6 +263,9 @@ modulepath /usr/lib/ldap
 moduleload back_mdb
 moduleload smbk5pwd.so
 moduleload ppolicy.so
+# Replica readiness (alpha.16 addendum v2): provider-side syncprov only;
+# the NAS does not configure a consumer/syncrepl replica here.
+moduleload syncprov.so
 ${constraint_module}
 include /etc/ldap/schema/core.schema
 include /etc/ldap/schema/cosine.schema
@@ -260,6 +292,9 @@ smbk5pwd-enable krb5
 overlay ppolicy
 ppolicy_default "cn=default,ou=policies,${suffix}"
 ppolicy_use_lockout
+# Provider-side replication hook: allows a future consumer to syncrepl
+# from this directory; no syncrepl consumer directive is generated.
+overlay syncprov
 ${constraint_overlay}
 # Least privilege (review 2026-12-17 blocker-1): userPassword is
 # auth-only (plus write-only self for Password Modify and manage for
@@ -381,6 +416,9 @@ provision() {
     write_krb5_conf
     ensure_tls
     local regen=0
+    # Bump when the generated OLC must change for an existing state volume
+    # (alpha.16 addendum v2 adds the syncprov provider overlay).
+    local cfg_version=2
     if [[ ! -d "${CONF_DIR}" || ! -s "${META}" ]]; then
         regen=1
     else
@@ -400,6 +438,10 @@ provision() {
         # (including first boot of this image: old META had no marker).
         _meta_mkey_ok="$(grep -E '^mkey_ok=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
         if [[ "${_meta_mkey_ok}" != "${MKEY_OK}" ]]; then
+            regen=1
+        fi
+        _meta_cfg_version="$(grep -E '^config_version=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
+        if [[ "${_meta_cfg_version}" != "${cfg_version}" ]]; then
             regen=1
         fi
     fi
@@ -432,6 +474,21 @@ provision() {
         done
         [[ -n "$(ls -A "${CONF_DIR}/cn=config/cn=schema" 2>/dev/null)" ]] \
             || die "slaptest conversion incomplete (no schemas converted)"
+        # Replica readiness readback: provider overlay present; no consumer
+        # syncrepl directive may be generated on this host.
+        grep -qx 'moduleload syncprov.so' "${tmpconf}" \
+            || die "replica readiness: generated slapd.conf lacks moduleload syncprov.so"
+        grep -qx 'overlay syncprov' "${tmpconf}" \
+            || die "replica readiness: generated slapd.conf lacks overlay syncprov"
+        if grep -qE '^[[:space:]]*syncrepl[[:space:]]' "${tmpconf}"; then
+            die "replica readiness: unexpected syncrepl consumer directive in provider config"
+        fi
+        grep -q 'olcOverlay=.*syncprov' <(find "${CONF_DIR}" -name '*syncprov*.ldif' -print) 2>/dev/null \
+            || die "replica readiness: converted OLC tree lacks the syncprov overlay"
+        if grep -RqE '^olcSyncrepl:' "${CONF_DIR}/cn=config" 2>/dev/null; then
+            die "replica readiness: converted OLC tree unexpectedly configures a syncrepl consumer"
+        fi
+        log "replica readiness: syncprov provider present, no consumer configured"
         rm -f "${tmpconf}"
         {
             printf 'realm=%s\n' "${realm}"
@@ -439,6 +496,7 @@ provision() {
             printf 'server_fqdn=%s\n' "${server_fqdn}"
             printf 'alt_fqdn=%s\n' "${alt_fqdn}"
             printf 'mkey_ok=%s\n' "${MKEY_OK}"
+            printf 'config_version=%s\n' "${cfg_version}"
             printf 'provisioned_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         } >"${META}"
         chmod 600 "${META}"
@@ -608,10 +666,11 @@ run_ldap() {
     # ldaps read-back over the FQDN (demand verification with hostname
     # check — the same URL the KDC binds; the Quadlet AddHost= line and
     # the pod --add-host point it at loopback). The failover name gets
-    # the same read-back when declared. Trust the published site CA
-    # (never fall back to system roots for the site-generated CA).
+    # the same read-back when declared. Trust the same anchor as clients:
+    # published CA/chain + system root bundle (LE chain needs the root).
     export LDAPCONF="${STATE_DIR}/ldap.conf"
-    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
+    _trust_bundle="$(prepare_trust_bundle)"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${_trust_bundle}" >"${LDAPCONF}"
     chmod 644 "${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
@@ -775,17 +834,25 @@ smoke() {
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '${tmp}'; pkill -f 'slapd -F ${tmp}' 2>/dev/null || true" EXIT
-    STATE_DIR="${tmp}/state"
+    MKEY_FILE="${tmp}/m-key"
+    SECRETS_FILE="${tmp}/secrets.env"
+    LDAP_PORT=1389
+    LDAPS_PORT=1636
+    if [[ "${DXP4800_LDAP_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        # Production-shaped host!=guest mount cells: state/ca dirs are
+        # mounted at container guest paths and the host verifies the
+        # created artifacts appear on the persistent side.
+        STATE_DIR="/var/lib/ldap"
+        CA_PUB_DIR="/ldap-ca"
+    else
+        STATE_DIR="${tmp}/state"
+        CA_PUB_DIR="${tmp}/ca-pub"
+    fi
     DATA_DIR="${STATE_DIR}/data"
     TLS_DIR="${STATE_DIR}/tls"
     BACKUP_DIR="${STATE_DIR}/backup"
     CONF_DIR="${STATE_DIR}/slapd.d"
     META="${STATE_DIR}/dxp4800-ldap.env"
-    CA_PUB_DIR="${tmp}/ca-pub"
-    MKEY_FILE="${tmp}/m-key"
-    SECRETS_FILE="${tmp}/secrets.env"
-    LDAP_PORT=1389
-    LDAPS_PORT=1636
     mkdir -p "${STATE_DIR}" "${DATA_DIR}" "${CA_PUB_DIR}"
     CA_PUB_FILE="${CA_PUB_DIR}/ca-cert.pem"
     _reader_pass="Smoke-Reader-Pass-9"
@@ -992,7 +1059,8 @@ EOF
     log "smoke: empty secrets refused loud"
     # ldaps read-back with demand verification (the KDC's bind path).
     export LDAPCONF="${tmp}/ldap.conf"
-    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
+    _trust_bundle="$(prepare_trust_bundle)"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${_trust_bundle}" >"${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     log "smoke: ldaps demand-verified bind proven"
     # TLS-source negative: letsencrypt mode with no LE bundle must
@@ -1020,6 +1088,13 @@ EOF
     wait "${slapd_pid}" 2>/dev/null || true
     log "seed + sync + negatives + ldaps + backup proven"
     smoke_missing_mkey "${tmp}" "${MKEY_FILE}" "${realm}" "${suffix}" "${pass}"
+    if [[ "${DXP4800_LDAP_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        for host_only in "${state_host_path:-}" "${ca_host_dir:-}"; do
+            [[ -z "${host_only}" ]] && continue
+            [[ ! -e "${host_only}" ]] \
+                || die "smoke: host-only path ${host_only} was created inside the container (host/guest mix-up)"
+        done
+    fi
     printf 'SMOKE-OK ldap %s\n' "$(slapd -V 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 }
 
