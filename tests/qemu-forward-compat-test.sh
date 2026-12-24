@@ -686,9 +686,11 @@ DSEOF
 # datasets.yaml FIRST: only site.yaml is watched, so the trigger must
 # always see a complete pair (a path run between the two writes would
 # converge the new declaration against a missing datasets file).
-sudo install -m 0644 /tmp/datasets-new.yaml /persist/user-persist/zfs/datasets.yaml
-sudo install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml
-echo PLACED" \
+# One sudo shell with set -e: an ssh command string runs every line
+# after the first unprivileged, so per-line sudo + a trailing echo
+# would mask failures (this once shipped datasets.yaml never landing
+# while printing PLACED). Verify both files after install.
+sudo sh -c 'set -e; mkdir -p /persist/user-persist/zfs; install -m 0644 /tmp/datasets-new.yaml /persist/user-persist/zfs/datasets.yaml; install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml; test -s /persist/user-persist/zfs/datasets.yaml; test -s /persist/user-persist/site.yaml; echo PLACED'" \
     || { echo "FAIL: Phase B — cannot place the new declaration" >&2; exit 1; }
 echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
 # Re-fire converge like the boot would: a manual start (the path unit
