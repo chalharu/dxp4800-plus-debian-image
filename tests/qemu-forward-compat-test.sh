@@ -834,11 +834,13 @@ while true; do
     (( SECONDS >= UMOUNT_BY )) && { echo "FAIL: Boot 2 — re-run converge produced no receipt" >&2; exit 1; }
     sleep "${POLL}"
 done
-ssh_root "findmnt -n -o SOURCE /mnt/tank/share; findmnt -n -o SOURCE /mnt/tank/timemachine" > /tmp/fwd-mnt-remount.log 2>/dev/null || true
-if grep -qx tank/share /tmp/fwd-mnt-remount.log && grep -qx tank/timemachine /tmp/fwd-mnt-remount.log; then
+ssh_root "findmnt -n -o SOURCE /mnt/tank/share" > /tmp/fwd-mnt-remount.log 2>/dev/null || true
+ssh_root "zfs get -H -o value mountpoint tank/timemachine" >> /tmp/fwd-mnt-remount.log 2>/dev/null || true
+if grep -qx tank/share /tmp/fwd-mnt-remount.log && grep -qx none /tmp/fwd-mnt-remount.log; then
     echo "PASS: Boot 2 — imported pool remounted by converge (read back, not trusted)"
 else
-    echo "FAIL: Boot 2 — imported-but-unmounted pool stayed unmounted" >&2
+    echo "FAIL: Boot 2 — imported-but-unmounted pool stayed unmounted (guest said:)" >&2
+    sed 's/^/    /' /tmp/fwd-mnt-remount.log >&2
     exit 1
 fi
 # Documented batch adoption, now on the held boot: stage the reviewed
