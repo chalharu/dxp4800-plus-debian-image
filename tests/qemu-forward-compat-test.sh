@@ -552,8 +552,8 @@ ssh_root "modprobe zfs && test -c /dev/zfs && echo ZFS_UP" > /tmp/fwd-zfs.log 2>
 grep -q ZFS_UP /tmp/fwd-zfs.log \
     || { echo "FAIL: Phase B — zfs module will not load in guest" >&2; exit 1; }
 echo "PASS: Phase B — ZFS up in guest"
-ssh_root "truncate -s 2G /persist/tank.img && zpool create tank /persist/tank.img && zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>/dev/null \
-    || { echo "FAIL: Phase B — cannot create pool tank in guest" >&2; exit 1; }
+ssh_root "truncate -s 2G /persist/tank.img && zpool create tank /persist/tank.img && zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot create pool tank in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
 grep -qx tank /tmp/fwd-pool.log \
     || { echo "FAIL: Phase B — pool tank missing after create" >&2; exit 1; }
 echo "PASS: Phase B — pool tank created (real zpool)"

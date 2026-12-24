@@ -554,6 +554,10 @@ smoke() {
     # and the bundle must land correct. (With the old predictable tmp,
     # the `cat >` redirect writes the bundle straight through the link
     # into the victim.)
+    # Establish the in-shell bundle path with one prepare first (earlier
+    # prepares may have run in subshells), then prove the next prepare
+    # keeps it stable.
+    prepare_ldap_trust_bundle
     _bundle_before="${CA_BUNDLE_FILE}"
     prepare_ldap_trust_bundle
     [[ "${CA_BUNDLE_FILE}" == "${_bundle_before}" && -f "${CA_BUNDLE_FILE}" && ! -L "${CA_BUNDLE_FILE}" ]] \

@@ -2551,6 +2551,10 @@ smoke() {
     # and the bundle must land correct. (With the old predictable tmp,
     # the `cat >` redirect writes the bundle straight through the link
     # into the victim.)
+    # run_member boots in a background subshell, so this shell has no
+    # bundle path yet: establish it with one prepare, then prove the
+    # second prepare keeps it stable.
+    prepare_ldap_trust_bundle
     _bundle_before="${LDAP_TRUST_BUNDLE}"
     prepare_ldap_trust_bundle
     [[ "${LDAP_TRUST_BUNDLE}" == "${_bundle_before}" && -f "${LDAP_TRUST_BUNDLE}" && ! -L "${LDAP_TRUST_BUNDLE}" ]] \
