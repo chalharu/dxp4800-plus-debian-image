@@ -821,8 +821,11 @@ ssh_root "zfs umount -a && echo UNMOUNTED" \
 ssh_root "findmnt -n -o SOURCE /mnt/tank/share" >/dev/null 2>&1 \
     && { echo "FAIL: Boot 2 — unmount did not take (remount cell premise broken)" >&2; exit 1; }
 echo "PASS: Boot 2 — datasets unmounted (imported-but-unmounted shape)"
-ssh_root "systemctl start dxp4800-site-converge.service" >/dev/null 2>&1 \
-    || { echo "FAIL: Boot 2 — cannot re-run converge for the remount cell" >&2; exit 1; }
+# The re-run stays held (no approval yet), so converge exits degraded by
+# design — the exit code is not the proof. The proof is a fresh receipt
+# (a run really happened; a refused start would produce none) plus the
+# mounts read back below.
+ssh_root "systemctl start dxp4800-site-converge.service" >/dev/null 2>&1 || true
 UMOUNT_BY=$((SECONDS + 300))
 while true; do
     receipt_names > /tmp/fwd-receipts-remount.log || true
