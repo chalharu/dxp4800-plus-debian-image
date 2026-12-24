@@ -516,7 +516,7 @@ for _ in 1 2 3; do
 done
 ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 \
     && { echo "FAIL: Phase A — pending autoreboot would not stop (triage failed)" >&2; exit 1; }
-echo "PASS: Phase A — operator triage stopped the pending autoreboot"
+echo "PASS: Phase A — operator triage stopped the pending autoreboot (boot ${BOOT1_ID})"
 # Fetch must have failed loudly at boot (no key in this cell).
 ssh_root "systemctl is-failed dxp4800-site-fetch.service" >/dev/null \
     || { echo "FAIL: Phase A — boot-time fetch did not fail (cell premise broken)" >&2; exit 1; }
@@ -683,8 +683,11 @@ datasets:
     snapshot: true
     purpose: time-machine
 DSEOF
-sudo install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml
+# datasets.yaml FIRST: only site.yaml is watched, so the trigger must
+# always see a complete pair (a path run between the two writes would
+# converge the new declaration against a missing datasets file).
 sudo install -m 0644 /tmp/datasets-new.yaml /persist/user-persist/zfs/datasets.yaml
+sudo install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml
 echo PLACED" \
     || { echo "FAIL: Phase B — cannot place the new declaration" >&2; exit 1; }
 echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
@@ -696,8 +699,8 @@ dump_guest_converge_state() {
     # /persist is mounted. Journal output needs no -u filter games: the
     # unit may have logged nothing if it never got past the lock.
     ssh_root "cat /proc/sys/kernel/random/boot_id; echo BOOT-ID-ABOVE" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,ExecMainStartTimestamp" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "ps aux | grep -E 'site-converge|zpool |zfs |systemctl' | grep -v grep" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainStartTimestamp" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "ps aux | grep -E 'site-converge|zpool |zfs |systemctl' | grep -v grep || true" 2>&1 | sed 's/^/    /' >&2
     ssh_root "for p in \$(pgrep -f dxp4800-site-converge); do echo \"pid=\$p wchan=\$(cat /proc/\$p/wchan 2>/dev/null)\"; ls -l /proc/\$p/fd 2>/dev/null | grep -i lock; done" 2>&1 | sed 's/^/    /' >&2
     ssh_root "findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /persist; stat -c '%i %h %y %n' /persist/dxp4800-converge /persist/dxp4800-converge/receipts 2>&1" 2>&1 | sed 's/^/    /' >&2
     ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 25" 2>&1 | sed 's/^/    /' >&2
