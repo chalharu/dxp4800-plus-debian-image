@@ -2259,6 +2259,18 @@ if [[ -L builder/mkosi.skeleton/etc/systemd/system/systemd-bless-boot.service ]]
 else
     bad "skeleton masks systemd-bless-boot (boot-complete is the sole blesser)"
 fi
+# NAS-20: dpkg-db-backup.timer must never fire on the appliance. The unit
+# file is masked (manual starts fail too) and a preset rule drops the
+# vendor enablement at preset-all time, so the built tree carries no
+# enablement and the timer stays a probe-safe distro-target (finalize
+# proves the absence; the classification itself is unchanged).
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/dpkg-db-backup.timer ]] \
+    && [[ "$(readlink builder/mkosi.skeleton/etc/systemd/system/dpkg-db-backup.timer)" == "/dev/null" ]]; then
+    ok "skeleton masks dpkg-db-backup.timer (NAS-20: no dpkg database backup on the appliance)"
+else
+    bad "skeleton masks dpkg-db-backup.timer (NAS-20: no dpkg database backup on the appliance)"
+fi
+check_grep builder/mkosi.skeleton/etc/systemd/system-preset/10-dxp4800-timers.preset 'disable dpkg-db-backup.timer' "preset drops the dpkg-db-backup vendor enablement at preset-all (NAS-20)"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'StateDirectory=' "logind drop-in clears the ro-root StateDirectory"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'Restart=always' "logind drop-in documents the restart loop behind the reboot hang"
 check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"
@@ -3114,11 +3126,13 @@ check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpas
 # must still fail loud.
 check_grep tools/tool-images/dxp4800-heimdal.sh 'prepare_ldap_trust_bundle' "heimdal builds the LDAP trust bundle at startup (alpha.15.6)"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'cat .*CA_FILE.*SYSTEM_CA_BUNDLE' "heimdal concatenates published CA with system ca-certificates bundle"
-check_grep tools/tool-images/dxp4800-heimdal.sh 'TLS_CACERT \$\{CA_BUNDLE_FILE\}' "heimdal points TLS_CACERT at the temporary trust bundle"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'TLS_CACERT \$\{CA_BUNDLE_FILE\}' "heimdal points TLS_CACERT at the persistent trust bundle (NAS-20)"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'untrusted chain-only' "heimdal smoke proves chain-only/root-missing fails loud"
 check_grep tools/tool-images/dxp4800-samba.sh 'prepare_ldap_trust_bundle' "samba builds the LDAP trust bundle at startup (alpha.15.6)"
 check_grep tools/tool-images/dxp4800-samba.sh 'cat .*CA_FILE.*SYSTEM_CA_BUNDLE' "samba concatenates published CA with system ca-certificates bundle"
-check_grep tools/tool-images/dxp4800-samba.sh "printf 'TLS_CACERT %s.*LDAP_TRUST_BUNDLE" "samba points TLS_CACERT at the temporary trust bundle"
+check_grep tools/tool-images/dxp4800-samba.sh "printf 'TLS_CACERT %s.*LDAP_TRUST_BUNDLE" "samba points TLS_CACERT at the persistent trust bundle (NAS-20)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'STATE_DIR}/ldap-trust-bundle.pem' "heimdal trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
+check_grep tools/tool-images/dxp4800-samba.sh 'STATE_DIR}/ldap-trust-bundle.pem' "samba trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
 check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p1' "lego pins the upstream release (5.10.3) with the p1 entrypoint patch"

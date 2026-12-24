@@ -1,10 +1,12 @@
 # Alpha.16.1 — field-acceptance fixes (2026-12-24, second round)
 
 Scope: the four field failures from the 2026-12-24 real-machine acceptance
-(alpha.16 + private PR #49, fallback to alpha.15.6). Downgrade rejection is
-kept; each item gains an explicit transition path. Out of scope for this PR:
-NAS-19, NAS-8, the 9b split, and dispatch narrowing (next release). NAS-20
-is presented as go/no-go material in the PR body only — no code included.
+(alpha.16 + private PR #49, fallback to alpha.15.6), the second-round
+transition/QEMU/fetch-terminal items, and NAS-20 (operator-approved as a
+pure bugfix: dpkg timer mask + persistent LDAPS trust bundles). Downgrade
+rejection is kept; each item gains an explicit transition path. Out of scope
+for this PR: NAS-19, NAS-8, the 9b split, and dispatch narrowing (next
+release).
 
 ## 1. Declaration forward compatibility (HIGH)
 
@@ -118,7 +120,25 @@ Operator migration: create `secrets/healthchecks.sops.yaml` with
 `healthchecks_url` line (or keep the placeholder only until the envelope
 lands), converge, verify the ping.
 
-## 5. Fetch-failure terminal (second round, MEDIUM)
+## 5. NAS-20: dpkg timer mask + persistent LDAPS trust bundles (operator-approved bugfix)
+
+- `dpkg-db-backup.timer` never fires on the appliance: the unit file is
+  masked (`etc/systemd/system/dpkg-db-backup.timer -> /dev/null`, so even
+  manual starts fail) and `etc/systemd/system-preset/10-dxp4800-timers.preset`
+  carries `disable dpkg-db-backup.timer`, dropping the vendor enablement at
+  `preset-all` time. The built tree therefore carries no enablement and the
+  timer stays a probe-safe `distro-target` (the finalize gate proves the
+  absence; classification and converge tables are unchanged).
+- Heimdal (KDC bind) and Samba (reader bind) verify LDAPS against a
+  `STATE_DIR`-anchored `ldap-trust-bundle.pem` written atomically
+  (tmp + chmod + rename), instead of a per-start mktemp file. Same bytes
+  (published CA + system bundle), same `TLS_REQCERT demand`, stable path,
+  no `/tmp` accumulation across restarts. This unifies all three LDAPS
+  verification paths on the pattern LDAP's own self-check already used.
+  Smoke assertions now pin the persistent path; the negative chain-only
+  tests regenerate the good bundle afterwards instead of deleting it.
+
+## 6. Fetch-failure terminal (second round, MEDIUM)
 
 Design (closed, no silent success):
 

@@ -175,11 +175,14 @@ fi
 NEW_RELEASE="v${BAKED#v}"
 # OLD declaration: a stale-but-valid generation the new Base must refuse
 # with a fetch-naming degraded terminal (Phase A) and then converge past
-# once the new declaration lands (Phase B). Must sort older than BAKED.
-OLD_RELEASE="v0.1.0-alpha.15"
-if [[ "$(printf '%s\n%s\n' "${OLD_RELEASE}" "${NEW_RELEASE}" | sort -V | head -n 1)" != "${OLD_RELEASE}" ]] \
-    || [[ "${OLD_RELEASE}" == "${NEW_RELEASE}" ]]; then
-    echo "FAIL: test premise broken: OLD_RELEASE=${OLD_RELEASE} is not older than baked ${NEW_RELEASE}" >&2
+# once the new declaration lands (Phase B). v0.0.0 is older than any real
+# baked release under the repo's own compare_releases (core 0.0.0 sorts
+# first) and satisfies the release format; the behavior itself (Phase A
+# downgrade refusal) proves the ordering, this guard only catches a
+# degenerate baked version.
+OLD_RELEASE="v0.0.0"
+if [[ -z "${BAKED}" || "${NEW_RELEASE}" == "v0.0.0" ]]; then
+    echo "FAIL: test premise broken: baked version '${BAKED}' is empty or 0.0.0" >&2
     exit 1
 fi
 echo "baked version: ${BAKED} -> new site release ${NEW_RELEASE}, old site release ${OLD_RELEASE}"
