@@ -7,15 +7,41 @@
 # the transport (not a downgrade attack); a failed fetch with a current
 # declaration changes nothing. Never silent either way: the unit itself
 # fails loud on error.
+#
+# Third-round item 3: the marker writes below are LOUD by design. If the
+# marker cannot be recorded, converge's terminal mislabels the failure
+# (a stale declaration reads as a clean fetch → classic downgrade
+# wording, plus quarantine). A broken signal must fail this unit with a
+# named error, never degrade into `|| true` silence.
 set -euo pipefail
 MARKER_DIR="${DXP4800_RUN_DIR:-/run}/dxp4800"
 MARKER="${MARKER_DIR}/site-fetch-failed"
+# Test hook (never set on hardware): the static gate drives this wrapper
+# with a fake fetcher to prove marker-write failures end loud.
+FETCH_BIN="${DXP4800_SITE_FETCH_BIN:-/usr/libexec/dxp4800/site/dxp4800-site-fetch}"
 rc=0
-/usr/libexec/dxp4800/site/dxp4800-site-fetch "$@" || rc=$?
+"${FETCH_BIN}" "$@" || rc=$?
+# The marker directory must be writable on BOTH outcomes: on success a
+# leftover marker would mislabel the next converge as fetch-failed, and
+# `rm -f` alone cannot prove writability (GNU rm -f swallows ENOTDIR for
+# a missing file), so the mkdir gate runs unconditionally first.
+mkdir -p "${MARKER_DIR}" || {
+    echo "dxp4800-site-fetch: cannot record the fetch outcome (mkdir ${MARKER_DIR} failed) — converge would misread this boot's fetch signal" >&2
+    exit 1
+}
 if [[ "${rc}" -eq 0 ]]; then
-    rm -f "${MARKER}" 2>/dev/null || true
+    rm -f "${MARKER}" || {
+        echo "dxp4800-site-fetch: cannot clear stale fetch-failure marker ${MARKER} (a leftover marker would mislabel the next converge as fetch-failed)" >&2
+        exit 1
+    }
+    [[ -e "${MARKER}" ]] && {
+        echo "dxp4800-site-fetch: stale fetch-failure marker ${MARKER} still present after removal (a leftover marker would mislabel the next converge as fetch-failed)" >&2
+        exit 1
+    }
 else
-    mkdir -p "${MARKER_DIR}" 2>/dev/null || true
-    printf 'rc=%s\n' "${rc}" > "${MARKER}" 2>/dev/null || true
+    printf 'rc=%s\n' "${rc}" > "${MARKER}" || {
+        echo "dxp4800-site-fetch: FETCH FAILED (rc=${rc}) and the failure marker ${MARKER} cannot be recorded (write failed) — converge would misread this as a clean fetch" >&2
+        exit 1
+    }
 fi
 exit "${rc}"

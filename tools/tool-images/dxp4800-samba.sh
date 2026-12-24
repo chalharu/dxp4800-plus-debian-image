@@ -358,12 +358,26 @@ prepare_ldap_trust_bundle() {
     # root; with tls_source=letsencrypt it is the LE intermediate chain
     # (no root), so the root comes from the system bundle. The root is
     # never grafted into the published LDAP artifact itself.
+    # Third-round item 5: the staging tmp is an unpredictable mktemp
+    # file created with O_EXCL — a predictable `.tmp.$$` name can be
+    # pre-planted as a symlink and followed by the `cat >` redirect.
+    # Crash-hygiene: stale `ldap-trust-bundle.pem.tmp.*` leftovers from
+    # a killed earlier run are inert (never read) and removed here.
+    # No fsync before rename, by decision: the bundle is regenerated
+    # from the CA sources on every start, so a power cut between write
+    # and rename at worst leaves the PREVIOUS good bundle in place
+    # (still valid unless the CA itself rotated, which the next start
+    # rebuilds) — durability of the new bytes across power loss is not
+    # required, only atomicity of the switch, which rename(2) gives.
     [[ -r "${CA_FILE}" && -s "${CA_FILE}" ]] \
         || die "CA certificate ${CA_FILE} is missing or empty (LDAP must publish it first; start/enable LDAP before Samba)"
     [[ -r "${SYSTEM_CA_BUNDLE}" && -s "${SYSTEM_CA_BUNDLE}" ]] \
         || die "system CA bundle ${SYSTEM_CA_BUNDLE} is missing or empty (ca-certificates must be installed)"
     LDAP_TRUST_BUNDLE="${STATE_DIR}/ldap-trust-bundle.pem"
-    local tmp="${LDAP_TRUST_BUNDLE}.tmp.$$"
+    rm -f "${LDAP_TRUST_BUNDLE}".tmp.* 2>/dev/null || true
+    local tmp
+    tmp="$(mktemp "${LDAP_TRUST_BUNDLE}.tmp.XXXXXX")" \
+        || die "cannot stage LDAP trust bundle ${LDAP_TRUST_BUNDLE} (mktemp failed)"
     cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}" >"${tmp}" \
         || { rm -f "${tmp}"; die "cannot write LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
     chmod 600 "${tmp}" \
@@ -2529,6 +2543,31 @@ smoke() {
         || die "smoke: TLS_CACERT does not point at the persistent trust bundle (${_conf_ca:-empty})"
     cmp -s "${_conf_ca}" <(cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}") \
         || die "smoke: trust bundle is not published CA + system bundle concatenation"
+    # Third-round item 5: the bundle path is STABLE across prepares (no
+    # per-run random names) and a symlink pre-planted at the PREDICTABLE
+    # tmp name (`bundle.tmp.$$`, the old construction) is never followed:
+    # mktemp stages under an unpredictable O_EXCL name instead, so the
+    # plant cannot collide — the victim file must survive byte-identical
+    # and the bundle must land correct. (With the old predictable tmp,
+    # the `cat >` redirect writes the bundle straight through the link
+    # into the victim.)
+    _bundle_before="${LDAP_TRUST_BUNDLE}"
+    prepare_ldap_trust_bundle
+    [[ "${LDAP_TRUST_BUNDLE}" == "${_bundle_before}" && -f "${LDAP_TRUST_BUNDLE}" && ! -L "${LDAP_TRUST_BUNDLE}" ]] \
+        || die "smoke: trust bundle path is not stable across prepares"
+    if compgen -G "${LDAP_TRUST_BUNDLE}.tmp.*" >/dev/null; then
+        die "smoke: staging tmp files leaked after prepare"
+    fi
+    printf 'victim\n' >"${tmp}/victim.txt"
+    ln -sf "${tmp}/victim.txt" "${LDAP_TRUST_BUNDLE}.tmp.$$"
+    prepare_ldap_trust_bundle
+    cmp -s "${LDAP_TRUST_BUNDLE}" <(cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}") \
+        || die "smoke: trust bundle content wrong after symlink plant"
+    [[ "$(cat "${tmp}/victim.txt")" == "victim" ]] \
+        || die "smoke: symlink planted at the predictable tmp name was followed (victim clobbered)"
+    if compgen -G "${LDAP_TRUST_BUNDLE}.tmp.*" >/dev/null; then
+        die "smoke: staging tmp files leaked after prepare"
+    fi
     # Negative: a self-signed chain with its root left out of the
     # published file must still fail demand verification loud even with
     # the system bundle appended.

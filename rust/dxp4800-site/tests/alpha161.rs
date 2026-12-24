@@ -189,11 +189,13 @@ fn fetch_failed_marker_path_lives_under_run_dir() {
 
 fn write_fake_zpool(dir: &std::path::Path, listed: &str, import_rc: i32) -> PathBuf {
     let bin = dir.join("zpool");
+    let out = dir.join("zpool-list.out");
+    std::fs::write(&out, listed).unwrap();
     std::fs::write(
         &bin,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then printf '%s' {listed:?}; exit 0; fi\nif [ \"$1\" = \"import\" ]; then echo fake-import \"$@\" >> \"{log}\"; exit {rc}; fi\nexit 0\n",
-            listed = listed,
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then cat \"{out}\"; exit 0; fi\nif [ \"$1\" = \"import\" ]; then echo fake-import \"$@\" >> \"{log}\"; exit {rc}; fi\nexit 0\n",
+            out = out.display(),
             log = dir.join("calls.log").display(),
             rc = import_rc,
         ),
@@ -237,7 +239,8 @@ fn unimported_pool_is_imported_and_mounted() {
     unsafe { std::env::set_var("DXP4800_ZPOOL_BIN", &zp) };
     unsafe { std::env::set_var("DXP4800_ZFS_BIN", &zf) };
 
-    dxp4800_site::datasets::ensure_pool_imported("tank").expect("unimported pool must be imported");
+    dxp4800_site::datasets::ensure_pool_imported_and_mounted("tank")
+        .expect("unimported pool must be imported");
     let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
     assert!(
         log.contains("fake-import"),
@@ -247,6 +250,58 @@ fn unimported_pool_is_imported_and_mounted() {
         log.contains("fake-zfs mount -a"),
         "must mount after import, got {log}"
     );
+
+    unsafe { std::env::remove_var("DXP4800_ZPOOL_BIN") };
+    unsafe { std::env::remove_var("DXP4800_ZFS_BIN") };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn imported_pool_is_still_mounted_not_trusted() {
+    // Third-round item 4: an already-imported pool used to return Ok
+    // without mounting. Now mount -a runs even when the import is
+    // skipped — and must not attempt a redundant import.
+    let dir = std::env::temp_dir().join(format!("alpha161-poolimp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let zp = write_fake_zpool(&dir, "tank\n", 0);
+    let zf = write_fake_zfs(&dir, 0);
+    unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
+    unsafe { std::env::set_var("DXP4800_ZPOOL_BIN", &zp) };
+    unsafe { std::env::set_var("DXP4800_ZFS_BIN", &zf) };
+
+    dxp4800_site::datasets::ensure_pool_imported_and_mounted("tank")
+        .expect("imported pool must still be mounted");
+    let log = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+    assert!(
+        !log.contains("fake-import"),
+        "must not re-import an imported pool, got {log}"
+    );
+    assert!(
+        log.contains("fake-zfs mount -a"),
+        "must mount even when already imported, got {log}"
+    );
+
+    unsafe { std::env::remove_var("DXP4800_ZPOOL_BIN") };
+    unsafe { std::env::remove_var("DXP4800_ZFS_BIN") };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mount_failure_is_loud_even_when_imported() {
+    let dir = std::env::temp_dir().join(format!("alpha161-mntfail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let zp = write_fake_zpool(&dir, "tank\n", 0);
+    let zf = write_fake_zfs(&dir, 1);
+    unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
+    unsafe { std::env::set_var("DXP4800_ZPOOL_BIN", &zp) };
+    unsafe { std::env::set_var("DXP4800_ZFS_BIN", &zf) };
+
+    let err = dxp4800_site::datasets::ensure_pool_imported_and_mounted("tank")
+        .expect_err("failed mount must be loud");
+    assert!(err.contains("tank"), "must name the pool, got {err}");
+    assert!(err.contains("mount"), "must say mount, got {err}");
 
     unsafe { std::env::remove_var("DXP4800_ZPOOL_BIN") };
     unsafe { std::env::remove_var("DXP4800_ZFS_BIN") };
@@ -264,7 +319,7 @@ fn import_failure_is_loud_and_names_the_pool() {
     unsafe { std::env::set_var("DXP4800_ZPOOL_BIN", &zp) };
     unsafe { std::env::set_var("DXP4800_ZFS_BIN", &zf) };
 
-    let err = dxp4800_site::datasets::ensure_pool_imported("tank")
+    let err = dxp4800_site::datasets::ensure_pool_imported_and_mounted("tank")
         .expect_err("failed import must be loud");
     assert!(err.contains("tank"), "must name the pool, got {err}");
     assert!(err.contains("import"), "must say import, got {err}");

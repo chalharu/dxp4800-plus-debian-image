@@ -576,6 +576,23 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
             ));
             return 1;
         }
+        // Third-round item 1: a held list from a PREVIOUS run must never be
+        // trusted. The boot gate holds autoreboot while holds are pending,
+        // so a stale held>0 (e.g. validation fails before the datasets
+        // phase runs) would wrongly suppress fallback. Clear it here —
+        // read-only dry-run never touches state. The datasets phase
+        // rewrites the file when it runs (including held:0); the
+        // no-file path removes it again, so the end state is unchanged.
+        let held_path = paths.state_dir.join("datasets-held.json");
+        if held_path.exists()
+            && let Err(e) = std::fs::remove_file(&held_path)
+        {
+            err(&format!(
+                "cannot clear stale datasets-held state {}: {e}",
+                held_path.display()
+            ));
+            return 1;
+        }
     }
     converge(&paths, config, dry_run, &mut receipt, &stamp)
 }
@@ -1191,13 +1208,22 @@ fn converge(
         );
         // Quarantine this declaration generation so fetch never re-stages
         // the same rejected snapshot until the declaration changes.
-        // Skipped for a stale declaration after a fetch failure: the
-        // declaration is not invalid, the new one simply could not land
-        // (quarantining it would punish the victim, not the cause).
-        let stale_fetch_failure = fetch_failed
-            && schema_errors
-                .iter()
-                .any(|e| e.contains("boot-time fetch failed"));
+        // Skipped ONLY when the stale refusal is the whole story after a
+        // fetch failure: the declaration is not invalid, the new one
+        // simply could not land (quarantining it would punish the victim,
+        // not the cause). The scope is structural, not optional: a
+        // downgrade short-circuits full validation above, so reaching
+        // this branch with a downgrade means schema_errors holds exactly
+        // the single stale message — any other invalidity fails through
+        // the normal validation path and quarantines as usual, fetch
+        // failure or not. The predicate below pins that invariant against
+        // future refactors that might append more errors here.
+        let stale_only = !schema_errors.is_empty()
+            && schema_errors.iter().all(|e| {
+                e.starts_with("base_image.release ")
+                    && e.contains(" is older than the running release ")
+            });
+        let stale_fetch_failure = fetch_failed && stale_only;
         if !raw_sha_for_quarantine.is_empty() && !stale_fetch_failure {
             quarantine_declaration(
                 paths,

@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 # QEMU acceptance cell for the alpha.16.1 declaration transition
-# (second-round items 1-3).
+# (second-round items 1-3, third-round items 1/4).
+#
+# Production gate config throughout: the gate runs its baked defaults
+# (AUTO_REBOOT=1, 60s grace). Nothing is injected to dodge the reboot
+# behavior under test — the only manual stop is the documented operator
+# triage step on the stale first boot (see docs/alpha16.1.md), and the
+# adoption-hold boots prove the gate holds itself with no hands at all.
 #
 # Proves, with no operator in the loop:
 #   A. fetch-failure terminal: a new Base booting on a stale declaration
 #      while fetch fails ends degraded NAMING the fetch failure (not a
 #      silent success, not a bare downgrade), writes no quarantine for the
 #      stale declaration, and does not bless the slot.
-#   B. transition + pool import + adoption + convergence: after the new
-#      declaration lands (standing in for the fetch transport, which is
-#      proven separately by stub-server Rust tests) and the documented
-#      adoption approval is placed, a reboot reaches import -> adoption ->
-#      success -> boot-gate OK with no manual step.
+#   B. transition + pool import + adoption-hold + convergence: after the
+#      new declaration lands (standing in for the fetch transport, which
+#      is proven separately by stub-server Rust tests), the boot-time
+#      converge holds for adoption approval — and the BOOT GATE holds the
+#      machine up for the operator instead of burning tries and falling
+#      back. Approval placed, in-place converge succeeds, a reboot then
+#      reaches import -> adoption -> success -> boot-gate OK.
 #
 # Honest test-design boundaries (not hidden):
 # - The fetch TRANSPORT (GitHub tarball landing the new declaration) is
@@ -19,18 +27,27 @@
 #   declaration via SSH exactly as a landed fetch would. Fetch parsing,
 #   bootstrap staging, and quarantine rules are proven by Rust stub-server
 #   tests; the fetch-BEFORE-converge boot ordering is enforced by the unit
-#   file (static check) and proven live here by journal order on boot 2.
+#   file (static check) and proven live here by journal order on boot 3.
 # - ZFS datasets are introduced in-guest (the OLD declaration carries no
 #   datasets_ref, so the pre-boot host converge stays identical to the
 #   proven 9a shape). Every dataset operation in the guest is real zfs/zpool.
-# - AUTO_REBOOT=0 holds the degraded boot-1 for inspection instead of
-#   burning counted tries; fallback-on-failure itself stays covered by 9b.
+# - The OLD declaration is synthetic in shape (v0.0.0, no datasets_ref,
+#   empty apps), not a byte copy of the real alpha.15.6 cache: the shape
+#   the transition mechanism depends on is "older release + valid +
+#   fetch failed", and the OLD cache could not be booted in this harness
+#   anyway (its fetch binary is the old one — the new-Base-first design
+#   exists precisely because the old code cannot be fixed retroactively).
+#   Real 15.6-shaped caches stay covered by the real-machine acceptance
+#   read-backs in docs/alpha16.1.md. Fallback-on-failure itself stays
+#   covered by 9b.
 #
 # Fails before the fix (each phase has an independent fail-before signal):
 # - Phase A: old converge names only the downgrade (no fetch wording) and
 #   quarantines the stale declaration.
 # - Phase B: old binary has no --print-adoption-plan; old converge never
-#   imports the pool (datasets fail "no such pool", no success).
+#   imports the pool (datasets fail "no such pool", no success); without
+#   the gate hold, boot 2 autoreboots on the adoption-hold FAIL and the
+#   stability asserts fail (tries burn toward fallback).
 #
 # Usage: qemu-forward-compat-test.sh --tar out/dxp4800-host_*.tar.gz
 #        [--sha256 <file|hex>] [--timeout 1500] [--ssh-port 2223]
@@ -42,7 +59,7 @@ FAIL_MARKER="DXP4800_BOOT_COMPLETE_FAIL"
 EARLY_APPLIED="dxp4800-early-config: applied generation"
 POLL=5
 
-TAR=""; SHA256=""; TIMEOUT=1500; SSHPORT=2223
+TAR=""; SHA256=""; TIMEOUT=1800; SSHPORT=2223
 SSHPORT2=2224  # guest debug sshd (test-gitops-debug.sh backgrounds sshd -d)
 
 while [[ $# -gt 0 ]]; do
@@ -230,12 +247,10 @@ FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
 "${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
 printf 'gitopsadmin:!:20000:0:99999:7:::\n' \
     | "${SUDO[@]}" tee -a "${WORK}/mnt/@slot-a/etc/shadow" >/dev/null
-# Hold the degraded boot-1 for inspection instead of burning counted tries
-# (fallback-on-failure itself stays covered by 9b; AUTO_REBOOT=0 is a
-# documented gate knob, not a harness cheat).
-"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/dxp4800"
-printf 'AUTO_REBOOT=0\n' \
-    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/dxp4800/boot-gate.conf" >/dev/null
+# No boot-gate.conf intrusion: the gate under test runs its baked defaults
+# (AUTO_REBOOT=1). The degraded boot-1 is held by the documented operator
+# triage step (stop the pending reboot inside the grace period); the
+# adoption-hold boots below prove the gate holds itself.
 # Test-only introspection probe (writable copy; never shipped).
 "${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/usr/local/sbin"
 "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh" >/dev/null <<'SCRIPT'
@@ -384,6 +399,15 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 "${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/site.yaml" "${PPERSIST}/user-persist/admin.pub"
 "${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/secrets/notify.sops.yaml"
 
+# The host is not the appliance: image timers (dxp4800-led.timer and
+# friends) do not exist on the CI host, so unit activation is stubbed
+# (9a pattern — always exit 0, logged for inspection). Generation
+# building is proven here; activation is proven in-guest on all boots.
+mkdir -p "${WORK}/stubs"
+printf '#!/usr/bin/env bash\necho "systemctl $@" >> "%s/host-systemctl.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/systemctl"
+chmod +x "${WORK}/stubs/systemctl"
+: > "${WORK}/host-systemctl.log"
+
 # --- 5. host-side converge (proves the OLD generation boots correctly) --------
 echo "==> host converge into the seeded OLD persist"
 CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
@@ -397,6 +421,7 @@ DXP4800_IMAGE_VERSION_FILE="${PPERSIST}/${VERSION_FILE_BASENAME}" \
 DXP4800_UPDATE_SH="${REPO_ROOT}/updater/update.sh" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
 DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
+DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
 "${CONVERGE_BIN}" \
     --config "${PPERSIST}/user-persist/site.yaml" \
@@ -468,11 +493,25 @@ grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
     || { echo "FAIL: Phase A — early-config never applied the OLD generation" >&2; exit 1; }
 echo "PASS: Phase A — early-config applied the OLD generation"
 # The gate must have failed on the stale declaration: FAIL marker present,
-# OK marker absent (AUTO_REBOOT=0 holds the boot for inspection).
+# OK marker absent. The gate scheduled an autoreboot (production default);
+# the documented operator triage step stops it inside the grace period so
+# Phase A/B asserts run on a stable machine. A missed stop shows up as a
+# changed boot id below and aborts the cell instead of burning tries.
 wait_fail_count 1 600 || exit 1
 [[ "$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq 0 ]] \
     || { echo "FAIL: Phase A — degraded boot was blessed (OK without convergence)" >&2; exit 1; }
 echo "PASS: Phase A — gate failed the stale boot, slot not blessed"
+BOOT1_ID="$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)"
+[[ -n "${BOOT1_ID}" ]] || { echo "FAIL: Phase A — cannot read boot id (triage baseline)" >&2; exit 1; }
+for _ in 1 2 3; do
+    ssh_root "systemctl stop dxp4800-autoreboot" >/dev/null 2>&1 || true
+    sleep 3
+    ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 && continue
+    break
+done
+ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 \
+    && { echo "FAIL: Phase A — pending autoreboot would not stop (triage failed)" >&2; exit 1; }
+echo "PASS: Phase A — operator triage stopped the pending autoreboot"
 # Fetch must have failed loudly at boot (no key in this cell).
 ssh_root "systemctl is-failed dxp4800-site-fetch.service" >/dev/null \
     || { echo "FAIL: Phase A — boot-time fetch did not fail (cell premise broken)" >&2; exit 1; }
@@ -638,23 +677,121 @@ fi
 grep -q approve_destructive /tmp/fwd-template.json \
     || { echo "FAIL: Phase B — adoption template lost the destructive double key" >&2; exit 1; }
 echo "PASS: Phase B — batch adoption template covers every held dataset with the double key"
+# The triage stop must have held across all of Phase A/B so far: any
+# missed autoreboot would have rebooted the machine during the asserts
+# above (grace is 60s) and burned a counted try.
+[[ "$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)" == "${BOOT1_ID}" ]] \
+    || { echo "FAIL: Phase B — boot id changed before the scripted reboot (autoreboot escaped triage; aborting to preserve tries)" >&2; exit 1; }
+echo "PASS: Phase B — no unscripted reboot (triage held, tries preserved)"
+# The approval is deliberately NOT placed yet: boot 2 must meet the
+# adoption hold at the BOOT GATE with the production default AUTO_REBOOT.
+ssh_root "zpool export tank && echo EXPORTED" \
+    || { echo "FAIL: Phase B — cannot export pool" >&2; exit 1; }
+echo "PASS: Phase B — pool exported (boot 2 must import)"
+ssh_root "reboot" >/dev/null 2>&1 || true
+
+# ============ BOOT 2 (gate holds the adoption window open) ===================
+echo "==> Boot 2: gate meets the adoption hold with default AUTO_REBOOT and holds (no reboot, no fallback)"
+wait_fail_count 2 "${TIMEOUT}" || exit 1
+[[ "$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq 0 ]] \
+    || { echo "FAIL: Boot 2 — held boot was blessed (OK without approval)" >&2; exit 1; }
+grep -qF "adoption approval pending" "${SERIAL_LOG}" \
+    || { echo "FAIL: Boot 2 — gate did not name the adoption hold (bare degraded?)" >&2; exit 1; }
+echo "PASS: Boot 2 — gate failed LOUD on the adoption hold (no bless)"
+# No hands: the gate must NOT have scheduled a reboot — the hold flag does
+# the work, not a manual stop. Then the machine must sit stable past the
+# 60s grace: same boot id before and after the wait proves no autoreboot.
+ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 \
+    && { echo "FAIL: Boot 2 — autoreboot scheduled on an adoption hold (tries would burn)" >&2; exit 1; }
+echo "PASS: Boot 2 — no autoreboot scheduled (gate holds itself)"
+BOOT2_ID="$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)"
+[[ -n "${BOOT2_ID}" && "${BOOT2_ID}" != "${BOOT1_ID}" ]] \
+    || { echo "FAIL: Boot 2 — boot id missing or unchanged (no reboot happened?)" >&2; exit 1; }
+sleep 75
+[[ "$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)" == "${BOOT2_ID}" ]] \
+    || { echo "FAIL: Boot 2 — machine rebooted during the hold window (gate did not hold)" >&2; exit 1; }
+echo "PASS: Boot 2 — hold window stable past the reboot grace (no fallback)"
+wait_ssh_admin 600 || exit 1
+# The hold state must still be exactly what the operator reviews.
+ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held-boot2.log 2>/dev/null || true
+if grep -q tank/share /tmp/fwd-held-boot2.log && grep -q tank/timemachine /tmp/fwd-held-boot2.log; then
+    echo "PASS: Boot 2 — holds intact across the reboot (operator review state)"
+else
+    echo "FAIL: Boot 2 — holds lost across the reboot" >&2
+    exit 1
+fi
+# Third-round item 4: an imported-but-UNMOUNTED pool must be remounted by
+# converge, never trusted from `zpool list`. Unmount everything, re-run
+# converge in place (still held — approval is still missing), and read
+# the mounts back.
+receipt_names > /tmp/fwd-receipts-preunmount.log || true
+ssh_root "zfs umount -a && echo UNMOUNTED" \
+    || { echo "FAIL: Boot 2 — cannot unmount for the remount cell" >&2; exit 1; }
+ssh_root "findmnt -n -o SOURCE /mnt/tank/share" >/dev/null 2>&1 \
+    && { echo "FAIL: Boot 2 — unmount did not take (remount cell premise broken)" >&2; exit 1; }
+echo "PASS: Boot 2 — datasets unmounted (imported-but-unmounted shape)"
+ssh_root "systemctl start dxp4800-site-converge.service" >/dev/null 2>&1 \
+    || { echo "FAIL: Boot 2 — cannot re-run converge for the remount cell" >&2; exit 1; }
+UMOUNT_BY=$((SECONDS + 300))
+while true; do
+    receipt_names > /tmp/fwd-receipts-remount.log || true
+    if grep -vxFf /tmp/fwd-receipts-preunmount.log /tmp/fwd-receipts-remount.log | grep -q .; then break; fi
+    (( SECONDS >= UMOUNT_BY )) && { echo "FAIL: Boot 2 — re-run converge produced no receipt" >&2; exit 1; }
+    sleep "${POLL}"
+done
+ssh_root "findmnt -n -o SOURCE /mnt/tank/share; findmnt -n -o SOURCE /mnt/tank/timemachine" > /tmp/fwd-mnt-remount.log 2>/dev/null || true
+if grep -qx tank/share /tmp/fwd-mnt-remount.log && grep -qx tank/timemachine /tmp/fwd-mnt-remount.log; then
+    echo "PASS: Boot 2 — imported pool remounted by converge (read back, not trusted)"
+else
+    echo "FAIL: Boot 2 — imported-but-unmounted pool stayed unmounted" >&2
+    exit 1
+fi
+# Documented batch adoption, now on the held boot: stage the reviewed
+# template (generated on boot 1) as the approval, re-run converge
+# in place, and prove success WITHOUT rebooting.
 scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null /tmp/fwd-template.json \
     "gitopsadmin@127.0.0.1:/tmp/adoption-template.json" >/dev/null 2>&1 \
-    || { echo "FAIL: Phase B — cannot stage the reviewed approval" >&2; exit 1; }
-ssh_root "sudo install -m 0600 /tmp/adoption-template.json /persist/dxp4800-converge/datasets-approval.json && zpool export tank && echo EXPORTED" \
-    || { echo "FAIL: Phase B — cannot place approval / export pool" >&2; exit 1; }
-echo "PASS: Phase B — approval placed, pool exported (boot 2 must import)"
-receipt_names > /tmp/fwd-receipts-preboot2.log || true
-FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+    || { echo "FAIL: Boot 2 — cannot stage the reviewed approval" >&2; exit 1; }
+receipt_names > /tmp/fwd-receipts-preapproval.log || true
+ssh_root "sudo install -m 0600 /tmp/adoption-template.json /persist/dxp4800-converge/datasets-approval.json && systemctl start dxp4800-site-converge.service && echo PLACED" \
+    || { echo "FAIL: Boot 2 — cannot place approval / re-run converge" >&2; exit 1; }
+APPROVE_BY=$((SECONDS + 300))
+while true; do
+    receipt_names > /tmp/fwd-receipts-approve.log || true
+    if grep -vxFf /tmp/fwd-receipts-preapproval.log /tmp/fwd-receipts-approve.log | grep -q .; then break; fi
+    (( SECONDS >= APPROVE_BY )) && { echo "FAIL: Boot 2 — approval converge produced no receipt" >&2; exit 1; }
+    sleep "${POLL}"
+done
+ssh_root "findmnt -n -o SOURCE /mnt/tank/share; findmnt -n -o SOURCE /mnt/tank/timemachine" > /tmp/fwd-mnt-approve.log 2>/dev/null || true
+if grep -qx tank/share /tmp/fwd-mnt-approve.log && grep -qx tank/timemachine /tmp/fwd-mnt-approve.log; then
+    echo "PASS: Boot 2 — declared datasets mounted with declared source"
+else
+    echo "FAIL: Boot 2 — declared mountpoints not live after approval" >&2
+    exit 1
+fi
+ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1" \
+    || { echo "FAIL: Boot 2 — adoption provenance not set" >&2; exit 1; }
+echo "PASS: Boot 2 — batch adoption applied in place (provenance set, double key consumed)"
+ssh_root "test ! -f /persist/dxp4800-converge/datasets-approval.json" \
+    || { echo "FAIL: Boot 2 — one-shot approval not consumed" >&2; exit 1; }
+ssh_root "test ! -f /persist/dxp4800-converge/last-converge-degraded.json" \
+    || { echo "FAIL: Boot 2 — degraded marker left behind after approval" >&2; exit 1; }
+echo "PASS: Boot 2 — approval consumed, degraded marker cleared (in-place heal)"
+# Reboot into the healed declaration: the pool is exported so boot 3 must
+# import it unattended, and the gate must bless.
+ssh_root "zpool export tank && echo EXPORTED" \
+    || { echo "FAIL: Boot 2 — cannot export pool before the final reboot" >&2; exit 1; }
+receipt_names > /tmp/fwd-receipts-preboot3.log || true
+FAIL_BEFORE3="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
 
-# ============ BOOT 2 (unattended import + adoption + convergence) =============
-echo "==> Boot 2: unattended pool import, adoption, convergence, gate OK"
+# ============ BOOT 3 (unattended import + adoption + convergence) =============
+echo "==> Boot 3: unattended pool import, adoption, convergence, gate OK"
 wait_boot_count 1 "${TIMEOUT}" || exit 1
-[[ "$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq "${FAIL_BEFORE}" ]] \
-    || { echo "FAIL: Boot 2 — gate failed after the transition (fallback, not heal)" >&2; exit 1; }
-echo "PASS: Boot 2 — gate OK, no new FAIL (blessed, not fallen back)"
+[[ "$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq "${FAIL_BEFORE3}" ]] \
+    || { echo "FAIL: Boot 3 — gate failed after the transition (fallback, not heal)" >&2; exit 1; }
+echo "PASS: Boot 3 — gate OK, no new FAIL (blessed, not fallen back)"
 wait_ssh_admin 600 || exit 1
 # Fetch ran before converge on this boot too (the ordering the transition
 # depends on): journal start order is deterministic via After=.
@@ -662,50 +799,50 @@ ssh_root "journalctl -b -o short-monotonic --no-pager -u dxp4800-site-fetch.serv
 FETCH_FIRST="$(grep -m1 -n 'Starting dxp4800-site-fetch' /tmp/fwd-order.log | cut -d: -f1 || true)"
 CONV_FIRST="$(grep -m1 -n 'Starting dxp4800-site-converge' /tmp/fwd-order.log | cut -d: -f1 || true)"
 [[ -n "${FETCH_FIRST}" && -n "${CONV_FIRST}" && "${FETCH_FIRST}" -lt "${CONV_FIRST}" ]] \
-    || { echo "FAIL: Boot 2 — fetch did not run before converge (ordering broken)" >&2; exit 1; }
-echo "PASS: Boot 2 — fetch ran before converge (transition ordering holds)"
+    || { echo "FAIL: Boot 3 — fetch did not run before converge (ordering broken)" >&2; exit 1; }
+echo "PASS: Boot 3 — fetch ran before converge (transition ordering holds)"
 # Pool imported with mounts live, provenance set, holds cleared — by the
 # boot-time converge, with no hands on the machine since the reboot.
 ssh_root "zpool list -H -o name" > /tmp/fwd-pool2.log 2>/dev/null || true
 grep -qx tank /tmp/fwd-pool2.log \
-    || { echo "FAIL: Boot 2 — pool tank not imported (manual import needed?)" >&2; exit 1; }
-echo "PASS: Boot 2 — pool tank imported unattended"
+    || { echo "FAIL: Boot 3 — pool tank not imported (manual import needed?)" >&2; exit 1; }
+echo "PASS: Boot 3 — pool tank imported unattended"
 ssh_root "findmnt -n -o SOURCE /mnt/tank/share; findmnt -n -o SOURCE /mnt/tank/timemachine" > /tmp/fwd-mnt.log 2>/dev/null || true
 if grep -qx tank/share /tmp/fwd-mnt.log && grep -qx tank/timemachine /tmp/fwd-mnt.log; then
-    echo "PASS: Boot 2 — declared datasets mounted with declared source"
+    echo "PASS: Boot 3 — declared datasets mounted with declared source"
 else
-    echo "FAIL: Boot 2 — declared mountpoints not live" >&2
+    echo "FAIL: Boot 3 — declared mountpoints not live" >&2
     exit 1
 fi
 ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1" \
-    || { echo "FAIL: Boot 2 — adoption provenance not set" >&2; exit 1; }
-echo "PASS: Boot 2 — batch adoption applied (provenance set, double key consumed)"
+    || { echo "FAIL: Boot 3 — adoption provenance not set" >&2; exit 1; }
+echo "PASS: Boot 3 — batch adoption applied (provenance set, double key consumed)"
 ssh_root "test ! -f /persist/dxp4800-converge/datasets-approval.json" \
-    || { echo "FAIL: Boot 2 — one-shot approval not consumed" >&2; exit 1; }
+    || { echo "FAIL: Boot 3 — one-shot approval not consumed" >&2; exit 1; }
 ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held2.log 2>/dev/null || true
 grep -qE '"held": 0' /tmp/fwd-held2.log \
-    || { echo "FAIL: Boot 2 — datasets still held after adoption" >&2; exit 1; }
-echo "PASS: Boot 2 — nothing held (adoption complete)"
+    || { echo "FAIL: Boot 3 — datasets still held after adoption" >&2; exit 1; }
+echo "PASS: Boot 3 — nothing held (adoption complete)"
 ssh_root "test ! -f /persist/dxp4800-converge/last-converge-degraded.json" \
-    || { echo "FAIL: Boot 2 — degraded marker left behind" >&2; exit 1; }
-echo "PASS: Boot 2 — no degraded marker (converge success)"
+    || { echo "FAIL: Boot 3 — degraded marker left behind" >&2; exit 1; }
+echo "PASS: Boot 3 — no degraded marker (converge success)"
 # A NEW mutating success receipt beyond the pre-boot-2 baseline proves the
 # boot-time run converged (not a leftover from an earlier run).
 receipt_names > /tmp/fwd-receipts-boot2.log || true
 grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot2.log > /tmp/fwd-boot2-success.log || true
-grep -vxFf /tmp/fwd-receipts-preboot2.log /tmp/fwd-boot2-success.log > /tmp/fwd-boot2-new.log || true
-if ! grep -q . /tmp/fwd-boot2-new.log; then
-    echo "FAIL: Boot 2 — no NEW success receipt from the boot-time run" >&2
+grep -vxFf /tmp/fwd-receipts-preboot3.log /tmp/fwd-boot3-success.log > /tmp/fwd-boot3-new.log || true
+if ! grep -q . /tmp/fwd-boot3-new.log; then
+    echo "FAIL: Boot 3 — no NEW success receipt from the boot-time run" >&2
     exit 1
 fi
-echo "PASS: Boot 2 — NEW success receipt from the unattended run"
+echo "PASS: Boot 3 — NEW success receipt from the unattended run"
 # Blessed on a counted slot: no +tries UKI left for slot-a.
 ssh_root "ls /efi/EFI/Linux/ | grep -E 'slot-a\\+' " > /tmp/fwd-esp.log 2>/dev/null || true
 if [[ -s /tmp/fwd-esp.log ]]; then
-    echo "FAIL: Boot 2 — counted slot-a UKI still unblessed" >&2
+    echo "FAIL: Boot 3 — counted slot-a UKI still unblessed" >&2
     exit 1
 fi
-echo "PASS: Boot 2 — slot blessed (counter cleared)"
+echo "PASS: Boot 3 — slot blessed (counter cleared)"
 
 echo ""
 echo "ALL FORWARD-COMPAT SCENARIOS PASSED (fetch terminal + transition + import + adoption)"

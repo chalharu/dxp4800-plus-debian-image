@@ -1250,6 +1250,40 @@ else
     else
         ok "autoreboot with grace exits 1 (PID1 reboots via FailureAction)"
     fi
+    # Adoption hold (third-round item 1): a degraded converge whose datasets
+    # are held for approval fails the gate WITHOUT scheduling a reboot, and
+    # plants the per-boot flag the autoreboot unit's ConditionPathExists
+    # honors. /run/dxp4800 is pre-created writable (same privilege as the
+    # /etc shadow above); the gate itself runs unprivileged, as in CI.
+    HOLD_PERSIST="$(mktemp -d)"
+    mkdir -p "${HOLD_PERSIST}/dxp4800-converge"
+    printf '{"reason":"adoption holds"}\n' > "${HOLD_PERSIST}/dxp4800-converge/last-converge-degraded.json"
+    printf '{"datasets":["tank/share"],"held":1}\n' > "${HOLD_PERSIST}/dxp4800-converge/datasets-held.json"
+    "${SUDO_G[@]}" mkdir -p /run/dxp4800
+    "${SUDO_G[@]}" chown "$(id -u)" /run/dxp4800
+    rm -f /run/dxp4800/no-autoreboot
+    if PATH="${GATE_TDIR}/bin:${PATH}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${HOLD_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        bad "gate run with adoption holds succeeded (expected fail, exit 1)"
+    else
+        ok "gate run with adoption holds fails (exit 1, no bless)"
+    fi
+    if [[ -f /run/dxp4800/no-autoreboot ]]; then
+        ok "adoption hold plants the per-boot no-autoreboot flag"
+    else
+        bad "adoption hold did not plant the per-boot no-autoreboot flag"
+    fi
+    rm -f /run/dxp4800/no-autoreboot
+    "${SUDO_G[@]}" rmdir /run/dxp4800 2>/dev/null || true
+    if python3 -c "import json; r=[json.loads(l) for l in open('${HOLD_PERSIST}/dxp4800-boot-gate.jsonl')][-1]; assert r['result']=='fail' and not r['auto_reboot_scheduled'], r" 2>/dev/null; then
+        ok "adoption-hold failure record schedules no reboot"
+    else
+        bad "adoption-hold failure record schedules a reboot (tries would burn)"
+    fi
+    rm -rf "${HOLD_PERSIST}"
     "${SUDO_G[@]}" rm -rf /etc/dxp4800/zfs-pools.conf /etc/dxp4800/boot-gate.conf
     trap - EXIT
     rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
@@ -4160,12 +4194,40 @@ check_grep rust/dxp4800-site/src/schema.rs 'HEALTHCHECKS_PLACEHOLDER' "deprecate
 check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_ref' "healthchecks_ref sops reference is a known top-level key"
 check_grep rust/dxp4800-site/src/generate.rs 'HEALTHCHECKS_URL=' "dead-man URL resolves from the sops envelope only"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'After=.*dxp4800-site-fetch.service' "boot-time converge runs after fetch (no stale-declaration downgrade window)"
-check_grep rust/dxp4800-site/src/datasets.rs 'ensure_pool_imported' "converge imports the declared pool before planning (unattended boot)"
+check_grep rust/dxp4800-site/src/datasets.rs 'ensure_pool_imported_and_mounted' "converge imports the declared pool before planning (unattended boot)"
 check_grep rust/dxp4800-site/src/bin/site_converge.rs 'print-adoption-plan' "batch adoption template CLI exists (double key preserved)"
 check_grep docs/alpha16.1.md 'approve_destructive' "adoption procedure documents the digest-bound double key"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'tmp.XXXXXX' "heimdal trust bundle stages via unpredictable mktemp (no predictable tmp symlink target)"
+check_grep tools/tool-images/dxp4800-samba.sh 'tmp.XXXXXX' "samba trust bundle stages via unpredictable mktemp (no predictable tmp symlink target)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 'site-fetch-failed' "fetch records its per-boot failure marker (no silent fetch failure)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no-autoreboot' "gate holds autoreboot while adoption approval is pending (per-boot flag)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'ConditionPathExists=!/run/dxp4800/no-autoreboot' "autoreboot unit honors the adoption-hold flag"
 check_grep rust/dxp4800-site/src/converge.rs 'stale_base_error' "stale declaration names the failed fetch (downgrade refusal kept)"
 check_grep rust/dxp4800-site/src/converge.rs 'not quarantined' "stale declaration is kept, not quarantined, after fetch failure"
+echo "== fetch marker-write failure is loud (third-round item 3) =="
+# A marker that cannot be recorded must fail the wrapper loudly: converge
+# would otherwise misread a failed fetch as clean (classic downgrade
+# wording + quarantine). An unwritable RUN_DIR is simulated with a FILE
+# (mkdir fails even for root, unlike chmod on a dir). Both arms — fetch
+# failed AND fetch succeeded — must exit nonzero with a named error.
+FETCH_CELL="$(mktemp -d)"
+printf '#!/bin/sh\nexit 3\n' > "${FETCH_CELL}/fetch-fail"
+printf '#!/bin/sh\nexit 0\n' > "${FETCH_CELL}/fetch-ok"
+chmod +x "${FETCH_CELL}/fetch-fail" "${FETCH_CELL}/fetch-ok"
+touch "${FETCH_CELL}/rundir-file"
+FETCH_FAIL_OUT="$(DXP4800_RUN_DIR="${FETCH_CELL}/rundir-file" DXP4800_SITE_FETCH_BIN="${FETCH_CELL}/fetch-fail" builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 2>&1)" && FETCH_FAIL_RC=0 || FETCH_FAIL_RC=$?
+if [[ "${FETCH_FAIL_RC}" -ne 0 ]] && grep -q "cannot be recorded" <<< "${FETCH_FAIL_OUT}"; then
+    ok "fetch wrapper fails loud when the failure marker cannot be written"
+else
+    bad "fetch wrapper fails loud when the failure marker cannot be written (rc=${FETCH_FAIL_RC})"
+fi
+FETCH_OK_OUT="$(DXP4800_RUN_DIR="${FETCH_CELL}/rundir-file" DXP4800_SITE_FETCH_BIN="${FETCH_CELL}/fetch-ok" builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 2>&1)" && FETCH_OK_RC=0 || FETCH_OK_RC=$?
+if [[ "${FETCH_OK_RC}" -ne 0 ]] && grep -q "cannot record the fetch outcome" <<< "${FETCH_OK_OUT}"; then
+    ok "fetch wrapper fails loud when the marker dir is not writable on success"
+else
+    bad "fetch wrapper fails loud when the marker dir is not writable on success (rc=${FETCH_OK_RC})"
+fi
+rm -rf "${FETCH_CELL}"
 check_grep tests/qemu-forward-compat-test.sh 'ALL FORWARD-COMPAT SCENARIOS PASSED' "forward-compat QEMU cell exists (fetch terminal + transition + import + adoption)"
 check_grep .github/workflows/ci.yml 'qemu-forward-compat' "forward-compat QEMU cell is a required CI gate"
 check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"

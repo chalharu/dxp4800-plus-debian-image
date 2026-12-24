@@ -10339,6 +10339,46 @@ fn stale_declaration_after_fetch_failure_names_fetch_and_skips_quarantine() {
     }
 }
 
+// Third-round item 3: the quarantine skip is structurally scoped. A
+// downgrade short-circuits full validation, so even a stale declaration
+// that is ALSO invalid (unknown key here) surfaces only the stale
+// refusal and never quarantines while the fetch failure stands. This
+// pins the documented invariant the stale_only predicate guards.
+#[test]
+fn stale_skip_covers_only_the_stale_refusal_not_other_invalidity() {
+    let fx = Fixture::new();
+    let marker = fx.run.join("dxp4800/site-fetch-failed");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "rc=1\n").unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["future_top_key"] = json!({"n": 1});
+    let (rc, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(rc, 0, "must refuse: {combined}");
+    assert!(
+        combined.contains("boot-time fetch failed"),
+        "must name the fetch failure: {combined}"
+    );
+    assert!(
+        !combined.contains("future_top_key"),
+        "downgrade short-circuits validation, no second error: {combined}"
+    );
+    let crushed: Vec<_> = std::fs::read_dir(&fx.state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("quarantine-decl-")
+        })
+        .collect();
+    assert!(
+        crushed.is_empty(),
+        "stale refusal alone never quarantines while fetch failed: {combined}"
+    );
+}
+
 fn collect_contract_files(fx: &Fixture, cdirs: &[String], out: &Path) {
     std::fs::create_dir_all(out).unwrap();
     for d in cdirs {

@@ -616,11 +616,14 @@ pub fn parse_pool_name(text: &str) -> Option<String> {
     None
 }
 
-/// Alpha.16.1: import the declared pool when it is not yet imported and
-/// mount all datasets afterwards. Import failure is loud (degraded
-/// termination with a named pool, never silent success); a missing pool
-/// binary is a hard error.
-pub fn ensure_pool_imported(pool: &str) -> Result<(), String> {
+/// Alpha.16.1 item 2, third-round item 4: import the declared pool when it
+/// is not yet imported, then mount all datasets — ALWAYS, even when the
+/// pool was already imported. An imported-but-unmounted pool leaves every
+/// declared mountpoint a bare directory (the alpha.14 incident); the old
+/// early return trusted a bare `zpool list` hit. Import or mount failure
+/// is loud (degraded termination with a named pool, never silent
+/// success); a missing pool binary is a hard error.
+pub fn ensure_pool_imported_and_mounted(pool: &str) -> Result<(), String> {
     let zpool = zpool_bin();
     let zfs = zfs_bin();
     let (rc, stdout, stderr) = run_capture_checked(&zpool, &["list", "-H", "-o", "name"])?;
@@ -630,24 +633,23 @@ pub fn ensure_pool_imported(pool: &str) -> Result<(), String> {
             stderr.trim().chars().take(300).collect::<String>()
         ));
     }
-    if stdout.lines().any(|l| l.trim() == pool) {
-        return Ok(());
+    if !stdout.lines().any(|l| l.trim() == pool) {
+        let (rc, _out, stderr) =
+            run_capture_checked(&zpool, &["import", "-o", "cachefile=none", pool])?;
+        if rc != 0 {
+            return Err(format!(
+                "cannot import ZFS pool '{pool}' (rc={rc}): {} (datasets-apply would fail with no such pool; import manually with `zpool import {pool}`)",
+                stderr.trim().chars().take(300).collect::<String>()
+            ));
+        }
     }
-    let (rc, _out, stderr) =
-        run_capture_checked(&zpool, &["import", "-o", "cachefile=none", pool])?;
-    if rc != 0 {
-        return Err(format!(
-            "cannot import ZFS pool '{pool}' (rc={rc}): {} (datasets-apply would fail with no such pool; import manually with `zpool import {pool}`)",
-            stderr.trim().chars().take(300).collect::<String>()
-        ));
-    }
-    // Mount-after-import: an imported-but-unmounted pool leaves every
-    // declared mountpoint a bare directory (the alpha.14 incident). A
-    // failed mount pass is loud, never a silent unmounted success.
+    // Mount-after-import AND mount-when-already-imported: read-back by
+    // action, not by trust. A failed mount pass is loud, never a silent
+    // unmounted success.
     let (rc, _out, stderr) = run_capture_checked(&zfs, &["mount", "-a"])?;
     if rc != 0 {
         return Err(format!(
-            "pool '{pool}' imported but `zfs mount -a` failed (rc={rc}): {} (mounts unverified; refusing blind converge)",
+            "pool '{pool}' present but `zfs mount -a` failed (rc={rc}): {} (mounts unverified; refusing blind converge)",
             stderr.trim().chars().take(300).collect::<String>()
         ));
     }
@@ -978,7 +980,7 @@ pub fn converge_datasets(
     // here, before any plan/read, so an unattended boot reaches mounts and
     // convergence. Import failure is loud degraded, never silent success.
     if let Some(pool) = parse_pool_name(&text)
-        && let Err(e) = ensure_pool_imported(&pool)
+        && let Err(e) = ensure_pool_imported_and_mounted(&pool)
     {
         crate::converge::err(&e);
         crate::converge::note(receipt, &e);
