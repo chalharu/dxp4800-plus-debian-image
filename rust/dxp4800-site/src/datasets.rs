@@ -298,11 +298,16 @@ pub fn build_plan(
                 // string-matches `zfs get -p` ("1073741824"). An equal
                 // value is not a change at all (otherwise every managed
                 // zvol would hold destructively forever, and an approved
-                // adoption would never heal — alpha.16.2 tank/k8s); only
-                // real growth converges, shrinkage stays destructive
-                // (plus the in-use guard at apply).
+                // adoption would never heal — alpha.16.2 tank/k8s).
+                // Growth converges automatically (online-safe, never
+                // destructive); only shrinkage is destructive (plus the
+                // in-use shrink guard at apply).
                 match (parse_size_bytes(want), parse_size_bytes(&have)) {
                     (Some(w), Some(h)) if w == h => continue,
+                    (Some(w), Some(h)) if w > h => {
+                        changes.insert(k.clone(), want.clone());
+                        continue;
+                    }
                     _ => destructive = true,
                 }
             }

@@ -1,5 +1,7 @@
 use dxp4800_site::certmon::classify_failed_thresholds;
-use dxp4800_site::datasets::{Current, Desired, build_plan, parse_desired, pre_apply_guard};
+use dxp4800_site::datasets::{
+    Current, Desired, build_plan, parse_desired, parse_size_bytes, pre_apply_guard,
+};
 use dxp4800_site::entry::{
     EntrySpec, PortSpec, SwitchStep, container_ip, ctdb_lock_steps, ctdb_status_healthy,
     ctdb_status_lists_peer, ctdb_status_solo_healthy, ctdb_unhealthy_peer_ips, drain_overrun_steps,
@@ -321,13 +323,13 @@ fn zvol_adoption_sets_only_zvol_applicable_properties() {
             "planned zvol change carries filesystem-only property {k} (alpha.16.2)"
         );
     }
-    // Adoption needs the destructive double key (volsize rides along);
-    // applying it must pass only zvol-applicable `zfs set` arguments.
+    // Equal volsize is not a change, so this adoption is non-destructive:
+    // the single adopt key suffices, and applying it must pass only
+    // zvol-applicable `zfs set` arguments.
     let approval = json!({
         "declaration_sha": "sha",
         "plan_digest": plan.digest,
-        "adopt": ["tank/k8s"],
-        "approve_destructive": ["tank/k8s"]
+        "adopt": ["tank/k8s"]
     });
     let adopted = build_plan(&desired, &current, "sha", Some(&approval)).unwrap();
     let applied = adopted
@@ -367,6 +369,79 @@ fn zvol_adoption_sets_only_zvol_applicable_properties() {
         matches!(healed_item.action, Action::Noop),
         "matching managed zvol must converge quietly, not re-hold: {:?}",
         healed_item.action
+    );
+}
+
+#[test]
+fn volsize_growth_converges_automatically_shrinkage_holds() {
+    use dxp4800_site::datasets::Action;
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/k8s\n    type: zvol\n    volsize: 500G\n    snapshot: false\n",
+    )
+    .unwrap();
+    let managed = |volsize: &str| {
+        let mut current = BTreeMap::new();
+        current.insert(
+            "tank/k8s".to_string(),
+            Current {
+                exists: true,
+                guid: Some("guid-k8s".into()),
+                managed: Some("1".into()),
+                used: None,
+                volsize: parse_size_bytes(volsize),
+                quota: None,
+                kind: "zvol".into(),
+                props: BTreeMap::from([("volsize".into(), volsize.to_string())]),
+            },
+        );
+        current
+    };
+    // Growth (250G -> 500G) is a normal change: converges without approval.
+    let grown = build_plan(&desired, &managed("268435456000"), "sha", None).unwrap();
+    assert!(!grown.degraded());
+    let item = grown
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/k8s")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::SetProps) && !item.destructive,
+        "volsize growth must converge automatically, not hold: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    // Shrinkage (1T -> 500G) is destructive: held until the double key.
+    let shrunk = build_plan(&desired, &managed("1099511627776"), "sha", None).unwrap();
+    assert!(shrunk.degraded());
+    let item = shrunk
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/k8s")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Hold(_)) && item.destructive,
+        "volsize shrinkage must hold destructively: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    let approval = json!({
+        "declaration_sha": "sha",
+        "plan_digest": shrunk.digest,
+        "adopt": ["tank/k8s"],
+        "approve_destructive": ["tank/k8s"]
+    });
+    // A non-adoption destructive hold is released by the plan-digest
+    // approval alone (no adopt list needed for managed datasets).
+    let released = build_plan(&desired, &managed("1099511627776"), "sha", Some(&approval)).unwrap();
+    let item = released
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/k8s")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::SetProps),
+        "approved shrinkage must converge: {:?}",
+        item.action
     );
 }
 
