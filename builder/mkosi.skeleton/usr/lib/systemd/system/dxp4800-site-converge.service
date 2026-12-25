@@ -18,8 +18,12 @@ Documentation=file:/etc/dxp4800/README
 StartLimitIntervalSec=300
 StartLimitBurst=5
 OnFailure=dxp4800-converge-onfailure.service
-After=local-fs.target persist.mount network-online.target
-Wants=network-online.target
+# Alpha.16.1 item 1 (declaration transition): the boot-time converge must
+# observe the fetched declaration, not race it. Fetch runs first at boot so
+# a new Base boots into the new declaration (no stale-declaration downgrade
+# window); the steady-state path unit still re-fires on later writes.
+After=local-fs.target persist.mount network-online.target dxp4800-site-fetch.service
+Wants=network-online.target dxp4800-site-fetch.service
 
 [Service]
 Type=oneshot

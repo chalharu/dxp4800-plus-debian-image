@@ -526,7 +526,7 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
         gen_zram(data),
         gen_modprobe(data),
         gen_maint(data),
-        gen_deadman(data),
+        gen_deadman(data, user_persist),
         gen_entry(data),
         Ok(disc_files),
         gen_timers(data),
@@ -624,7 +624,7 @@ pub fn render_all(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
         gen_zram(data)?,
         gen_modprobe(data)?,
         gen_maint(data)?,
-        gen_deadman(data)?,
+        gen_deadman(data, user_persist)?,
         gen_entry(data)?,
         gen_discovery(data)?,
         gen_timers(data)?,
@@ -673,21 +673,67 @@ pub fn b64_stable_file_list(files: &GenFiles) -> String {
     )
 }
 
-pub fn gen_deadman(data: &Value) -> Result<GenFiles, String> {
+/// Alpha.16.1 dead-man resolution: the live URL comes only from the sops
+/// envelope named by `healthchecks_ref` (`HEALTHCHECKS_URL=` dotenv line).
+/// Plaintext `healthchecks_url` is abolished: the deprecated all-zero
+/// placeholder (and omission) means "heartbeat disabled" and renders no
+/// file, while any other plaintext value fails loudly. The URL value
+/// itself is never included in errors or logs (the validator only names
+/// the host shape, never the path carrying the ping UUID).
+pub fn gen_deadman(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
     let mut out = GenFiles::new();
-    let url = data
-        .get("healthchecks_url")
+    let ref_opt = data
+        .get("healthchecks_ref")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if url.is_empty() {
-        return Err(
-            "healthchecks_url: dead-man endpoint is required (non-empty https:// URL)".to_string(),
+    if !ref_opt.is_empty() {
+        if data
+            .get("healthchecks_url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != crate::schema::HEALTHCHECKS_PLACEHOLDER)
+        {
+            return Err(
+                "healthchecks: healthchecks_url and healthchecks_ref are mutually exclusive (remove the plaintext key)"
+                    .to_string(),
+            );
+        }
+        let sops_path = Path::new(user_persist).join(ref_opt);
+        let dotenv = sops_decrypt_to_dotenv(&sops_path, user_persist)?;
+        let url = dotenv
+            .lines()
+            .find_map(|l| {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    return None;
+                }
+                let raw = t.strip_prefix("HEALTHCHECKS_URL=")?.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw)
+                }
+            })
+            .ok_or_else(|| {
+                "healthchecks: sops envelope lacks HEALTHCHECKS_URL (refusing to start with an unresolved heartbeat)"
+                    .to_string()
+            })?;
+        if let Err(e) = crate::schema::validate_healthchecks_url(&url) {
+            return Err(format!(
+                "healthchecks: invalid dead-man URL in sops envelope: {e}"
+            ));
+        }
+        out.insert(
+            "deadman/healthchecks-url".to_string(),
+            (format!("{url}\n").into_bytes(), 0o600),
         );
+        return Ok(out);
     }
-    crate::schema::validate_healthchecks_url(url)?;
-    out.insert(
-        "deadman/healthchecks-url".to_string(),
-        (format!("{url}\n").into_bytes(), 0o644),
-    );
-    Ok(out)
+    match data.get("healthchecks_url").and_then(Value::as_str) {
+        None | Some(crate::schema::HEALTHCHECKS_PLACEHOLDER) => Ok(out),
+        Some("") => Ok(out),
+        Some(_) => Err(
+            "healthchecks_url: plaintext dead-man URL is forbidden (key-equivalent secret); remove it and use healthchecks_ref (sops envelope)"
+                .to_string(),
+        ),
+    }
 }

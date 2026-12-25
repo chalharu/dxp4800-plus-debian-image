@@ -9,6 +9,7 @@ pub mod advertisements;
 pub mod app_contract;
 pub mod certmon;
 pub mod converge;
+pub mod converge_support;
 pub mod datasets;
 pub mod entry;
 pub mod fetch;

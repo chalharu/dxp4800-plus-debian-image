@@ -36,7 +36,8 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
             tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
-            tests/qemu-gitops-9b-test.sh tests/qemu-degraded-root-test.sh \
+            tests/qemu-gitops-9b-test.sh tests/qemu-forward-compat-test.sh \
+            tests/qemu-degraded-root-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
@@ -1249,6 +1250,40 @@ else
     else
         ok "autoreboot with grace exits 1 (PID1 reboots via FailureAction)"
     fi
+    # Adoption hold (third-round item 1): a degraded converge whose datasets
+    # are held for approval fails the gate WITHOUT scheduling a reboot, and
+    # plants the per-boot flag the autoreboot unit's ConditionPathExists
+    # honors. /run/dxp4800 is pre-created writable (same privilege as the
+    # /etc shadow above); the gate itself runs unprivileged, as in CI.
+    HOLD_PERSIST="$(mktemp -d)"
+    mkdir -p "${HOLD_PERSIST}/dxp4800-converge"
+    printf '{"reason":"adoption holds"}\n' > "${HOLD_PERSIST}/dxp4800-converge/last-converge-degraded.json"
+    printf '{"datasets":["tank/share"],"held":1}\n' > "${HOLD_PERSIST}/dxp4800-converge/datasets-held.json"
+    "${SUDO_G[@]}" mkdir -p /run/dxp4800
+    "${SUDO_G[@]}" chown "$(id -u)" /run/dxp4800
+    rm -f /run/dxp4800/no-autoreboot
+    if PATH="${GATE_TDIR}/bin:${PATH}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${HOLD_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        bad "gate run with adoption holds succeeded (expected fail, exit 1)"
+    else
+        ok "gate run with adoption holds fails (exit 1, no bless)"
+    fi
+    if [[ -f /run/dxp4800/no-autoreboot ]]; then
+        ok "adoption hold plants the per-boot no-autoreboot flag"
+    else
+        bad "adoption hold did not plant the per-boot no-autoreboot flag"
+    fi
+    rm -f /run/dxp4800/no-autoreboot
+    "${SUDO_G[@]}" rmdir /run/dxp4800 2>/dev/null || true
+    if python3 -c "import json; r=[json.loads(l) for l in open('${HOLD_PERSIST}/dxp4800-boot-gate.jsonl')][-1]; assert r['result']=='fail' and not r['auto_reboot_scheduled'], r" 2>/dev/null; then
+        ok "adoption-hold failure record schedules no reboot"
+    else
+        bad "adoption-hold failure record schedules a reboot (tries would burn)"
+    fi
+    rm -rf "${HOLD_PERSIST}"
     "${SUDO_G[@]}" rm -rf /etc/dxp4800/zfs-pools.conf /etc/dxp4800/boot-gate.conf
     trap - EXIT
     rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
@@ -2258,6 +2293,19 @@ if [[ -L builder/mkosi.skeleton/etc/systemd/system/systemd-bless-boot.service ]]
 else
     bad "skeleton masks systemd-bless-boot (boot-complete is the sole blesser)"
 fi
+# NAS-20: dpkg-db-backup.timer must never fire on the appliance. The unit
+# file is masked (manual starts fail too) and a preset rule drops the
+# vendor enablement at preset-all time, so the built tree carries no
+# enablement and the timer stays a probe-safe distro-target (finalize
+# proves the absence; the classification itself is unchanged).
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/dpkg-db-backup.timer ]] \
+    && [[ "$(readlink builder/mkosi.skeleton/etc/systemd/system/dpkg-db-backup.timer)" == "/dev/null" ]]; then
+    ok "skeleton masks dpkg-db-backup.timer (NAS-20: no dpkg database backup on the appliance)"
+else
+    bad "skeleton masks dpkg-db-backup.timer (NAS-20: no dpkg database backup on the appliance)"
+fi
+check_grep builder/mkosi.skeleton/etc/systemd/system-preset/10-dxp4800-timers.preset 'disable dpkg-db-backup.timer' "preset drops the dpkg-db-backup vendor enablement at preset-all (NAS-20)"
+check_grep builder/mkosi.postinst 'dpkg-db-backup.timer' "postinst drops the dpkg-db-backup enablement symlink regardless of preset timing (NAS-20)"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'StateDirectory=' "logind drop-in clears the ro-root StateDirectory"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'Restart=always' "logind drop-in documents the restart loop behind the reboot hang"
 check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"
@@ -2561,13 +2609,14 @@ check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9b
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-forward-compat
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs plus the verify-artifacts
 # job (it runs the tarball-content verifications); publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 12 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 13 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 10 QEMU jobs + verify, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 11 QEMU jobs + verify, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -3112,11 +3161,13 @@ check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpas
 # must still fail loud.
 check_grep tools/tool-images/dxp4800-heimdal.sh 'prepare_ldap_trust_bundle' "heimdal builds the LDAP trust bundle at startup (alpha.15.6)"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'cat .*CA_FILE.*SYSTEM_CA_BUNDLE' "heimdal concatenates published CA with system ca-certificates bundle"
-check_grep tools/tool-images/dxp4800-heimdal.sh 'TLS_CACERT \$\{CA_BUNDLE_FILE\}' "heimdal points TLS_CACERT at the temporary trust bundle"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'TLS_CACERT \$\{CA_BUNDLE_FILE\}' "heimdal points TLS_CACERT at the persistent trust bundle (NAS-20)"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'untrusted chain-only' "heimdal smoke proves chain-only/root-missing fails loud"
 check_grep tools/tool-images/dxp4800-samba.sh 'prepare_ldap_trust_bundle' "samba builds the LDAP trust bundle at startup (alpha.15.6)"
 check_grep tools/tool-images/dxp4800-samba.sh 'cat .*CA_FILE.*SYSTEM_CA_BUNDLE' "samba concatenates published CA with system ca-certificates bundle"
-check_grep tools/tool-images/dxp4800-samba.sh "printf 'TLS_CACERT %s.*LDAP_TRUST_BUNDLE" "samba points TLS_CACERT at the temporary trust bundle"
+check_grep tools/tool-images/dxp4800-samba.sh "printf 'TLS_CACERT %s.*LDAP_TRUST_BUNDLE" "samba points TLS_CACERT at the persistent trust bundle (NAS-20)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'STATE_DIR}/ldap-trust-bundle.pem' "heimdal trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
+check_grep tools/tool-images/dxp4800-samba.sh 'STATE_DIR}/ldap-trust-bundle.pem' "samba trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
 check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p1' "lego pins the upstream release (5.10.3) with the p1 entrypoint patch"
@@ -4138,7 +4189,47 @@ else
     bad "lean-toolchain pin missing"
 fi
 check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer by SHA256"
-check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
+check_grep rust/dxp4800-site/src/schema.rs 'plaintext dead-man URL is forbidden' "plaintext healthchecks_url is rejected in full validation (sops ref owns the heartbeat)"
+check_grep rust/dxp4800-site/src/schema.rs 'HEALTHCHECKS_PLACEHOLDER' "deprecated all-zero placeholder stays bootable during migration"
+check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_ref' "healthchecks_ref sops reference is a known top-level key"
+check_grep rust/dxp4800-site/src/generate.rs 'HEALTHCHECKS_URL=' "dead-man URL resolves from the sops envelope only"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'After=.*dxp4800-site-fetch.service' "boot-time converge runs after fetch (no stale-declaration downgrade window)"
+check_grep rust/dxp4800-site/src/datasets.rs 'ensure_pool_imported_and_mounted' "converge imports the declared pool before planning (unattended boot)"
+check_grep rust/dxp4800-site/src/bin/site_converge.rs 'print-adoption-plan' "batch adoption template CLI exists (double key preserved)"
+check_grep docs/alpha16.1.md 'approve_destructive' "adoption procedure documents the digest-bound double key"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'tmp.XXXXXX' "heimdal trust bundle stages via unpredictable mktemp (no predictable tmp symlink target)"
+check_grep tools/tool-images/dxp4800-samba.sh 'tmp.XXXXXX' "samba trust bundle stages via unpredictable mktemp (no predictable tmp symlink target)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 'site-fetch-failed' "fetch records its per-boot failure marker (no silent fetch failure)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no-autoreboot' "gate holds autoreboot while adoption approval is pending (per-boot flag)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'ConditionPathExists=!/run/dxp4800/no-autoreboot' "autoreboot unit honors the adoption-hold flag"
+check_grep rust/dxp4800-site/src/converge.rs 'stale_base_error' "stale declaration names the failed fetch (downgrade refusal kept)"
+check_grep rust/dxp4800-site/src/converge.rs 'not quarantined' "stale declaration is kept, not quarantined, after fetch failure"
+echo "== fetch marker-write failure is loud (third-round item 3) =="
+# A marker that cannot be recorded must fail the wrapper loudly: converge
+# would otherwise misread a failed fetch as clean (classic downgrade
+# wording + quarantine). An unwritable RUN_DIR is simulated with a FILE
+# (mkdir fails even for root, unlike chmod on a dir). Both arms — fetch
+# failed AND fetch succeeded — must exit nonzero with a named error.
+FETCH_CELL="$(mktemp -d)"
+printf '#!/bin/sh\nexit 3\n' > "${FETCH_CELL}/fetch-fail"
+printf '#!/bin/sh\nexit 0\n' > "${FETCH_CELL}/fetch-ok"
+chmod +x "${FETCH_CELL}/fetch-fail" "${FETCH_CELL}/fetch-ok"
+touch "${FETCH_CELL}/rundir-file"
+FETCH_FAIL_OUT="$(DXP4800_RUN_DIR="${FETCH_CELL}/rundir-file" DXP4800_SITE_FETCH_BIN="${FETCH_CELL}/fetch-fail" builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 2>&1)" && FETCH_FAIL_RC=0 || FETCH_FAIL_RC=$?
+if [[ "${FETCH_FAIL_RC}" -ne 0 ]] && grep -q "cannot record the fetch outcome" <<< "${FETCH_FAIL_OUT}"; then
+    ok "fetch wrapper fails loud when the failure marker cannot be written"
+else
+    bad "fetch wrapper fails loud when the failure marker cannot be written (rc=${FETCH_FAIL_RC})"
+fi
+FETCH_OK_OUT="$(DXP4800_RUN_DIR="${FETCH_CELL}/rundir-file" DXP4800_SITE_FETCH_BIN="${FETCH_CELL}/fetch-ok" builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 2>&1)" && FETCH_OK_RC=0 || FETCH_OK_RC=$?
+if [[ "${FETCH_OK_RC}" -ne 0 ]] && grep -q "cannot record the fetch outcome" <<< "${FETCH_OK_OUT}"; then
+    ok "fetch wrapper fails loud when the marker dir is not writable on success"
+else
+    bad "fetch wrapper fails loud when the marker dir is not writable on success (rc=${FETCH_OK_RC})"
+fi
+rm -rf "${FETCH_CELL}"
+check_grep tests/qemu-forward-compat-test.sh 'ALL FORWARD-COMPAT SCENARIOS PASSED' "forward-compat QEMU cell exists (fetch terminal + transition + import + adoption)"
+check_grep .github/workflows/ci.yml 'qemu-forward-compat' "forward-compat QEMU cell is a required CI gate"
 check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
 
 

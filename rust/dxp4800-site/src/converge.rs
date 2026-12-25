@@ -170,25 +170,8 @@ pub const WANTS_SUFFIXES: &[&str] = &[".wants", ".requires"];
 
 pub const TZ_TOPMOUNT_PREFIXES: &[&str] = &["tzswap-", "tzflag-", "update-slot-top-"];
 
-/// Host/tool paths, resolved once (ALLOW_ENV-gated exactly like Python).
-#[derive(Debug, Clone)]
-pub struct Paths {
-    pub user_persist: PathBuf,
-    pub system_persist: PathBuf,
-    pub state_dir: PathBuf,
-    pub run_dir: PathBuf,
-    pub version_file: PathBuf,
-    pub update_sh: String,
-    pub podman: String,
-    pub systemctl: String,
-    pub timedatectl: String,
-    pub early_config: String,
-    pub release_base: String,
-    pub running_override: Option<String>,
-    pub notify_override: Option<String>,
-    pub no_reboot: bool,
-    pub notify_send: String,
-}
+pub(crate) use crate::converge_support::note;
+pub use crate::converge_support::{Paths, err};
 
 pub fn allow_env() -> bool {
     std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1")
@@ -250,10 +233,6 @@ fn is_executable(_path: &str) -> bool {
 
 pub fn log(msg: &str) {
     println!("site-converge: {msg}");
-}
-
-pub fn err(msg: &str) {
-    eprintln!("site-converge: error: {msg}");
 }
 
 pub fn read_state(paths: &Paths, name: &str) -> Option<Value> {
@@ -335,6 +314,33 @@ pub fn norm_release(value: Option<&str>) -> Option<String> {
         None
     } else {
         Some(v.to_string())
+    }
+}
+
+/// Alpha.16.1 item 3: per-boot fetch-failure signal. The `site-fetch`
+/// wrapper touches this file on failure and removes it on success; `/run`
+/// is tmpfs so the signal never survives a reboot.
+pub fn fetch_failed_marker(run_dir: &Path) -> PathBuf {
+    run_dir.join("dxp4800/site-fetch-failed")
+}
+
+/// Alpha.16.1 item 3: whether the boot-time fetch failed this boot.
+pub fn fetch_failed_this_boot(paths: &Paths) -> bool {
+    fetch_failed_marker(&paths.run_dir).is_file()
+}
+
+/// Alpha.16.1 item 3: stale-declaration refusal wording. A fetch failure
+/// names the transport (fix fetch and reboot) instead of reading as a
+/// downgrade attack; the refusal itself stands either way.
+pub fn stale_base_error(want_rel: &str, running_rel: &str, fetch_failed: bool) -> String {
+    if fetch_failed {
+        format!(
+            "base_image.release {want_rel} is older than the running release {running_rel} and the boot-time fetch failed (new declaration could not land; fix fetch transport/key and reboot — release downgrade still refused)"
+        )
+    } else {
+        format!(
+            "base_image.release {want_rel} is older than the running release {running_rel} (release downgrade rejected)"
+        )
     }
 }
 
@@ -549,14 +555,25 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
             ));
             return 1;
         }
+        // Third-round item 1: a held list from a PREVIOUS run must never be
+        // trusted. The boot gate holds autoreboot while holds are pending,
+        // so a stale held>0 (e.g. validation fails before the datasets
+        // phase runs) would wrongly suppress fallback. Clear it here —
+        // read-only dry-run never touches state. The datasets phase
+        // rewrites the file when it runs (including held:0); the
+        // no-file path removes it again, so the end state is unchanged.
+        let held_path = paths.state_dir.join("datasets-held.json");
+        if held_path.exists()
+            && let Err(e) = std::fs::remove_file(&held_path)
+        {
+            err(&format!(
+                "cannot clear stale datasets-held state {}: {e}",
+                held_path.display()
+            ));
+            return 1;
+        }
     }
     converge(&paths, config, dry_run, &mut receipt, &stamp)
-}
-
-pub(crate) fn note(receipt: &mut Map<String, Value>, text: &str) {
-    if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
-        notes.push(Value::String(text.to_string()));
-    }
 }
 
 fn refuse(receipt: &mut Map<String, Value>, text: &str) {
@@ -972,10 +989,17 @@ fn converge(
         _ => None,
     };
     let newer_base_schema = release_cmp == Some(std::cmp::Ordering::Greater);
+    // Alpha.16.1 item 3: a stale declaration on a new Base is usually a
+    // fetch failure (the boot-time fetch could not land the new
+    // declaration), not a downgrade attack. Name the fetch failure loudly
+    // so the operator fixes the transport instead of the release — the
+    // downgrade refusal itself stands either way.
+    let fetch_failed = fetch_failed_this_boot(paths);
     let downgrade_error = if release_cmp == Some(std::cmp::Ordering::Less) {
-        Some(format!(
-            "base_image.release {want_rel_schema} is older than the running release {} (release downgrade rejected)",
-            running_rel_schema.as_deref().unwrap_or("?")
+        Some(stale_base_error(
+            want_rel_schema,
+            running_rel_schema.as_deref().unwrap_or("?"),
+            fetch_failed,
         ))
     } else if want_rel_norm.is_some() && running_rel_schema.is_some() && release_cmp.is_none() {
         // Missing/incomparable comparison can never waive a downgrade.
@@ -986,6 +1010,11 @@ fn converge(
     } else {
         None
     };
+    if fetch_failed {
+        let n = "boot-time fetch failed this boot (see dxp4800-site-fetch.service logs); fetch timer retries hourly, next converge re-evaluates";
+        log(n);
+        note(receipt, n);
+    }
     let probe_store = crate::app_contract::ContractStore::forward_probe();
     let (probe_schema, probe_app) = crate::schema::validate_for_converge_diags(&data, &probe_store);
     let probe_diags: Vec<&crate::schema::Diag> =
@@ -1152,13 +1181,33 @@ fn converge(
         );
         // Quarantine this declaration generation so fetch never re-stages
         // the same rejected snapshot until the declaration changes.
-        if !raw_sha_for_quarantine.is_empty() {
+        // Skipped ONLY when the stale refusal is the whole story after a
+        // fetch failure: the declaration is not invalid, the new one
+        // simply could not land (quarantining it would punish the victim,
+        // not the cause). The scope is structural, not optional: a
+        // downgrade short-circuits full validation above, so reaching
+        // this branch with a downgrade means schema_errors holds exactly
+        // the single stale message — any other invalidity fails through
+        // the normal validation path and quarantines as usual, fetch
+        // failure or not. The predicate below pins that invariant against
+        // future refactors that might append more errors here.
+        let stale_only = !schema_errors.is_empty()
+            && schema_errors.iter().all(|e| {
+                e.starts_with("base_image.release ")
+                    && e.contains(" is older than the running release ")
+            });
+        let stale_fetch_failure = fetch_failed && stale_only;
+        if !raw_sha_for_quarantine.is_empty() && !stale_fetch_failure {
             quarantine_declaration(
                 paths,
                 &raw_sha_for_quarantine,
                 &schema_errors.join("; "),
                 stamp,
             );
+        } else if stale_fetch_failure {
+            let n = "stale declaration kept (not quarantined): boot-time fetch failed, retry after fixing fetch";
+            log(n);
+            note(receipt, n);
         }
         receipt.insert(
             "notify".to_string(),
@@ -2102,6 +2151,33 @@ fn converge_apply(
                 "declared mountpoint(s) absent from the running slot after reboot (post-reboot bake missing; refusing success over an unbaked slot)",
                 "dxp4800 converge failed (mountpoint skeleton)"
             );
+        }
+        // Alpha.16.1 round-3: the quiet path must still own the
+        // boot-necessary dataset state. A rebooted machine reaches this
+        // branch with an unimported pool and a cleared held file (the
+        // wrapper removes stale holds before converge runs): skipping the
+        // datasets phase would leave the import to the gate, skip mounts,
+        // and bless with a missing held file. Holds recomputed here
+        // degrade loud — a no-change success over pending adoption holds
+        // would bless a held boot.
+        match crate::datasets::converge_datasets(paths, &paths.user_persist, yaml_sha, receipt) {
+            Ok(held) => {
+                if !held.is_empty() {
+                    fail!(
+                        &format!(
+                            "fast-path datasets held (adoption pending; refusing no-change success over held datasets): {}",
+                            held.join("; ")
+                        ),
+                        "dxp4800 converge degraded (datasets held)"
+                    );
+                }
+            }
+            Err(e) => {
+                fail!(
+                    &format!("fast-path datasets-apply failed: {e}"),
+                    "dxp4800 converge failed (datasets)"
+                );
+            }
         }
         let mut drifted: Vec<String> = Vec::new();
         for name in want_enabled {

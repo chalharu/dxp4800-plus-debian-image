@@ -1,6 +1,11 @@
 [Unit]
 Description=DXP4800 counted-boot auto-reboot on gate failure
 Documentation=file:/etc/dxp4800/README
+# Third-round item 1: an adoption hold stops the reboot even on a counted
+# failure (the gate touches /run/dxp4800/no-autoreboot before failing, so
+# the operator gets a real approval window instead of burning tries). The
+# flag is /run-scoped: it holds this boot only, never the next.
+ConditionPathExists=!/run/dxp4800/no-autoreboot
 # Activated only via OnFailure= from dxp4800-boot-complete.service: the gate
 # judges (exit 1 on any failure), this unit acts. It re-checks counted-ness
 # itself and honors the AUTO_REBOOT kill switch, so uncounted failures and

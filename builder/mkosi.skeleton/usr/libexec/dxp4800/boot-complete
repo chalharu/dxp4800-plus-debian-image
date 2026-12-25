@@ -135,6 +135,11 @@ fail() {
 # defaults and the QEMU harness writes short values into test slots).
 #   AUTO_REBOOT   1: a counted-boot failure schedules a PID1 reboot after
 #                 the grace (0 disables; uncounted boots never reboot).
+#                 Exception (third-round item 1): an adoption hold
+#                 suppresses the reboot even when this is 1 — the gate
+#                 creates /run/dxp4800/no-autoreboot, which this unit's
+#                 ConditionPathExists honors. No bless, no fallback, the
+#                 machine stays up for the operator.
 #   REBOOT_GRACE  seconds before the reboot (0..3600); cancellable with
 #                 `systemctl stop dxp4800-autoreboot` during the wait.
 #   EVENT_LOG     1: append the evaluation record to the @persist JSONL.
@@ -293,7 +298,10 @@ record_gate_event() { # $1 = pass|fail. Best-effort: never affects the verdict.
     [[ "${EVENT_LOG:-1}" == "1" ]] || return 0
     findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1 || return 0
     [[ -x "${JSON_BIN}" ]] || return 0
-    if [[ "${result}" == "fail" && "${GATE_COUNTED}" -eq 1 && "${AUTO_REBOOT:-1}" == "1" ]]; then
+    # An adoption hold suppresses the reboot even on a counted failure
+    # (third-round item 1): the hold flag is created before fail(), so the
+    # event honestly records no reboot scheduled.
+    if [[ "${result}" == "fail" && "${GATE_COUNTED}" -eq 1 && "${AUTO_REBOOT:-1}" == "1" && ! -f /run/dxp4800/no-autoreboot ]]; then
         scheduled=1
     fi
     # The GATE_* values below travel to dxp4800-json via environment
@@ -501,7 +509,38 @@ fi
 # Full validation/convergence failure on this boot must NOT bless the slot:
 # a counted boot then rolls back to the previous slot, and the rejected
 # declaration generation is quarantined by converge/fetch.
+#
+# Third-round item 1 (adoption hold): an adoption hold NEVER self-heals by
+# rebooting — every reboot just burns a counted try and then falls back,
+# destroying the window to review and approve. When this boot's converge
+# left datasets held for operator approval, the gate still FAILS (no
+# bless, FAIL marker, event recorded with no reboot scheduled) but the
+# autoreboot is HELD so the machine stays up for the operator: review the
+# plan, place the approval (see docs/alpha16.1.md), re-run converge, then
+# reboot to bless. Fallback is unchanged for every other failure kind.
+# The held file is trustworthy here: converge clears it at the start of
+# every run, so held>0 means THIS boot's datasets phase actually held.
+# The flag is /run-scoped (tmpfs): it holds this boot only, never the next.
+# Uncounted boots never reboot anyway; the flag is harmless there.
 if [[ -f "${PERSIST_MNT}/dxp4800-converge/last-converge-degraded.json" ]]; then
+    HELD_N=0
+    if [[ -f "${PERSIST_MNT}/dxp4800-converge/datasets-held.json" ]]; then
+        # Capture-then-grep (never `cat ... | grep -q`: grep -q quitting
+        # early kills the producer with SIGPIPE under pipefail — SC2337).
+        HELD_JSON="$(cat "${PERSIST_MNT}/dxp4800-converge/datasets-held.json" 2>/dev/null || true)"
+        if grep -qE '"held": ?[1-9]' <<< "${HELD_JSON}"; then
+            HELD_N=1
+        fi
+    fi
+    if [[ "${HELD_N}" -eq 1 ]]; then
+        mkdir -p /run/dxp4800 2>/dev/null || true
+        touch /run/dxp4800/no-autoreboot 2>/dev/null || true
+        if [[ -f /run/dxp4800/no-autoreboot ]]; then
+            log "adoption approval pending: holding boot for operator review (autoreboot suppressed by /run/dxp4800/no-autoreboot; no bless, no fallback — place the approval per docs/alpha16.1.md, re-run converge, then reboot)"
+            fail "boot-time converge ended degraded with datasets held for adoption approval; holding boot for operator (no bless, autoreboot suppressed)"
+        fi
+        log "adoption approval pending BUT /run/dxp4800/no-autoreboot could not be created: falling back to the normal counted failover (tries will burn)"
+    fi
     fail "boot-time converge ended degraded/full validation failed; refusing to bless (previous slot must be restored)"
 fi
 

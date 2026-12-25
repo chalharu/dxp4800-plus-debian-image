@@ -493,12 +493,12 @@ wait_log e2e-heimdal "kinit liveness proven" 120 \
 H_BUNDLE_PATH="$("${BUILDER}" exec e2e-heimdal sh -c \
     "awk '\$1 == \"TLS_CACERT\" {print \$2}' /var/lib/heimdal/ldap.conf")"
 [[ -n "${H_BUNDLE_PATH}" && "${H_BUNDLE_PATH}" != "/etc/ldap-ca/ca-cert.pem" ]] \
-    || die "P3b: heimdal TLS_CACERT is not the temporary trust bundle (${H_BUNDLE_PATH:-empty})"
+    || die "P3b: heimdal TLS_CACERT is not the persistent trust bundle (${H_BUNDLE_PATH:-empty})"
 "${BUILDER}" exec e2e-heimdal cat "${H_BUNDLE_PATH}" >"${WORK}/h-trust.pem" \
     || die "P3b: cannot read heimdal trust bundle"
 cmp -s "${WORK}/h-trust.pem" "${WORK}/verify-bundle.pem" \
     || die "P3b: heimdal trust bundle is not chain + system bundle"
-log "P3b proven: heimdal admin bind succeeds via chain + system root temp bundle"
+log "P3b proven: heimdal admin bind succeeds via chain + system root persistent bundle"
 # Seed one person/group (via LDAP loopback admin, operator path) so
 # Samba's reader bind and startup LDAP sync have a valid ledger.
 "${BUILDER}" exec e2e-ldap sh -c "ldapadd -x -D 'cn=admin,${SUFFIX}' -w '${LDAP_PASS}' -H ldap://127.0.0.1:389/ 2>&1 <<'EOF' || exit 1
@@ -560,12 +560,12 @@ wait_log e2e-samba "periodic LDAP sync ok" 90 \
 S_BUNDLE_PATH="$("${BUILDER}" exec e2e-samba sh -c \
     "awk '\$1 == \"TLS_CACERT\" {print \$2}' /var/lib/samba/ldap.conf")"
 [[ -n "${S_BUNDLE_PATH}" && "${S_BUNDLE_PATH}" != "/etc/ldap-ca/ca-cert.pem" ]] \
-    || die "P3b: samba TLS_CACERT is not the temporary trust bundle (${S_BUNDLE_PATH:-empty})"
+    || die "P3b: samba TLS_CACERT is not the persistent trust bundle (${S_BUNDLE_PATH:-empty})"
 "${BUILDER}" exec e2e-samba cat "${S_BUNDLE_PATH}" >"${WORK}/s-trust.pem" \
     || die "P3b: cannot read samba trust bundle"
 cmp -s "${WORK}/s-trust.pem" "${WORK}/verify-bundle.pem" \
     || die "P3b: samba trust bundle is not chain + system bundle"
-log "P3b proven: samba reader bind succeeds via chain + system root temp bundle"
+log "P3b proven: samba reader bind succeeds via chain + system root persistent bundle"
 "${BUILDER}" rm -f e2e-samba e2e-heimdal >/dev/null 2>&1 || true
 # Negative: chain-only with no matching root in either file stays loud.
 set +e

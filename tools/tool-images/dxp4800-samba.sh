@@ -350,21 +350,40 @@ ldap_search() { # pass-through to ldapsearch over demand-verified ldaps
 
 prepare_ldap_trust_bundle() {
     # LDAP client trust anchor = published CA file + system
-    # ca-certificates bundle, concatenated at startup into a private
-    # temp file. With tls_source=site-ca the published file is the site
+    # ca-certificates bundle, concatenated at startup into the
+    # STATE_DIR-anchored bundle (NAS-20: persistent, never a mktemp
+    # file — a temp bundle leaks one file per (re)start outside state
+    # management and leaves the verification anchor unpredictable).
+    # With tls_source=site-ca the published file is the site
     # root; with tls_source=letsencrypt it is the LE intermediate chain
     # (no root), so the root comes from the system bundle. The root is
     # never grafted into the published LDAP artifact itself.
+    # Third-round item 5: the staging tmp is an unpredictable mktemp
+    # file created with O_EXCL — a predictable `.tmp.$$` name can be
+    # pre-planted as a symlink and followed by the `cat >` redirect.
+    # Crash-hygiene: stale `ldap-trust-bundle.pem.tmp.*` leftovers from
+    # a killed earlier run are inert (never read) and removed here.
+    # No fsync before rename, by decision: the bundle is regenerated
+    # from the CA sources on every start, so a power cut between write
+    # and rename at worst leaves the PREVIOUS good bundle in place
+    # (still valid unless the CA itself rotated, which the next start
+    # rebuilds) — durability of the new bytes across power loss is not
+    # required, only atomicity of the switch, which rename(2) gives.
     [[ -r "${CA_FILE}" && -s "${CA_FILE}" ]] \
         || die "CA certificate ${CA_FILE} is missing or empty (LDAP must publish it first; start/enable LDAP before Samba)"
     [[ -r "${SYSTEM_CA_BUNDLE}" && -s "${SYSTEM_CA_BUNDLE}" ]] \
         || die "system CA bundle ${SYSTEM_CA_BUNDLE} is missing or empty (ca-certificates must be installed)"
-    LDAP_TRUST_BUNDLE="$(mktemp "${TMPDIR:-/tmp}/dxp4800-samba-ca.XXXXXX")" \
-        || die "cannot create temporary LDAP trust bundle"
-    chmod 600 "${LDAP_TRUST_BUNDLE}" \
-        || { rm -f "${LDAP_TRUST_BUNDLE}"; die "cannot chmod temporary LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
-    cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}" >"${LDAP_TRUST_BUNDLE}" \
-        || { rm -f "${LDAP_TRUST_BUNDLE}"; die "cannot write temporary LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
+    LDAP_TRUST_BUNDLE="${STATE_DIR}/ldap-trust-bundle.pem"
+    rm -f "${LDAP_TRUST_BUNDLE}".tmp.* 2>/dev/null || true
+    local tmp
+    tmp="$(mktemp "${LDAP_TRUST_BUNDLE}.tmp.XXXXXX")" \
+        || die "cannot stage LDAP trust bundle ${LDAP_TRUST_BUNDLE} (mktemp failed)"
+    cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}" >"${tmp}" \
+        || { rm -f "${tmp}"; die "cannot write LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
+    chmod 600 "${tmp}" \
+        || { rm -f "${tmp}"; die "cannot chmod LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
+    mv -f -- "${tmp}" "${LDAP_TRUST_BUNDLE}" \
+        || die "cannot install LDAP trust bundle ${LDAP_TRUST_BUNDLE}"
 }
 
 ldap_wait() {
@@ -2521,9 +2540,38 @@ smoke() {
     fi
     _conf_ca="$(awk '$1 == "TLS_CACERT" {print $2}' "${STATE_DIR}/ldap.conf")"
     [[ -n "${_conf_ca}" && "${_conf_ca}" != "${CA_FILE}" && -s "${_conf_ca}" ]] \
-        || die "smoke: TLS_CACERT does not point at the temporary trust bundle (${_conf_ca:-empty})"
+        || die "smoke: TLS_CACERT does not point at the persistent trust bundle (${_conf_ca:-empty})"
     cmp -s "${_conf_ca}" <(cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}") \
         || die "smoke: trust bundle is not published CA + system bundle concatenation"
+    # Third-round item 5: the bundle path is STABLE across prepares (no
+    # per-run random names) and a symlink pre-planted at the PREDICTABLE
+    # tmp name (`bundle.tmp.$$`, the old construction) is never followed:
+    # mktemp stages under an unpredictable O_EXCL name instead, so the
+    # plant cannot collide — the victim file must survive byte-identical
+    # and the bundle must land correct. (With the old predictable tmp,
+    # the `cat >` redirect writes the bundle straight through the link
+    # into the victim.)
+    # run_member boots in a background subshell, so this shell has no
+    # bundle path yet: establish it with one prepare, then prove the
+    # second prepare keeps it stable.
+    prepare_ldap_trust_bundle
+    _bundle_before="${LDAP_TRUST_BUNDLE}"
+    prepare_ldap_trust_bundle
+    [[ "${LDAP_TRUST_BUNDLE}" == "${_bundle_before}" && -f "${LDAP_TRUST_BUNDLE}" && ! -L "${LDAP_TRUST_BUNDLE}" ]] \
+        || die "smoke: trust bundle path is not stable across prepares"
+    if compgen -G "${LDAP_TRUST_BUNDLE}.tmp.*" >/dev/null; then
+        die "smoke: staging tmp files leaked after prepare"
+    fi
+    printf 'victim\n' >"${tmp}/victim.txt"
+    ln -sf "${tmp}/victim.txt" "${LDAP_TRUST_BUNDLE}.tmp.$$"
+    prepare_ldap_trust_bundle
+    cmp -s "${LDAP_TRUST_BUNDLE}" <(cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}") \
+        || die "smoke: trust bundle content wrong after symlink plant"
+    [[ "$(cat "${tmp}/victim.txt")" == "victim" ]] \
+        || die "smoke: symlink planted at the predictable tmp name was followed (victim clobbered)"
+    if compgen -G "${LDAP_TRUST_BUNDLE}.tmp.*" >/dev/null; then
+        die "smoke: staging tmp files leaked after prepare"
+    fi
     # Negative: a self-signed chain with its root left out of the
     # published file must still fail demand verification loud even with
     # the system bundle appended.
@@ -2544,9 +2592,13 @@ smoke() {
         printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${LDAP_TRUST_BUNDLE}" >"${tmp}/ldap-bad.conf"; \
         rc=0; LDAPCONF="${tmp}/ldap-bad.conf" ldapsearch -x -D "${READER_DN}" \
             -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -b "${PEOPLE}" -s base dn 2>&1 || rc=$?; \
-        rm -f "${LDAP_TRUST_BUNDLE}"; exit "${rc}" ) >"${tmp}/bad-ca.log" 2>&1; then
+        exit "${rc}" ) >"${tmp}/bad-ca.log" 2>&1; then
         die "smoke: untrusted chain-only bundle SUCCEEDED (must fail loud)"
     fi
+    # Restore the good persistent bundle the negative test overwrote
+    # (NAS-20: fixed path — regenerate, never leave a bad envelope or a
+    # dangling rm behind).
+    prepare_ldap_trust_bundle
     [[ -s "${tmp}/bad-ca.log" ]] \
         || die "smoke: untrusted chain-only bundle failed silently (no diagnostic)"
     log "smoke: untrusted chain-only refused loud (system bundle does not trust unmatched roots: $(head -n 1 "${tmp}/bad-ca.log"))"

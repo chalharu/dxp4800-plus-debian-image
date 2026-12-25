@@ -81,6 +81,10 @@ impl Errors {
 pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta", "bridge"];
 pub const ZERO_DIGEST: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+/// Deprecated transitional placeholder: the only plaintext dead-man value
+/// still accepted (treated as unset). Any other plaintext URL is rejected.
+pub const HEALTHCHECKS_PLACEHOLDER: &str =
+    "https://hc-ping.com/00000000-0000-0000-0000-000000000000";
 
 fn validate_network(interfaces: &Value, errors: &mut Errors) {
     let map = match interfaces {
@@ -537,6 +541,7 @@ pub fn unknown_top_level_keys(data: &Value) -> Vec<String> {
         "notify",
         "prune",
         "healthchecks_url",
+        "healthchecks_ref",
     ];
     data.as_object()
         .map(|m| {
@@ -575,6 +580,7 @@ fn validate_impl(
         "notify",
         "prune",
         "healthchecks_url",
+        "healthchecks_ref",
     ];
     let mut structural = Errors::default();
     for key in top.keys() {
@@ -585,7 +591,13 @@ fn validate_impl(
             );
         }
     }
+    // Alpha.16.1: the dead-man heartbeat keys are optional (heartbeat
+    // disabled when neither is set; the sops reference owns the live URL).
+    // All other top-level keys remain required.
     for key in allowed {
+        if key == "healthchecks_url" || key == "healthchecks_ref" {
+            continue;
+        }
         if !top.contains_key(key) {
             structural.forward(
                 DiagKind::MissingKey,
@@ -651,19 +663,41 @@ fn validate_impl(
     if present("prune") {
         validate_prune(top.get("prune").unwrap_or(&Value::Null), &mut errors);
     }
+    // Alpha.16.1: plaintext dead-man URL is abolished. The all-zero
+    // placeholder is accepted as a deprecated transitional "unset" so an
+    // old cached declaration still boots; any other plaintext value is a
+    // loud error pointing at the sops reference. The live heartbeat comes
+    // from `healthchecks_ref` (sops envelope) or is disabled when unset.
     if let Some(v) = top.get("healthchecks_url") {
         match v {
-            Value::String(s) => {
-                if let Err(e) = validate_healthchecks_url(s) {
-                    errors.push(format!(
-                        "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory): {e}"
-                    ));
-                }
+            Value::String(s) if s == HEALTHCHECKS_PLACEHOLDER => {}
+            Value::String(_) => {
+                errors.push(
+                    "healthchecks_url: plaintext dead-man URL is forbidden (key-equivalent secret); remove it and use healthchecks_ref (sops envelope)"
+                        .to_string(),
+                );
             }
             _ => errors.push(
-                "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory)"
+                "healthchecks_url: plaintext dead-man URL is forbidden; remove it and use healthchecks_ref (sops envelope)"
                     .to_string(),
             ),
+        }
+    }
+    if let Some(v) = top.get("healthchecks_ref") {
+        match v {
+            Value::String(s) if s.ends_with(".sops.yaml") => {
+                if !s.starts_with("secrets/") {
+                    errors.push("healthchecks_ref: must live directly under secrets/".to_string());
+                } else if s["secrets/".len()..].contains('/') {
+                    errors
+                        .push("healthchecks_ref: no subdirectories (fetch allowlist)".to_string());
+                } else {
+                    rel_path(v, "healthchecks_ref", &mut errors);
+                }
+            }
+            _ => {
+                errors.push("healthchecks_ref: must be a secrets/*.sops.yaml reference".to_string())
+            }
         }
     }
     // Merge structural forward diagnostics (unknown keys/missing keys for
@@ -718,9 +752,40 @@ pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
     } else {
         validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
     }
-    if !top.contains_key("healthchecks_url") {
+    // Alpha.16.1: plaintext healthchecks_url is abolished; the sops
+    // reference carries the live URL. Bootstrap must stage a newer
+    // declaration carrying healthchecks_ref even when this Base does not
+    // know it yet, and must reject a real plaintext URL loudly.
+    match top.get("healthchecks_url") {
+        None => {}
+        Some(Value::String(s)) if s == HEALTHCHECKS_PLACEHOLDER => {
+            warnings.push(
+                "fetched declaration carries deprecated healthchecks_url placeholder (treated as unset; migrate to healthchecks_ref)"
+                    .to_string(),
+            );
+        }
+        Some(_) => {
+            errors.push(
+                "fetched healthchecks_url: plaintext dead-man URL is forbidden; remove it and use healthchecks_ref (sops envelope)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(v) = top.get("healthchecks_ref") {
+        match v {
+            Value::String(s)
+                if s.ends_with(".sops.yaml")
+                    && s.starts_with("secrets/")
+                    && !s["secrets/".len()..].contains('/') => {}
+            _ => {
+                errors.push(
+                    "fetched healthchecks_ref: must be a secrets/*.sops.yaml reference".to_string(),
+                );
+            }
+        }
+    } else if !top.contains_key("healthchecks_url") {
         warnings.push(
-            "fetched declaration omits healthchecks_url (full validator requires the dead-man endpoint after reboot)"
+            "fetched declaration omits dead-man heartbeat (healthchecks_ref unset; heartbeat disabled until the sops reference lands)"
                 .to_string(),
         );
     }
@@ -737,6 +802,8 @@ pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
         "maintenance",
         "notify",
         "prune",
+        "healthchecks_url",
+        "healthchecks_ref",
     ];
     for key in top.keys() {
         if !known.contains(&key.as_str()) {

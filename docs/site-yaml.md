@@ -396,7 +396,7 @@ early boot populates `/run` from it, services read `/run` only):
 | `storage.mountpoints` | converger `mkdir -p` + slot skeleton |
 | `storage.*_ref` | host appliers, fail-closed when missing |
 | `base_image` | slot deploy on release change |
-| `healthchecks_url` | REQUIRED external dead-man heartbeat ping on each converge trigger |
+| `healthchecks_ref` | OPTIONAL sops-envelope dead-man heartbeat (`HEALTHCHECKS_URL=` inside `secrets/*.sops.yaml`; pinged on each converge trigger; omit both keys to disable) |
 | `reboot_policy` | pending-reboot receipt + notify |
 | `fetch` | fetch timer schedule + snapshot source |
 | `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
@@ -445,6 +445,14 @@ what stays loud, what is unproven):
   and no automatic path can tell it apart from a good one. Recovery is
   a manual declaration restore (same surgery shape as 9/9b repair).
   This kind has no QEMU proof and is not claimed as unattended.
+- Fetch failed + declaration stale (older than running): the boot-time
+  fetch could not land the new declaration, so converge ends degraded
+  NAMING the fetch failure (fix transport/key and reboot) instead of
+  reading as a downgrade attack; the refusal itself stands, and the
+  stale declaration is kept, not quarantined. A counted boot that cannot
+  heal falls back; retry is the hourly fetch timer plus the next
+  converge trigger. Proven by the forward-compat QEMU cell (Phase A)
+  and Rust `stale_declaration_after_fetch_failure_*`.
 
 ## Devices
 

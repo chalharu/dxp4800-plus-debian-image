@@ -10279,6 +10279,106 @@ fn forward_unknown_key_with_invalid_base_or_downgrade_is_not_forwarded() {
     }
 }
 
+#[test]
+fn stale_declaration_after_fetch_failure_names_fetch_and_skips_quarantine() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Same stale declaration (alpha.12 vs running alpha.13), twice: once
+    // with the per-boot fetch-failure marker present, once without. The
+    // failure terminal differs (fetch named, no quarantine) while the
+    // refusal itself stands in both.
+    for (label, with_marker, expect_fetch_word, expect_quarantine) in [
+        ("fetch-failed", true, true, false),
+        ("fetch-ok", false, false, true),
+    ] {
+        let fx = Fixture::new();
+        if with_marker {
+            let marker = fx.run.join("dxp4800/site-fetch-failed");
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, "rc=1\n").unwrap();
+        }
+        let mut doc = base_doc();
+        doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+        let config = fx.write_config(&doc);
+        std::fs::write(&fx.calls, "").unwrap();
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_ne!(code, 0, "{label}: stale declaration must fail closed");
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            expect_fetch_word == combined.contains("boot-time fetch failed"),
+            "{label}: fetch-failure wording mismatch: {combined}"
+        );
+        assert!(
+            combined.contains("downgrade"),
+            "{label}: refusal must stand either way: {combined}"
+        );
+        let crushed: Vec<_> = std::fs::read_dir(&fx.state)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("quarantine-decl-")
+            })
+            .collect();
+        assert!(
+            expect_quarantine == !crushed.is_empty(),
+            "{label}: quarantine mismatch (want quarantine={expect_quarantine}): {combined}"
+        );
+        let rec = latest_receipt(&fx.state, "converge-*-invalid.json");
+        let refused = format!("{:?}", rec.get("refused"));
+        assert!(
+            refused.contains("downgrade"),
+            "{label}: receipt must record the refusal: {refused}"
+        );
+        if with_marker {
+            assert!(
+                refused.contains("boot-time fetch failed"),
+                "{label}: receipt must name the failed fetch: {refused}"
+            );
+        }
+    }
+}
+
+// Third-round item 3: the quarantine skip is structurally scoped. A
+// downgrade short-circuits full validation, so even a stale declaration
+// that is ALSO invalid (unknown key here) surfaces only the stale
+// refusal and never quarantines while the fetch failure stands. This
+// pins the documented invariant the stale_only predicate guards.
+#[test]
+fn stale_skip_covers_only_the_stale_refusal_not_other_invalidity() {
+    let fx = Fixture::new();
+    let marker = fx.run.join("dxp4800/site-fetch-failed");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "rc=1\n").unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["future_top_key"] = json!({"n": 1});
+    let (rc, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(rc, 0, "must refuse: {combined}");
+    assert!(
+        combined.contains("boot-time fetch failed"),
+        "must name the fetch failure: {combined}"
+    );
+    assert!(
+        !combined.contains("future_top_key"),
+        "downgrade short-circuits validation, no second error: {combined}"
+    );
+    let crushed: Vec<_> = std::fs::read_dir(&fx.state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("quarantine-decl-")
+        })
+        .collect();
+    assert!(
+        crushed.is_empty(),
+        "stale refusal alone never quarantines while fetch failed: {combined}"
+    );
+}
+
 fn collect_contract_files(fx: &Fixture, cdirs: &[String], out: &Path) {
     std::fs::create_dir_all(out).unwrap();
     for d in cdirs {
