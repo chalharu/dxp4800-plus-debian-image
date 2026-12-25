@@ -15420,3 +15420,244 @@ fn snapshot_recorded_old_return_before_newcomer_start_refuses_loud() {
         "refused run must end degraded"
     );
 }
+
+#[test]
+fn entry_render_withholds_unresolvable_app_loudly_others_unaffected() {
+    use dxp4800_site::app_contract::ContractStore;
+    use dxp4800_site::generate::gen_entry_with_store;
+    // Real-machine shape (alpha.16.2 nas102): samba's image is not pulled
+    // at render time, so its contract cannot be resolved while ldap's can.
+    // The old code dropped samba from entry/plan.json with no error at all
+    // (`Err(_) => continue`); the render must now withhold only samba's
+    // spec as a loud per-app error while ldap still converges.
+    let repo_contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/tool-images");
+    let dir = std::env::temp_dir().join(format!(
+        "dxp4800-entry-loud-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        repo_contracts.join("dxp4800-ldap.app.yaml"),
+        dir.join("dxp4800-ldap.app.yaml"),
+    )
+    .unwrap();
+    let store = ContractStore::local(&dir);
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "apps": [
+            {"name": "ldap", "image": "ghcr.io/chalharu/dxp4800-ldap:0.1.0", "enabled": true},
+            {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
+        ],
+    });
+    let (files, errors) = gen_entry_with_store(&data, &store).unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("app samba") && e.contains("entry spec withheld")),
+        "unresolvable samba must be a loud per-app error, not a silent drop: {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("app ldap")),
+        "healthy ldap must not be dragged into the error: {errors:?}"
+    );
+    let plan = files
+        .get("entry/plan.json")
+        .expect("partial entry plan must still render for healthy apps");
+    let plan: Value = serde_json::from_slice(&plan.0).unwrap();
+    assert!(plan.get("ldap").is_some(), "healthy ldap keeps its spec");
+    assert!(plan.get("samba").is_none(), "withheld samba has no spec");
+    assert!(
+        files.contains_key("nftables/dxp4800-entry.nft"),
+        "DNAT still renders for the healthy apps"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry_render_all_unresolvable_is_loud_not_silent() {
+    use dxp4800_site::app_contract::ContractStore;
+    use dxp4800_site::generate::gen_entry_with_store;
+    // dd72 shape: no image pulled at render time, so no contract resolves.
+    // The old code returned Ok with no entry files and no errors — a
+    // generation without entry/ that nothing explains. Errors must now
+    // name every dropped app.
+    let dir = std::env::temp_dir().join(format!(
+        "dxp4800-entry-dd72-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ContractStore::local(&dir);
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "apps": [
+            {"name": "heimdal", "image": "ghcr.io/chalharu/dxp4800-heimdal:0.1.0", "enabled": true},
+            {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
+        ],
+    });
+    let (files, errors) = gen_entry_with_store(&data, &store).unwrap();
+    assert!(
+        !files.contains_key("entry/plan.json"),
+        "no spec means no entry plan, as before"
+    );
+    for app in ["heimdal", "samba"] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(app) && e.contains("entry spec withheld")),
+            "all-drop must name {app} loudly instead of vanishing: {errors:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry_render_corrupt_contract_isolates_app() {
+    use dxp4800_site::app_contract::ContractStore;
+    use dxp4800_site::generate::gen_entry_with_store;
+    let repo_contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/tool-images");
+    let dir = std::env::temp_dir().join(format!(
+        "dxp4800-entry-corrupt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(
+        repo_contracts.join("dxp4800-ldap.app.yaml"),
+        dir.join("dxp4800-ldap.app.yaml"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("dxp4800-samba.app.yaml"), "app: [unclosed\n").unwrap();
+    let store = ContractStore::local(&dir);
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "apps": [
+            {"name": "ldap", "image": "ghcr.io/chalharu/dxp4800-ldap:0.1.0", "enabled": true},
+            {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
+        ],
+    });
+    let (files, errors) = gen_entry_with_store(&data, &store).unwrap();
+    assert!(
+        errors.iter().any(|e| e.contains("app samba")),
+        "corrupt samba contract must fail loud: {errors:?}"
+    );
+    let plan = files
+        .get("entry/plan.json")
+        .expect("healthy ldap still renders");
+    let plan: Value = serde_json::from_slice(&plan.0).unwrap();
+    assert!(plan.get("ldap").is_some() && plan.get("samba").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry_render_recovers_all_specs_once_contracts_resolve() {
+    use dxp4800_site::app_contract::ContractStore;
+    use dxp4800_site::generate::gen_entry_with_store;
+    // Recovery shape: after the missing images pull, every contract
+    // resolves and the new generation carries heimdal/samba again, so the
+    // ctdb newcomer finds its spec and the closed state does not persist.
+    let repo_contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/tool-images");
+    let store = ContractStore::local(&repo_contracts);
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "apps": [
+            {"name": "ldap", "image": "ghcr.io/chalharu/dxp4800-ldap:0.1.0", "enabled": true},
+            {"name": "heimdal", "image": "ghcr.io/chalharu/dxp4800-heimdal:0.1.0", "enabled": true},
+            {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
+            {"name": "lego", "image": "ghcr.io/chalharu/dxp4800-lego:0.1.0", "enabled": true},
+        ],
+    });
+    let (files, errors) = gen_entry_with_store(&data, &store).unwrap();
+    assert!(
+        errors.is_empty(),
+        "resolved contracts render quietly: {errors:?}"
+    );
+    let plan = files
+        .get("entry/plan.json")
+        .expect("full entry plan renders");
+    let plan: Value = serde_json::from_slice(&plan.0).unwrap();
+    for app in ["ldap", "heimdal", "samba", "lego"] {
+        assert!(plan.get(app).is_some(), "recovered render must carry {app}");
+    }
+}
+
+#[test]
+fn newcomer_missing_spec_cause_discriminates_render_gap() {
+    use dxp4800_site::entry::EntrySpec;
+    use dxp4800_site::lifecycle::newcomer_missing_spec_cause;
+    use std::collections::BTreeMap;
+    let old_specs: BTreeMap<String, EntrySpec> = BTreeMap::new();
+    let spec_of = |app: &str| EntrySpec {
+        app: app.to_string(),
+        switch: "ctdb".to_string(),
+        vip: "10.89.0.10".to_string(),
+        container_ip: "10.89.1.10".to_string(),
+        ports: vec![],
+        probe: None,
+        drain: None,
+        instance_id: "abcdef01".to_string(),
+        host_network: false,
+    };
+    let root = std::env::temp_dir().join(format!(
+        "dxp4800-entry-cause-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    // dd72 shape: the new generation has no entry/plan.json at all.
+    let gen_empty = root.join("gen-empty");
+    std::fs::create_dir_all(&gen_empty).unwrap();
+    let cause = newcomer_missing_spec_cause(&gen_empty, "samba", &old_specs);
+    assert!(cause.contains("no entry/plan.json"), "{cause}");
+    assert!(
+        cause.contains("no generation has carried a spec"),
+        "{cause}"
+    );
+    // Rendered plan without samba, old plan without samba: first render pending.
+    let gen_partial = root.join("gen-partial");
+    std::fs::create_dir_all(gen_partial.join("entry")).unwrap();
+    std::fs::write(
+        gen_partial.join("entry/plan.json"),
+        r#"{"ldap":{"app":"ldap","switch":"single-writer","vip":"10.89.0.10","container_ip":"10.89.1.11","ports":[],"probe":null,"instance_id":"abcdef02"}}"#,
+    )
+    .unwrap();
+    let cause = newcomer_missing_spec_cause(&gen_partial, "samba", &old_specs);
+    assert!(cause.contains("has no samba entry"), "{cause}");
+    assert!(
+        cause.contains("no generation has carried a spec"),
+        "{cause}"
+    );
+    // Same gap, but the old generation carried samba: regression, re-render pending.
+    let mut old_with = BTreeMap::new();
+    old_with.insert("samba".to_string(), spec_of("samba"));
+    let cause = newcomer_missing_spec_cause(&gen_partial, "samba", &old_with);
+    assert!(
+        cause.contains("old generation still carries a spec"),
+        "{cause}"
+    );
+    // Corrupt plan.json is told apart from a missing app entry.
+    std::fs::write(gen_partial.join("entry/plan.json"), "{not json").unwrap();
+    let cause = newcomer_missing_spec_cause(&gen_partial, "samba", &old_with);
+    assert!(cause.contains("corrupt"), "{cause}");
+    // Unparsable samba entry is told apart from a missing one.
+    std::fs::write(gen_partial.join("entry/plan.json"), r#"{"samba":null}"#).unwrap();
+    let cause = newcomer_missing_spec_cause(&gen_partial, "samba", &old_with);
+    assert!(cause.contains("unparsable samba entry"), "{cause}");
+    let _ = std::fs::remove_dir_all(&root);
+}

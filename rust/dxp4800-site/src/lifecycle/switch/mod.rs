@@ -7,12 +7,12 @@ mod peers;
 mod settle;
 mod watchdog;
 
-pub use entries::check_generation_ip_collisions;
 pub(crate) use entries::{
     build_rollback_old_nft, close_and_apply_old_entries, close_generation_entries,
     commit_entry_specs, effective_commit_specs, entry_specs_from, push_switch_trace, quadlet_ip,
     stop_blocked_app, verify_close_set_absent_from_files,
 };
+pub use entries::{check_generation_ip_collisions, newcomer_missing_spec_cause};
 pub(crate) use peers::{
     clear_ctdb_switch_active, ctdb_post_switch_settled, load_old_app_plan, mark_ctdb_switch_active,
     restore_ctdb_old_peers, stale_peer_holders, write_ctdb_peers_file,

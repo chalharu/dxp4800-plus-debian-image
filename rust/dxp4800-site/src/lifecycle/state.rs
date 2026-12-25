@@ -844,8 +844,14 @@ pub fn start_enabled_apps(
             // contract, so refuse loudly through the same rollback as a
             // peers-write failure instead of writing a wrong peers file.
             let Some(new_spec) = new_specs.get(name) else {
+                // Discriminate the cause: the plan exists here, so the
+                // contract resolved at switch time. A missing spec is
+                // always a render-time gap (image unpulled at render,
+                // pulled later in phase 2) or a corrupt plan entry —
+                // never a wrong peers file, and never silent.
+                let cause = newcomer_missing_spec_cause(new_gen, name, &old_specs);
                 errors.push(format!(
-                    "app {name}: overlap peers refused: entry spec missing; refusing to start a newcomer without its own cluster address"
+                    "app {name}: overlap peers refused: entry spec missing ({cause}); refusing to start a newcomer without its own cluster address"
                 ));
                 failed.insert(name.clone());
                 rollback_switch(

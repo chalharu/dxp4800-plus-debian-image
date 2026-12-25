@@ -203,13 +203,30 @@ fn valid_ipv4(s: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
-pub fn resolve_entry_specs(
+/// Entry specs plus per-app entry errors (loud, never silent).
+///
+/// A contract that cannot be resolved for an ENABLED app is a loud per-app
+/// error here, not a silent skip: the render happens before the phase-2
+/// pull with `--pull=never` resolution, so an image that is not pulled yet
+/// (new digest with a deferred/failed pre-pull, or a locally missing image
+/// the pre-pull skipped) used to vanish from `entry/plan.json` with no
+/// error at all (`Err(_) => continue`). Once the old generation's plan
+/// also lacks the spec, no later preserve can restore it and every ctdb
+/// newcomer for that app is refused forever. The error names the cause so
+/// the operator can tell "not pulled yet" from "contract corrupt".
+/// Contracts without an `entry` section (plugins, jobs) still skip
+/// quietly: they have no entry by design, and the lifecycle settles
+/// non-ctdb plans without a spec quietly and correctly.
+pub fn resolve_entry_specs_report(
     data: &Value,
     store: &crate::app_contract::ContractStore,
-) -> Result<Vec<EntrySpec>, String> {
+) -> (Vec<EntrySpec>, Vec<String>) {
     let mut out = Vec::new();
+    let mut errors = Vec::new();
+    let mut errored: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut with_entry: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {
-        return Ok(out);
+        return (out, errors);
     };
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
@@ -219,13 +236,24 @@ pub fn resolve_entry_specs(
             continue;
         };
         let image = app.get("image").and_then(Value::as_str).unwrap_or("");
-        let contract = match store.resolve(name, image) {
+        let decl = match store.resolve_diag(name, image) {
             Ok(c) => c.decl,
-            Err(_) => continue,
+            Err(e) => {
+                let detail = match e.kind {
+                    crate::app_contract::ContractErrorKind::ImageUnavailable => format!(
+                        "image {image} not pulled locally (pre-pull deferred or failed); entry DNAT withheld until the image pulls"
+                    ),
+                    _ => e.message.clone(),
+                };
+                errors.push(format!("app {name}: entry spec withheld: {detail}"));
+                errored.insert(name.to_string());
+                continue;
+            }
         };
-        let Some(entry) = contract.get("entry").and_then(Value::as_object) else {
+        let Some(entry) = decl.get("entry").and_then(Value::as_object) else {
             continue;
         };
+        with_entry.insert(name.to_string());
         let switch = entry
             .get("switch")
             .and_then(Value::as_str)
@@ -237,13 +265,19 @@ pub fn resolve_entry_specs(
             .unwrap_or("")
             .to_string();
         if !valid_ipv4(&vip) {
-            return Err(format!("app {name}: entry.vip missing/invalid in contract"));
+            errors.push(format!(
+                "app {name}: entry spec withheld: entry.vip missing/invalid in contract"
+            ));
+            errored.insert(name.to_string());
+            continue;
         }
         let octet = entry.get("ip_octet").and_then(Value::as_u64).unwrap_or(0) as u8;
         if octet == 0 {
-            return Err(format!(
-                "app {name}: entry.ip_octet missing/invalid in contract"
+            errors.push(format!(
+                "app {name}: entry spec withheld: entry.ip_octet missing/invalid in contract"
             ));
+            errored.insert(name.to_string());
+            continue;
         }
         let ports = entry
             .get("ports")
@@ -263,10 +297,16 @@ pub fn resolve_entry_specs(
         let probe = entry
             .get("probe")
             .and_then(|p| serde_json::from_value::<ProbeSpec>(p.clone()).ok());
-        let drain = Some(resolve_drain_policy(name, &contract, app.get("drain"))?);
-        let inst = instance_id(app, &contract);
-        let host_network =
-            contract.pointer("/network/default").and_then(Value::as_str) == Some("host");
+        let drain = match resolve_drain_policy(name, &decl, app.get("drain")) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                errors.push(format!("app {name}: entry spec withheld: {e}"));
+                errored.insert(name.to_string());
+                continue;
+            }
+        };
+        let inst = instance_id(app, &decl);
+        let host_network = decl.pointer("/network/default").and_then(Value::as_str) == Some("host");
         out.push(EntrySpec {
             app: name.to_string(),
             switch,
@@ -280,18 +320,51 @@ pub fn resolve_entry_specs(
         });
     }
     out.sort_by(|a, b| a.app.cmp(&b.app));
-    // Generation IP collisions are fatal: two apps must never share one
-    // container address (the bridge routes traffic to a single endpoint).
+    // Generation IP collisions withhold the later app's spec loudly: two
+    // apps must never share one container address (the bridge routes
+    // traffic to a single endpoint). Only the colliding app is degraded;
+    // the first app's entry is unaffected.
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for spec in &out {
-        if let Some(prev) = seen.insert(spec.container_ip.clone(), spec.app.clone()) {
-            return Err(format!(
-                "entry: container IP collision {} between apps {} and {} (refusing ambiguous DNAT)",
-                spec.container_ip, prev, spec.app
+    let mut deduped: Vec<EntrySpec> = Vec::new();
+    for spec in out {
+        if let Some(prev) = seen.get(&spec.container_ip) {
+            errors.push(format!(
+                "app {}: entry spec withheld: container IP collision {} with app {prev} (refusing ambiguous DNAT)",
+                spec.app, spec.container_ip
+            ));
+            errored.insert(spec.app.clone());
+            continue;
+        }
+        seen.insert(spec.container_ip.clone(), spec.app.clone());
+        deduped.push(spec);
+    }
+    out = deduped;
+    // Final sweep: every enabled app whose contract carries an `entry`
+    // section must leave this function either with a spec or with a loud
+    // per-app error. A silent drop here is what closed apps permanently.
+    for name in with_entry {
+        if !out.iter().any(|s| s.app == name) && !errored.contains(&name) {
+            errors.push(format!(
+                "app {name}: entry spec withheld: no spec rendered and no cause recorded (internal error; refusing silent drop)"
             ));
         }
     }
-    Ok(out)
+    (out, errors)
+}
+
+/// Fail-closed wrapper: any per-app entry error fails the whole call.
+/// Render paths that tolerate per-app failure use
+/// [`resolve_entry_specs_report`] and degrade per app instead.
+pub fn resolve_entry_specs(
+    data: &Value,
+    store: &crate::app_contract::ContractStore,
+) -> Result<Vec<EntrySpec>, String> {
+    let (specs, errors) = resolve_entry_specs_report(data, store);
+    if errors.is_empty() {
+        Ok(specs)
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Generate nftables DNAT rules: LAN scopes from each host LAN IP to the

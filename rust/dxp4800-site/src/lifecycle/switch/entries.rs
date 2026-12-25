@@ -62,6 +62,56 @@ pub(crate) fn push_switch_trace(
     list.push(Value::Object(obj));
 }
 
+/// Discriminate a ctdb newcomer's missing entry spec so the operator can
+/// tell the three causes apart without guessing:
+/// - the new generation has no `entry/plan.json` at all (render dropped
+///   every spec: images unpulled at render time, pulled later in phase 2);
+/// - the plan exists but is corrupt/unreadable, or parses yet carries no
+///   usable spec for this app (render gap or corrupt entry);
+/// - whether any older generation ever carried a spec (first render still
+///   pending) or the new generation dropped one the old generation had
+///   (re-render pending; the next converge heals it once the image pulls).
+pub fn newcomer_missing_spec_cause(
+    new_gen: &Path,
+    name: &str,
+    old_specs: &BTreeMap<String, EntrySpec>,
+) -> String {
+    let plan_path = new_gen.join("entry/plan.json");
+    let old_hint = if old_specs.contains_key(name) {
+        "the old generation still carries a spec for this app (the new generation dropped it; next converge re-renders after the pull)"
+    } else {
+        "no generation has carried a spec for this app yet (first render pending after the image pull)"
+    };
+    let text = match std::fs::read_to_string(&plan_path) {
+        Err(_) => {
+            return format!(
+                "the new generation has no entry/plan.json at all (render dropped every spec); {old_hint}"
+            );
+        }
+        Ok(t) => t,
+    };
+    let parsed: Value = match serde_json::from_str(&text) {
+        Err(e) => {
+            return format!("the new generation entry/plan.json is corrupt ({e}); {old_hint}");
+        }
+        Ok(v) => v,
+    };
+    let entry = parsed.get(name);
+    if entry.is_none() {
+        return format!(
+            "the new generation entry/plan.json has no {name} entry (render dropped it although the contract resolves now); {old_hint}"
+        );
+    }
+    match serde_json::from_value::<EntrySpec>(entry.cloned().unwrap()) {
+        Err(e) => format!(
+            "the new generation entry/plan.json carries an unparsable {name} entry ({e}); {old_hint}"
+        ),
+        Ok(_) => format!(
+            "the new generation entry/plan.json carries an entry for {name} that failed spec validation; {old_hint}"
+        ),
+    }
+}
+
 pub(crate) fn entry_specs_from(generation: &Path) -> BTreeMap<String, EntrySpec> {
     let mut out = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(generation.join("entry/plan.json")) else {

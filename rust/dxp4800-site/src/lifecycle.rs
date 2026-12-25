@@ -24,7 +24,6 @@ pub(crate) use state::{
 };
 pub use state::{start_enabled_apps, verify_quiescent};
 mod switch;
-pub use switch::check_generation_ip_collisions;
 pub(crate) use switch::{
     build_rollback_old_nft, clear_ctdb_switch_active, close_and_apply_old_entries,
     close_generation_entries, commit_entry_specs, ctdb_post_switch_settled, effective_commit_specs,
@@ -33,6 +32,7 @@ pub(crate) use switch::{
     rollback_switch, stale_peer_holders, stop_blocked_app, verify_close_set_absent_from_files,
     wait_new_ctdb_solo, wait_old_ctdb_settled, write_ctdb_peers_file,
 };
+pub use switch::{check_generation_ip_collisions, newcomer_missing_spec_cause};
 
 pub fn lifecycle_enforced() -> bool {
     if std::env::var("DXP4800_ALLOW_ENV").as_deref() != Ok("1") {
