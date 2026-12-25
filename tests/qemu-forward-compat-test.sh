@@ -989,6 +989,18 @@ echo "==> Phase D: bridge network persists on read-only rootfs"
 ssh_root "test -f /usr/share/containers/containers.conf.d/dxp4800-network.conf" \
     || { echo "FAIL: Phase D — network config drop-in missing from image (fix not active?)" >&2; exit 1; }
 echo "PASS: Phase D — network config drop-in baked into image"
+# Harness provisioning (not under test): production mounts
+# /var/lib/containers from @containers (fstab); the test disk does not
+# provide that mount (nofail skips it), so guarantee the same writability
+# production has — like the tank pool created in Phase B. Prefer the
+# production subvolume mount; fall back to tmpfs (podman storage works
+# on both, and only the network-definition path is under test).
+provision_container_storage() {
+    ssh_root "mount | grep -q ' on /var/lib/containers ' || sudo mount -o subvol=@containers LABEL=dxp4800-root /var/lib/containers 2>/dev/null || sudo mount -t tmpfs tmpfs /var/lib/containers" \
+        || { echo "FAIL: Phase D — cannot provision writable container storage" >&2; exit 1; }
+}
+provision_container_storage
+echo "PASS: Phase D — container storage writable (production mount shape)"
 # Ownership: a hand-placed link that is not part of the active generation
 # is pruned by the generator — the link namespace is generation-owned, so
 # converge deleting a manual placement is intended, not a bug.
@@ -1038,6 +1050,9 @@ ssh_root "reboot" >/dev/null 2>&1 || true
 echo "==> Boot 4: bridge network recovers unattended (no manual mount/create)"
 wait_boot_count 2 "${TIMEOUT}" || exit 1
 wait_ssh_admin 600 || exit 1
+# Re-provision container storage after the reboot (tmpfs did not survive;
+# on the real machine fstab remounts @containers automatically).
+provision_container_storage
 # The tmpfs definition is gone after reboot (expected: nothing stale persists).
 if ssh_root "sudo podman network exists dxp4800-net" 2>/dev/null; then
     echo "FAIL: Boot 4 — network survived reboot (stale state leaked across boots?)" >&2
@@ -1049,6 +1064,9 @@ echo "PASS: Boot 4 — reboot cleared the tmpfs definition (no stale state)"
 ssh_root "sudo systemctl start dxp4800-net-network.service && sudo podman network exists dxp4800-net" \
     || { echo "FAIL: Boot 4 — production unit path did not restore the network" >&2; exit 1; }
 echo "PASS: Boot 4 — network restored via the production unit (unattended recovery)"
+# The probe image lived on the pre-reboot storage; re-pull by digest.
+ssh_root "sudo podman pull --quiet docker.io/library/hello-world@sha256:8c1bdbe92e92a6c632bd8ece95b3547a40c7607df1e44fd91f649a030a4abdd1" > /tmp/fwd-net-pull4.log 2>&1 \
+    || { echo "FAIL: Boot 4 — cannot re-pull probe image (guest said:)" >&2; sed 's/^/    /' /tmp/fwd-net-pull4.log >&2; exit 1; }
 ssh_root "sudo podman run --rm --network dxp4800-net docker.io/library/hello-world@sha256:8c1bdbe92e92a6c632bd8ece95b3547a40c7607df1e44fd91f649a030a4abdd1" > /tmp/fwd-net-run4.log 2>&1 \
     || { echo "FAIL: Boot 4 — container attach after recovery failed (guest said:)" >&2; sed 's/^/    /' /tmp/fwd-net-run4.log >&2; exit 1; }
 grep -q "Hello from Docker!" /tmp/fwd-net-run4.log \
