@@ -1047,7 +1047,7 @@ echo "PASS: Phase D — container started through the bridge network"
 # bridge apps are declared (Rust proves converge emits exactly these
 # bytes and the real quadlet generator accepts them): from here on the
 # guest exercises the production unit lifecycle on the read-only rootfs.
-ssh_root "printf '[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n' | sudo tee /persist/system-persist/current/quadlets/dxp4800-net.network >/dev/null && sudo systemctl daemon-reload && test -L /run/containers/systemd/dxp4800-net.network && echo LINKED" \
+ssh_root "sudo mkdir -p /persist/system-persist/current/quadlets && printf '[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n' | sudo tee /persist/system-persist/current/quadlets/dxp4800-net.network >/dev/null && sudo systemctl daemon-reload && test -L /run/containers/systemd/dxp4800-net.network && echo LINKED" \
     || { echo "FAIL: Phase D — generation-placed network unit not linked" >&2; exit 1; }
 echo "PASS: Phase D — generation-placed network unit linked (production path)"
 # Unattended recovery: reboot with no hands on the machine. /run is
