@@ -19,3 +19,13 @@ LABEL=ESP_DXP4800   /efi                 vfat   defaults,nofail,x-systemd.device
 # /var/tmp must stay writable on a read-only root (tmpfs instead of Debian's
 # persistent default); see docs/architecture.md "read-only slots".
 tmpfs               /var/tmp             tmpfs  defaults,nosuid,nodev,mode=1777,noexec                                  0  0
+# Podman network definitions must be writable on a read-only root: the
+# compiled-in default (/etc/containers/networks) would otherwise silently
+# discard `podman network create` (rc=0, nothing in `podman network ls`).
+# A containers.conf drop-in cannot do this: the pinned podman 5.4 binary
+# reads no containers.conf.d directory (verified against its config keys),
+# so the fix lives at the filesystem layer on the default path.
+# The definition itself is declarative (quadlets/dxp4800-net.network, same
+# bytes every boot), so tmpfs is correct: the -network.service unit
+# recreates it on every boot and no stale state can accumulate.
+tmpfs               /etc/containers/networks tmpfs  defaults,nosuid,nodev,mode=0755                                     0  0

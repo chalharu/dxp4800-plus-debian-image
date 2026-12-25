@@ -19,6 +19,22 @@ pub const SAFE_PROPS: &[&str] = &[
     "primarycache",
     "snapdir",
 ];
+/// Properties that exist only on filesystem datasets. They must never be
+/// attached to a zvol (as defaults or explicit values): `zfs set` of any
+/// of them on a volume fails with "'...' does not apply to datasets of
+/// this type", which turns an approved adoption into a hard apply error
+/// (alpha.16.2: tank/k8s). `primarycache`, `compression` and `sync` are
+/// valid on volumes and stay applicable; `volblocksize` is create-time
+/// only and travels with `volsize`.
+pub const FILESYSTEM_ONLY_PROPS: &[&str] = &[
+    "xattr",
+    "acltype",
+    "atime",
+    "relatime",
+    "snapdir",
+    "mountpoint",
+    "canmount",
+];
 pub const DESTRUCTIVE_PROPS: &[&str] = &[
     "sync",
     "readonly",
@@ -105,6 +121,12 @@ pub fn parse_desired(text: &str) -> Result<Vec<Desired>, String> {
                 return Err("datasets entry without name".to_string());
             }
             for (k, v) in defaults {
+                // Filesystem-only defaults never attach to a zvol: even
+                // one of them turns the zvol's first converge into a hard
+                // `zfs set` failure (alpha.16.2).
+                if d.kind == "zvol" && FILESYSTEM_ONLY_PROPS.contains(&k.as_str()) {
+                    continue;
+                }
                 d.props.entry(k.clone()).or_insert_with(|| v.clone());
             }
             out.push(d);
@@ -157,7 +179,14 @@ pub fn parse_desired(text: &str) -> Result<Vec<Desired>, String> {
         let Some(d) = cur.as_mut() else { continue };
         match key {
             "type" => d.kind = val,
-            "mountpoint" => d.mountpoint = Some(val),
+            "mountpoint" => {
+                if d.kind == "zvol" {
+                    return Err(format!(
+                        "datasets file: property {key:?} does not apply to zvol datasets"
+                    ));
+                }
+                d.mountpoint = Some(val);
+            }
             "volsize" => d.volsize = Some(val),
             "volblocksize" => {
                 d.props.insert(key.to_string(), val);
@@ -167,6 +196,14 @@ pub fn parse_desired(text: &str) -> Result<Vec<Desired>, String> {
             "name" => {}
             "quota" | "compression" | "xattr" | "acltype" | "relatime" | "atime"
             | "primarycache" | "sync" | "readonly" | "canmount" | "refquota" | "reservation" => {
+                // An explicitly declared filesystem-only property on a
+                // zvol is an operator error: fail closed at parse time
+                // instead of failing at `zfs set` during apply.
+                if d.kind == "zvol" && FILESYSTEM_ONLY_PROPS.contains(&key) {
+                    return Err(format!(
+                        "datasets file: property {key:?} does not apply to zvol datasets"
+                    ));
+                }
                 d.props.insert(key.to_string(), val);
             }
             other => return Err(format!("datasets file: unknown key {other:?}")),
@@ -201,7 +238,22 @@ pub fn parse_size_bytes(s: &str) -> Option<u64> {
 }
 
 fn desired_props(d: &Desired) -> BTreeMap<String, String> {
-    let mut p = d.props.clone();
+    let mut p = BTreeMap::new();
+    for (k, v) in &d.props {
+        // Defense in depth behind the parse-time filter: no
+        // filesystem-only property ever reaches a zvol's plan, even if
+        // the declaration ordered `type:` after the property lines.
+        if d.kind == "zvol" && FILESYSTEM_ONLY_PROPS.contains(&k.as_str()) {
+            continue;
+        }
+        p.insert(k.clone(), v.clone());
+    }
+    if d.kind == "zvol" {
+        if let Some(v) = &d.volsize {
+            p.insert("volsize".to_string(), v.clone());
+        }
+        return p;
+    }
     if let Some(mp) = &d.mountpoint {
         p.insert("mountpoint".to_string(), mp.clone());
     }
@@ -242,12 +294,41 @@ pub fn build_plan(
                 }
             }
             if k == "volsize" {
+                // Numeric comparison: the declaration ("1G") never
+                // string-matches `zfs get -p` ("1073741824"). An equal
+                // value is not a change at all (otherwise every managed
+                // zvol would hold destructively forever, and an approved
+                // adoption would never heal — alpha.16.2 tank/k8s).
+                // Growth converges automatically (online-safe, never
+                // destructive); only shrinkage is destructive (plus the
+                // in-use shrink guard at apply).
+                match (parse_size_bytes(want), parse_size_bytes(&have)) {
+                    (Some(w), Some(h)) if w == h => continue,
+                    (Some(w), Some(h)) if w > h => {
+                        changes.insert(k.clone(), want.clone());
+                        continue;
+                    }
+                    _ => destructive = true,
+                }
+            }
+            if k == "volblocksize" {
+                // Create-time-only property: it can ride `zfs create -o`
+                // but never `zfs set` (even the current value is
+                // rejected). Compare numerically (declaration "16k" vs
+                // `zfs get -p` "16384") so an equal value adds no change;
+                // a real drift holds loudly instead of failing at apply.
                 let want_b = parse_size_bytes(want);
                 let have_b = parse_size_bytes(&have);
-                if let (Some(w), Some(h)) = (want_b, have_b)
-                    && w < h
-                {
-                    destructive = true;
+                match (want_b, have_b) {
+                    (Some(w), Some(h)) if w == h => continue,
+                    _ => {
+                        hold_reason = Some(
+                            "volblocksize is create-time only; recreate the zvol to change it"
+                                .to_string(),
+                        );
+                        changes.insert(k.clone(), want.clone());
+                        continue;
+                    }
                 }
             }
             if DESTRUCTIVE_PROPS.contains(&k.as_str()) || k == "mountpoint" {
@@ -422,6 +503,11 @@ pub fn build_plan(
                 }
                 let desired_item = desired.iter().find(|d| d.name == item.dataset);
                 let mut changes = desired_item.map(desired_props).unwrap_or_default();
+                // volblocksize is create-time only: plan-time comparison
+                // already held any drift, so an equal value must not be
+                // re-set here (`zfs set volblocksize` fails even for the
+                // current value).
+                changes.remove("volblocksize");
                 changes.insert(PROVENANCE_PROP.to_string(), "1".to_string());
                 item.changes = changes;
                 item.action = Action::SetProps;
@@ -746,6 +832,7 @@ fn read_current(
             for (k, out_key) in [
                 ("used", "used"),
                 ("volsize", "volsize"),
+                ("volblocksize", "volblocksize"),
                 ("quota", "quota"),
                 ("compression", "compression"),
                 ("xattr", "xattr"),
