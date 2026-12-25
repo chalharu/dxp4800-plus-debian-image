@@ -935,10 +935,13 @@ echo "PASS: Boot 3 — nothing held (adoption complete)"
 ssh_root "test ! -f /persist/dxp4800-converge/last-converge-degraded.json" \
     || { echo "FAIL: Boot 3 — degraded marker left behind" >&2; exit 1; }
 echo "PASS: Boot 3 — no degraded marker (converge success)"
-# A NEW mutating success receipt beyond the pre-boot-2 baseline proves the
-# boot-time run converged (not a leftover from an earlier run).
-receipt_names > /tmp/fwd-receipts-boot2.log || true
-grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot2.log > /tmp/fwd-boot2-success.log || true
+# A NEW success receipt beyond the pre-boot-3 baseline proves the
+# boot-time run converged (not a leftover from an earlier run). Boot 3 is
+# legitimately quiet (declaration == generation after the boot-2 heal), so
+# the no-change receipt counts — it is still a fresh, successful run, and
+# the bless plus held:0 plus mounts above prove what it converged.
+receipt_names > /tmp/fwd-receipts-boot3.log || true
+grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+(-nochange)?\.json$' /tmp/fwd-receipts-boot3.log > /tmp/fwd-boot3-success.log || true
 grep -vxFf /tmp/fwd-receipts-preboot3.log /tmp/fwd-boot3-success.log > /tmp/fwd-boot3-new.log || true
 if ! grep -q . /tmp/fwd-boot3-new.log; then
     echo "FAIL: Boot 3 — no NEW success receipt from the boot-time run" >&2
