@@ -264,12 +264,10 @@ pub fn quota_effective_bytes(s: &str) -> Option<u64> {
 ///
 /// Premise: the target line runs an OpenZFS version where these aliases
 /// hold (observed on the real machine: `zfs set xattr=sa acltype=posixacl`
-/// succeeds but reads back as `on`/`posix` with `source=local`):
-/// - `acltype`: `posixacl` -> `posix`
-/// - `xattr`: `sa` -> `on`
-/// Decision material when the alias does not hold: on that host
-/// `zfs set xattr=sa acltype=posixacl <ds>` followed by
-/// `zfs get -H -o value xattr,acltype <ds>` reads back literally
+/// succeeds but reads back as `on`/`posix` with `source=local`). The two
+/// mappings are `acltype`: `posixacl` -> `posix` and `xattr`: `sa` -> `on`.
+/// Decision material when the alias does not hold: on that host `zfs set`
+/// of the alias spellings followed by `zfs get` reads back literally
 /// `sa`/`posixacl`. There the two spellings are distinct settings, so drop
 /// this normalization for that line instead of hiding a real drift.
 pub fn normalize_prop_value(key: &str, value: &str) -> String {
