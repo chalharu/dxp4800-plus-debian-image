@@ -250,6 +250,115 @@ fn dataset_mount_map_parses_filesystems_and_ignores_zvols() {
 }
 
 #[test]
+fn zvol_adoption_sets_only_zvol_applicable_properties() {
+    use dxp4800_site::datasets::{Action, FILESYSTEM_ONLY_PROPS};
+    // Real-machine shape (alpha.16.2): shared filesystem defaults plus a
+    // pre-existing unmanaged zvol (the tank/k8s adoption case). The
+    // filesystem-only defaults must not attach to the zvol: a single one
+    // turns the approved adoption into a hard `zfs set` failure
+    // ("'...' does not apply to datasets of this type").
+    let desired = parse_desired(
+        "pool: tank\ndefaults:\n  compression: lz4\n  xattr: sa\n  acltype: posixacl\n  relatime: \"on\"\n  atime: \"off\"\n  primarycache: metadata\n  sync: standard\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n    snapshot: true\n  - name: tank/k8s\n    type: zvol\n    volsize: 500G\n    volblocksize: 16k\n    compression: lz4\n    sync: standard\n    snapshot: false\n",
+    )
+    .unwrap();
+    // Filesystem entries still inherit every default (no regression).
+    let share = desired.iter().find(|d| d.name == "tank/share").unwrap();
+    for k in ["xattr", "acltype", "relatime", "atime", "primarycache"] {
+        assert!(share.props.contains_key(k), "filesystem keeps default {k}");
+    }
+    // The zvol inherits only zvol-applicable defaults.
+    let k8s = desired.iter().find(|d| d.name == "tank/k8s").unwrap();
+    assert_eq!(k8s.kind, "zvol");
+    for k in k8s.props.keys() {
+        assert!(
+            !FILESYSTEM_ONLY_PROPS.contains(&k.as_str()),
+            "zvol must not inherit filesystem-only default {k}"
+        );
+    }
+    assert!(k8s.props.contains_key("compression"));
+    assert!(k8s.props.contains_key("sync"));
+    // An explicitly declared filesystem-only property on a zvol fails
+    // closed at parse time instead of failing at `zfs set` during apply.
+    assert!(parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/k8s\n    type: zvol\n    volsize: 500G\n    acltype: posixacl\n"
+    )
+    .is_err());
+    assert!(parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/k8s\n    type: zvol\n    volsize: 500G\n    mountpoint: /mnt/tank/k8s\n"
+    )
+    .is_err());
+    // Unmanaged pre-existing zvol in `zfs get -p` read-back shape.
+    let mut current = BTreeMap::new();
+    current.insert(
+        "tank/k8s".to_string(),
+        Current {
+            exists: true,
+            guid: Some("guid-k8s".into()),
+            managed: None,
+            used: None,
+            volsize: Some(500 * 1024 * 1024 * 1024),
+            quota: None,
+            kind: "zvol".into(),
+            props: BTreeMap::from([
+                ("volsize".into(), (500u64 * 1024 * 1024 * 1024).to_string()),
+                ("volblocksize".into(), "16384".into()),
+                ("compression".into(), "lz4".into()),
+                ("sync".into(), "standard".into()),
+            ]),
+            ..Current::default()
+        },
+    );
+    let plan = build_plan(&desired, &current, "sha", None).unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/k8s")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Hold(_)),
+        "unmanaged zvol must be held for adoption: {:?}",
+        item.action
+    );
+    for k in item.changes.keys() {
+        assert!(
+            !FILESYSTEM_ONLY_PROPS.contains(&k.as_str()),
+            "planned zvol change carries filesystem-only property {k} (alpha.16.2)"
+        );
+    }
+    // Adoption needs the destructive double key (volsize rides along);
+    // applying it must pass only zvol-applicable `zfs set` arguments.
+    let approval = json!({
+        "declaration_sha": "sha",
+        "plan_digest": plan.digest,
+        "adopt": ["tank/k8s"],
+        "approve_destructive": ["tank/k8s"]
+    });
+    let adopted = build_plan(&desired, &current, "sha", Some(&approval)).unwrap();
+    let applied = adopted
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/k8s")
+        .unwrap();
+    assert!(
+        matches!(applied.action, Action::SetProps),
+        "approved zvol adoption must converge: {:?}",
+        applied.action
+    );
+    for k in applied.changes.keys() {
+        assert!(
+            !FILESYSTEM_ONLY_PROPS.contains(&k.as_str()),
+            "applied zvol change carries filesystem-only property {k} (alpha.16.2)"
+        );
+    }
+    assert!(
+        !applied.changes.contains_key("volblocksize"),
+        "create-time-only volblocksize must never reach `zfs set`: {:?}",
+        applied.changes
+    );
+    assert!(applied.changes.contains_key("com.dxp4800:managed"));
+}
+
+#[test]
 fn drain_overrun_abort_and_force_are_explicit_and_distinct() {
     // Within grace: normal old drain for both policies.
     for policy in ["abort", "force"] {

@@ -604,13 +604,23 @@ echo "PASS: Phase B — pool tank created (real zpool)"
 # needs the double key). Both are created with explicit mountpoints: the
 # slot root is read-only, so the /<pool>/... defaults cannot be made.
 # timemachine uses mountpoint=none (never mounted, still non-matching, so
-# the destructive path is preserved).
+# the destructive path is preserved). tank/k8s is a pre-existing unmanaged
+# zvol (iSCSI-LUN-shaped): its adoption must set zvol-applicable properties
+# only (alpha.16.2).
 ssh_root "zfs create -o mountpoint=/mnt/tank/share tank/share && echo SHARE_OK" > /tmp/fwd-ds.log 2>&1 \
     || { echo "FAIL: Phase B — cannot create tank/share (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; classify_guest_failure; exit 1; }
 ssh_root "zfs set mountpoint=/mnt/tank/share tank/share && echo SET_OK" >> /tmp/fwd-ds.log 2>&1 \
     || { echo "FAIL: Phase B — cannot set tank/share mountpoint (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; classify_guest_failure; exit 1; }
 ssh_root "zfs create -o mountpoint=none tank/timemachine && zfs list -H -o name" > /tmp/fwd-ds.log 2>&1 \
     || { echo "FAIL: Phase B — cannot create tank/timemachine (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; classify_guest_failure; exit 1; }
+# alpha.16.2 zvol adoption case: filesystem-only defaults attached to a
+# zvol turn the approved adoption into a hard `zfs set` failure, so this
+# fails on the old code (no in-place heal) and passes on the fix.
+ssh_root "zfs create -V 1G tank/k8s && zfs get -H -p -o value volsize tank/k8s" > /tmp/fwd-ds-zvol.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot create tank/k8s zvol (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds-zvol.log >&2; classify_guest_failure; exit 1; }
+grep -qx 1073741824 /tmp/fwd-ds-zvol.log \
+    || { echo "FAIL: Phase B — tank/k8s volsize is not 1G (cell premise broken)" >&2; exit 1; }
+echo "PASS: Phase B — pre-existing zvol present without provenance"
 if grep -qx tank/share /tmp/fwd-ds.log && grep -qx tank/timemachine /tmp/fwd-ds.log; then
     :
 else
@@ -694,6 +704,13 @@ datasets:
     mountpoint: /mnt/tank/timemachine
     snapshot: true
     purpose: time-machine
+  - name: tank/k8s
+    type: zvol
+    volsize: 1G
+    compression: lz4
+    sync: standard
+    snapshot: false
+    purpose: k8s-iscsi-lun
 DSEOF
 # datasets.yaml FIRST: only site.yaml is watched, so the trigger must
 # always see a complete pair (a path run between the two writes would
@@ -736,7 +753,8 @@ while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/n
 done
 echo "PASS: Phase B — digest-bound datasets plan persisted"
 ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held.log 2>/dev/null || true
-if grep -q tank/share /tmp/fwd-held.log && grep -q tank/timemachine /tmp/fwd-held.log; then
+if grep -q tank/share /tmp/fwd-held.log && grep -q tank/timemachine /tmp/fwd-held.log \
+    && grep -q tank/k8s /tmp/fwd-held.log; then
     echo "PASS: Phase B — pre-existing datasets held loud (adoption gate closed)"
 else
     echo "FAIL: Phase B — pre-existing datasets not held (adoption bypassed?)" >&2
@@ -747,7 +765,8 @@ fi
 ssh_root "/usr/libexec/dxp4800/site/dxp4800-site-converge --print-adoption-plan" > /tmp/fwd-template.json 2>/dev/null \
     || { echo "FAIL: Phase B — adoption template unavailable (fix not active?)" >&2; exit 1; }
 if grep -q '"plan_digest"' /tmp/fwd-template.json && grep -q tank/share /tmp/fwd-template.json \
-    && grep -q tank/timemachine /tmp/fwd-template.json; then
+    && grep -q tank/timemachine /tmp/fwd-template.json \
+    && grep -q tank/k8s /tmp/fwd-template.json; then
     :
 else
     echo "FAIL: Phase B — adoption template does not batch every held dataset" >&2
@@ -872,7 +891,7 @@ else
     echo "FAIL: Boot 2 — declared mountpoints not live after approval" >&2
     exit 1
 fi
-ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1" \
+ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/k8s)\" = 1" \
     || { echo "FAIL: Boot 2 — adoption provenance not set" >&2; exit 1; }
 echo "PASS: Boot 2 — batch adoption applied in place (provenance set, double key consumed)"
 ssh_root "test ! -f /persist/dxp4800-converge/datasets-approval.json" \
@@ -916,7 +935,7 @@ else
     echo "FAIL: Boot 3 — declared mountpoints not live" >&2
     exit 1
 fi
-ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1" \
+ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/k8s)\" = 1" \
     || { echo "FAIL: Boot 3 — adoption provenance not set" >&2; exit 1; }
 echo "PASS: Boot 3 — batch adoption applied (provenance set, double key consumed)"
 ssh_root "test ! -f /persist/dxp4800-converge/datasets-approval.json" \
