@@ -16470,7 +16470,8 @@ fn lift_stale_quarantines_matrix() {
     put("quarantine-decl-eeee3333ffff.json", r#"{"sha":"x"}"#);
     put("quarantine-decl-bad.json", r#"{"sha": "#);
     put("other.json", r#"{}"#);
-    let lifted = dxp4800_site::converge::lift_stale_quarantines(&root, Some("0.1.0-alpha.13"));
+    let lifted =
+        dxp4800_site::converge_support::lift_stale_quarantines(&root, Some("0.1.0-alpha.13"));
     assert_eq!(
         lifted.len(),
         3,
@@ -16483,10 +16484,10 @@ fn lift_stale_quarantines_matrix() {
     assert!(root.join("other.json").is_file());
     // No running base known: everything stays.
     put("quarantine-decl-ffff4444eeee.json", r#"{"sha":"x"}"#);
-    let kept = dxp4800_site::converge::lift_stale_quarantines(&root, None);
+    let kept = dxp4800_site::converge_support::lift_stale_quarantines(&root, None);
     assert!(kept.is_empty());
     assert!(root.join("quarantine-decl-ffff4444eeee.json").is_file());
-    let kept2 = dxp4800_site::converge::lift_stale_quarantines(&root, Some(""));
+    let kept2 = dxp4800_site::converge_support::lift_stale_quarantines(&root, Some(""));
     assert!(kept2.is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }

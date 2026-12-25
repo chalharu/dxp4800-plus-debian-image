@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 mod base;
 mod tz;
 use base::*;
-pub use base::{prune_oldest_first, running_release, store_usage_percent, write_back_base_pin};
+pub use base::{prune_oldest_first, store_usage_percent, write_back_base_pin};
 pub use tz::*;
 
 pub const PAUSE_FILE: &str = "dxp4800-converge.pause";
@@ -580,45 +580,6 @@ fn refuse(receipt: &mut Map<String, Value>, text: &str) {
     if let Some(Value::Array(v)) = receipt.get_mut("refused") {
         v.push(Value::String(text.to_string()));
     }
-}
-
-/// Quarantine records whose verdict belongs to an older running base (or to
-/// no recorded base at all, i.e. written before base scoping) no longer
-/// apply: the failure may have been the converger's, not the declaration's
-/// (alpha.16.4: a counted-rollback quarantine froze fetch forever after the
-/// skew underneath was fixed). Lift them with a loud note so the
-/// declaration gets exactly one retry per base; a declaration that still
-/// fails is re-quarantined under the current base and stays quarantined.
-pub fn lift_stale_quarantines(state_dir: &Path, running: Option<&str>) -> Vec<String> {
-    let Some(running) = running.filter(|r| !r.is_empty()) else {
-        return Vec::new();
-    };
-    let mut lifted = Vec::new();
-    let Ok(entries) = std::fs::read_dir(state_dir) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("quarantine-decl-") || !name.ends_with(".json") {
-            continue;
-        }
-        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let recorded_base = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("base").and_then(Value::as_str).map(str::to_string));
-        if recorded_base.as_deref() == Some(running) {
-            continue;
-        }
-        if std::fs::remove_file(entry.path()).is_ok() {
-            lifted.push(format!(
-                "quarantine lifted for declaration {} (recorded under base {}, now running {running}; one loud retry)",
-                &name["quarantine-decl-".len()..name.len() - ".json".len()],
-                recorded_base.as_deref().unwrap_or("unknown"),
-            ));
-        }
-    }
-    lifted.sort();
-    lifted
 }
 
 /// Record a rejected declaration generation (both the YAML sha and the
@@ -1355,7 +1316,9 @@ fn converge(
     // recorded them. A declaration quarantined under an older base (or
     // before base scoping) gets one loud retry instead of freezing fetch
     // forever after the underlying bug was fixed.
-    for lifted in lift_stale_quarantines(&paths.state_dir, running.as_deref()) {
+    for lifted in
+        crate::converge_support::lift_stale_quarantines(&paths.state_dir, running.as_deref())
+    {
         log(&lifted);
         note(receipt, &lifted);
     }
