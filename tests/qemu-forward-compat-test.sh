@@ -1010,8 +1010,10 @@ grep -qx dxp4800br0 /tmp/fwd-net-inspect.log \
 echo "PASS: Phase D — network definition persisted and reads back (no silent success)"
 # Negative control: the read-back primitive must not lie — an absent
 # network reads absent.
-ssh_root "podman network exists dxp4800-net-nope" 2>/dev/null \
-    && { echo "FAIL: Phase D — network exists lies about absent networks" >&2; exit 1; }
+if ssh_root "podman network exists dxp4800-net-nope" 2>/dev/null; then
+    echo "FAIL: Phase D — network exists lies about absent networks" >&2
+    exit 1
+fi
 echo "PASS: Phase D — absent network reads absent (read-back is honest)"
 # Attach a real container through the bridge: the app-start hop the
 # defect broke ("unable to find network").
