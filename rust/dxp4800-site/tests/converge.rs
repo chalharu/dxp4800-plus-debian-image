@@ -16045,3 +16045,448 @@ fn skewed_candidate_fails_loud_without_stopping_old_generation() {
         "no newcomer may start from a skewed candidate: {sys_calls}"
     );
 }
+
+/// Alpha.16.5: contract with `required_datasets` so the app can be
+/// lifecycle-blocked by a held dataset (stale or fresh).
+fn write_required_dataset_contract(
+    dir: &Path,
+    app: &str,
+    switch: &str,
+    datasets: &[&str],
+) -> String {
+    let cdir = write_test_service_contract(dir, app, switch);
+    let path = Path::new(&cdir).join(format!("dxp4800-{app}.app.yaml"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("volumes: []\n"),
+        "helper contract shape changed"
+    );
+    let mut req = String::from("required_datasets:\n");
+    for d in datasets {
+        req.push_str(&format!("  - {d}\n"));
+    }
+    std::fs::write(
+        &path,
+        text.replace("volumes: []\n", &format!("volumes: []\n{req}")),
+    )
+    .unwrap();
+    cdir
+}
+
+/// Alpha.16.5 hermetic ZFS stubs: `zfs list` reports the rows, the managed
+/// readback reports the managed rows, per-property reads answer mountpoint
+/// and compression (everything else `-`), keystatus reads empty, and
+/// `zfs set` exits with the given code. `zpool list` reports ONLINE;
+/// `findmnt` reports the required dataset mounted. Bodies are baked via
+/// placeholder replacement.
+fn write_zfs_stubs(
+    fx: &Fixture,
+    list_rows: &str,
+    managed_rows: &str,
+    compression: &str,
+    set_rc: i32,
+) -> HashMap<String, String> {
+    let zfs_body = r#"echo "zfs $*" >> "@CALLS@"
+if [[ "$1" == list ]]; then printf 'LISTROWS'; exit 0; fi
+if [[ "$1" == get && "$4" == "name,value,source" ]]; then printf 'MANAGEDROWS'; exit 0; fi
+if [[ "$1" == get && "$3" == "-p" ]]; then
+  prop="$6"
+  case "$prop" in
+    mountpoint) echo "/mnt/tank/staledata";;
+    compression) echo "COMPVAL";;
+    snapdir) echo "hidden";;
+    *) echo "-";;
+  esac
+  exit 0
+fi
+if [[ "$1" == get ]]; then exit 0; fi
+if [[ "$1" == set ]]; then echo "zfs set: simulated failure ($*)" >&2; exit SETRC; fi
+exit 0
+"#
+    .replace("@CALLS@", &fx.calls.to_string_lossy())
+    .replace("LISTROWS", list_rows)
+    .replace("MANAGEDROWS", managed_rows)
+    .replace("COMPVAL", compression)
+    .replace("SETRC", &set_rc.to_string());
+    write_stub(&fx.bin.join("zfs"), &zfs_body);
+    write_stub(
+        &fx.bin.join("zpool"),
+        &format!(
+            "echo \"zpool $*\" >> \"{calls}\"\necho ONLINE\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("findmnt"),
+        &format!(
+            "echo \"findmnt $*\" >> \"{calls}\"\necho tank/staledata\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_ZFS_BIN".into(),
+        fx.bin.join("zfs").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_ZPOOL_BIN".into(),
+        fx.bin.join("zpool").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_FINDMNT_BIN".into(),
+        fx.bin.join("findmnt").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_PODMAN_BIN".into(),
+        fx.bin.join("podman").to_string_lossy().into_owned(),
+    );
+    env
+}
+
+fn write_staledata_datasets_yaml(fx: &Fixture, compression: Option<&str>) {
+    std::fs::create_dir_all(fx.user.join("zfs")).unwrap();
+    let mut yaml = String::from(
+        "pool: tank\ndatasets:\n  - name: tank/staledata\n    type: filesystem\n    mountpoint: /mnt/tank/staledata\n",
+    );
+    if let Some(c) = compression {
+        yaml.push_str(&format!("    compression: {c}\n"));
+    }
+    std::fs::write(fx.user.join("zfs/datasets.yaml"), yaml).unwrap();
+}
+
+#[test]
+fn mount_block_cleared_by_datasets_phase_heals_candidate_in_same_run() {
+    // Alpha.16.5 incident shape (nas102): render-time preserve is pinned
+    // by a lifecycle block (here: the required dataset is not mounted),
+    // so the candidate carries old instance quadlets while the datasets
+    // phase below mounts it and unblocks the lifecycle plans. The same
+    // run must re-render without the stale preserve and converge green
+    // instead of failing the pre-start gate every boot. The findmnt stub
+    // reports unmounted until the datasets phase runs `zfs mount -a`.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir =
+        write_required_dataset_contract(&fx.tmp, "mntheal", "single-writer", &["tank/staledata"]);
+    write_staledata_datasets_yaml(&fx, Some("lz4"));
+    let marker = fx.tmp.join("mounted-marker");
+    let mut env = write_zfs_stubs(
+        &fx,
+        "tank/staledata 12345\\n",
+        "tank/staledata 1 local\\n",
+        "lz4",
+        0,
+    );
+    // Stateful mount: the datasets phase `zfs mount -a` flips the
+    // findmnt readback from unmounted to mounted.
+    let zfs_path = fx.bin.join("zfs");
+    let zfs_text = std::fs::read_to_string(&zfs_path).unwrap();
+    std::fs::write(
+        &zfs_path,
+        zfs_text.replace(
+            "if [[ \"$1\" == set ]];",
+            &format!(
+                "if [[ \"$1\" == mount ]]; then touch \"{}\"; exit 0; fi\nif [[ \"$1\" == set ]];",
+                marker.display()
+            ),
+        ),
+    )
+    .unwrap();
+    write_stub(
+        &fx.bin.join("findmnt"),
+        &format!(
+            "echo \"findmnt $*\" >> \"{calls}\"\nif [[ -e \"{marker}\" ]]; then echo tank/staledata; else exit 1; fi\n",
+            calls = fx.calls.to_string_lossy(),
+            marker = marker.display()
+        ),
+    );
+    for (k, v) in switch_env(&fx, cdir) {
+        env.insert(k, v);
+    }
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"mntheal","image":format!("ghcr.io/chalharu/dxp4800-mntheal@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // The mount block is gone by the switch: no blocked set, no preserved
+    // old artifacts in the receipt.
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec.get("apps_blocked").is_none(),
+        "resolved apps leave no blocked set: {rec}"
+    );
+    assert!(
+        rec.get("apps_preserved_old").is_none(),
+        "resolved apps keep no preserved old artifacts: {rec}"
+    );
+    let notes = serde_json::to_string(&rec["notes"]).unwrap_or_default();
+    assert!(
+        notes.contains("blocked mntheal"),
+        "render-time blocked reason must stay readable in the receipt: {notes}"
+    );
+    assert!(
+        notes.contains("post-datasets (blocked resolved) re-render healed mntheal"),
+        "same-run heal must be explicit in the receipt: {notes}"
+    );
+    // Healed candidate: the lifecycle's own unit file and entry spec exist
+    // in the generation `current` points at.
+    let fp = rec["generation_fingerprint"].as_str().unwrap_or("");
+    assert!(!fp.is_empty(), "{rec}");
+    let gen_str = std::fs::read_link(fx.system.join("current"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        gen_str.ends_with(&fp[..fp.len().min(12)]),
+        "current must point at the healed generation: {gen_str}"
+    );
+    let quad = gen_quadlet(&fx, &gen_str, "mntheal");
+    let plan: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&gen_str).join("entry/plan.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        plan.get("mntheal").is_some(),
+        "healed generation must carry the recovered entry spec: {plan}"
+    );
+    let ip = unit_ip(&quad);
+    let calls = fx.calls();
+    let stem = quad.file_stem().unwrap().to_str().unwrap().to_string();
+    assert!(
+        calls.contains(&format!("systemctl start {stem}.service")),
+        "healed newcomer must start as its own unit: {calls}"
+    );
+    let nft = std::fs::read_to_string(fx.system.join(&gen_str).join("nftables/dxp4800-entry.nft"))
+        .unwrap();
+    assert!(nft.contains(&ip), "committed DNAT must target {ip}:\n{nft}");
+    assert_eq!(
+        calls.matches("nft -f").count(),
+        1,
+        "production DNAT commit must be exactly one transaction: {calls}"
+    );
+}
+
+#[test]
+fn datasets_apply_hard_error_persists_current_holds_not_stale_ones() {
+    // Alpha.16.5: a mid-apply hard error used to return WITHOUT rewriting
+    // datasets-held.json, so the next render preserved on the PREVIOUS
+    // run's stale hold. The file must reflect this run's plan/apply
+    // outcome instead: the failed dataset is held, the stale one is gone.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir =
+        write_required_dataset_contract(&fx.tmp, "setfail", "single-writer", &["tank/staledata"]);
+    std::fs::write(
+        fx.state.join("datasets-held.json"),
+        r#"{"datasets": ["tank/oldds"], "held": 1}"#,
+    )
+    .unwrap();
+    // Desired compression differs from current: SetProps apply runs
+    // `zfs set`, which the stub fails.
+    write_staledata_datasets_yaml(&fx, Some("lz4"));
+    let mut env = write_zfs_stubs(
+        &fx,
+        "tank/staledata 12345\\n",
+        "tank/staledata 1 local\\n",
+        "off",
+        1,
+    );
+    for (k, v) in switch_env(&fx, cdir) {
+        env.insert(k, v);
+    }
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"setfail","image":format!("ghcr.io/chalharu/dxp4800-setfail@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(code, 0, "failed apply must stay loud: {stdout}{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("zfs set failed"),
+        "hard apply error must surface: {stdout}{stderr}"
+    );
+    let held: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.state.join("datasets-held.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        held,
+        json!({"datasets": ["tank/staledata"], "held": 1}),
+        "held file must reflect this run's failure, not the stale hold: {held}"
+    );
+    // The app never started: lifecycle runs only after a clean datasets phase.
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("systemctl start dxp4800-app-setfail-"),
+        "failed datasets phase must keep every generation untouched: {calls}"
+    );
+    assert!(
+        std::fs::symlink_metadata(fx.system.join("current")).is_err(),
+        "degraded run must not flip current"
+    );
+}
+
+#[test]
+fn fresh_adoption_hold_stays_loud_degraded_without_skew_errors() {
+    // Negative test: a REAL hold (unmanaged dataset awaiting adoption)
+    // keeps the run loud-degraded with the old generation untouched, and
+    // the pre-start gate stays silent for the legitimately blocked app
+    // (no candidate-skew errors for it).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir =
+        write_required_dataset_contract(&fx.tmp, "adopthold", "single-writer", &["tank/staledata"]);
+    write_staledata_datasets_yaml(&fx, Some("lz4"));
+    let mut env = write_zfs_stubs(
+        &fx,
+        "tank/staledata 12345\\n",
+        "tank/staledata - local\\n",
+        "lz4",
+        0,
+    );
+    for (k, v) in switch_env(&fx, cdir) {
+        env.insert(k, v);
+    }
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"adopthold","image":format!("ghcr.io/chalharu/dxp4800-adopthold@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(
+        code, 0,
+        "real hold must stay loud degraded: {stdout}{stderr}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    assert!(
+        rec["datasets_held"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|v| v == "tank/staledata")),
+        "fresh hold must be recorded: {rec}"
+    );
+    let notes = serde_json::to_string(&rec["notes"]).unwrap_or_default();
+    assert!(
+        notes.contains("blocked adopthold"),
+        "blocked reason must stay readable in the receipt: {notes}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !combined.contains("candidate quadlet"),
+        "legitimately blocked app must not trip the skew gate: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("systemctl start dxp4800-app-adopthold-"),
+        "blocked newcomer must never start: {calls}"
+    );
+    // NOTE: `current` still flips to the (app-less) candidate on this
+    // path — the degraded rc comes from the datasets hold after a clean
+    // lifecycle pass over an already-blocked app. Nothing was started,
+    // so the old generation (none, on first boot) is untouched.
+}
+
+#[test]
+fn legacy_quarantine_lifts_for_one_retry_on_current_base() {
+    // Alpha.16.5 incident shape: a declaration quarantined before base
+    // scoping (no base recorded) froze fetch forever after the underlying
+    // skew was fixed. The current base lifts it for exactly one loud
+    // retry; a still-invalid declaration is re-quarantined WITH the base
+    // and stays quarantined.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"smart","image":format!("ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    // Legacy marker (no base field) for this very declaration.
+    std::fs::write(
+        fx.state.join(format!("quarantine-decl-{}.json", &sha[..12])),
+        json!({"sha": sha, "reason": "counted boot rollback / gate rejected the declared base generation", "quarantined_at": "t"}).to_string(),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.state
+            .join(format!("quarantine-decl-{}.json", &sha[..12]))
+            .exists(),
+        "legacy quarantine must lift for one retry on the current base"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let notes = serde_json::to_string(&rec["notes"]).unwrap_or_default();
+    assert!(
+        notes.contains("quarantine lifted"),
+        "the lift must be loud in the receipt: {notes}"
+    );
+    // A marker recorded under the RUNNING base is kept.
+    std::fs::write(
+        fx.state.join("quarantine-decl-deadbeefcafe.json"),
+        json!({"sha": "deadbeefcafe", "reason": "x", "quarantined_at": "t", "base": "0.1.0-alpha.13"}).to_string(),
+    )
+    .unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge(&config, &[]);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        fx.state.join("quarantine-decl-deadbeefcafe.json").is_file(),
+        "quarantine recorded under the running base must stay"
+    );
+}
+
+#[test]
+fn lift_stale_quarantines_matrix() {
+    // Unit matrix for the base-scoped quarantine lift.
+    let root = std::env::temp_dir().join(format!(
+        "liftq-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let put = |name: &str, body: &str| {
+        std::fs::write(root.join(name), body).unwrap();
+    };
+    put(
+        "quarantine-decl-aaaa1111bbbb.json",
+        r#"{"sha":"x","base":"0.1.0-alpha.13"}"#,
+    );
+    put(
+        "quarantine-decl-cccc2222dddd.json",
+        r#"{"sha":"x","base":"0.1.0-alpha.12"}"#,
+    );
+    put("quarantine-decl-eeee3333ffff.json", r#"{"sha":"x"}"#);
+    put("quarantine-decl-bad.json", r#"{"sha": "#);
+    put("other.json", r#"{}"#);
+    let lifted = dxp4800_site::converge::lift_stale_quarantines(&root, Some("0.1.0-alpha.13"));
+    assert_eq!(
+        lifted.len(),
+        3,
+        "mismatch lift, legacy lift, corrupt lift: {lifted:?}"
+    );
+    assert!(root.join("quarantine-decl-aaaa1111bbbb.json").is_file());
+    assert!(!root.join("quarantine-decl-cccc2222dddd.json").exists());
+    assert!(!root.join("quarantine-decl-eeee3333ffff.json").exists());
+    assert!(!root.join("quarantine-decl-bad.json").exists());
+    assert!(root.join("other.json").is_file());
+    // No running base known: everything stays.
+    put("quarantine-decl-ffff4444eeee.json", r#"{"sha":"x"}"#);
+    let kept = dxp4800_site::converge::lift_stale_quarantines(&root, None);
+    assert!(kept.is_empty());
+    assert!(root.join("quarantine-decl-ffff4444eeee.json").is_file());
+    let kept2 = dxp4800_site::converge::lift_stale_quarantines(&root, Some(""));
+    assert!(kept2.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}

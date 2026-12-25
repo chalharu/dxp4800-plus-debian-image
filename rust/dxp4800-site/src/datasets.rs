@@ -1122,6 +1122,46 @@ fn destroy_preflight(zfs: &str, targets: &BTreeSet<String>) -> BTreeMap<String, 
     blocked
 }
 
+/// Persist the current held set so the next read reflects this plan/apply
+/// outcome. A plan written fresh with zero Holds must clear a stale file;
+/// a hard apply failure must persist the holds known so far instead of
+/// leaving the previous run's file behind (alpha.16.4: plan showed
+/// Noop+SetProps with no Hold while datasets-held.json still pinned the
+/// previous run's hold, freezing preserve on every later render).
+fn persist_held_state(
+    paths: &crate::converge_support::Paths,
+    receipt: &mut serde_json::Map<String, Value>,
+    held_datasets: &BTreeSet<String>,
+) -> Result<(), String> {
+    let held_state = serde_json::json!({
+        "datasets": held_datasets.iter().collect::<Vec<_>>(),
+        "held": held_datasets.len(),
+    });
+    let held_path = paths.state_dir.join("datasets-held.json");
+    if let Err(e) = dxp4800_core::write_json_sorted(&held_path, &held_state, 0o644) {
+        // Never leave a stale held list in place when the new state could
+        // not be persisted; fail loud so callers hold all datasets.
+        let _ = std::fs::remove_file(&held_path);
+        return Err(format!(
+            "datasets-held state write failed (stale held state removed): {e}"
+        ));
+    }
+    if !held_datasets.is_empty() {
+        receipt.insert(
+            "datasets_held".to_string(),
+            Value::Array(
+                held_datasets
+                    .iter()
+                    .map(|d| Value::String(d.clone()))
+                    .collect(),
+            ),
+        );
+    } else if receipt.contains_key("datasets_held") {
+        receipt.remove("datasets_held");
+    }
+    Ok(())
+}
+
 /// Run the integrated datasets phase. Returns held/degraded errors (loud);
 /// `Err` is a hard apply failure (stop before app startup).
 pub fn converge_datasets(
@@ -1160,6 +1200,29 @@ pub fn converge_datasets(
     if let Some(pool) = parse_pool_name(&text)
         && let Err(e) = ensure_pool_imported_and_mounted(&pool)
     {
+        // The plan below is still written Hold-free, but nothing applied:
+        // persist the plan's own Holds (if any) so a stale file from an
+        // older run cannot pin preserve after the import recovers.
+        let plan_holds: BTreeSet<String> = build_plan(
+            &desired,
+            &read_current(&desired, &zfs_bin())
+                .map(|(c, _, _)| c)
+                .unwrap_or_default(),
+            decl_sha,
+            None,
+        )
+        .map(|p| {
+            p.items
+                .iter()
+                .filter(|i| matches!(i.action, Action::Hold(_)))
+                .map(|i| i.dataset.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+        if let Err(we) = persist_held_state(paths, receipt, &plan_holds) {
+            crate::converge_support::err(&we);
+            return Err(we);
+        }
         crate::converge_support::err(&e);
         crate::converge_support::note(receipt, &e);
         return Ok(vec![e]);
@@ -1301,17 +1364,25 @@ pub fn converge_datasets(
         match item.action {
             Action::Destroy => {
                 if !cur.exists {
-                    return Err(format!(
+                    let msg = format!(
                         "zfs destroy target {} disappeared between plan and apply (re-plan required; approval not consumed)",
                         item.dataset
-                    ));
+                    );
+                    held_datasets.insert(item.dataset.clone());
+                    held.push(format!("datasets held: {} ({msg})", item.dataset));
+                    persist_held_state(paths, receipt, &held_datasets)?;
+                    return Err(msg);
                 }
                 // Non-recursive destroy only: preflight proved this target
                 // has no snapshot/unapproved descendant, and approved child
                 // targets were already destroyed deepest-first.
                 let (rc, _out, stderr) = run_capture_checked(&zfs, &["destroy", &item.dataset])?;
                 if rc != 0 {
-                    return Err(format!("zfs destroy failed for {}: {stderr}", item.dataset));
+                    let msg = format!("zfs destroy failed for {}: {stderr}", item.dataset);
+                    held_datasets.insert(item.dataset.clone());
+                    held.push(format!("datasets held: {} ({msg})", item.dataset));
+                    persist_held_state(paths, receipt, &held_datasets)?;
+                    return Err(msg);
                 }
             }
             Action::Create => {
@@ -1335,17 +1406,22 @@ pub fn converge_datasets(
                 let argv: Vec<&str> = args.iter().map(String::as_str).collect();
                 let (rc, _out, stderr) = run_capture_checked(&zfs, &argv)?;
                 if rc != 0 {
-                    return Err(format!("zfs create failed for {}: {stderr}", item.dataset));
+                    let msg = format!("zfs create failed for {}: {stderr}", item.dataset);
+                    held_datasets.insert(item.dataset.clone());
+                    held.push(format!("datasets held: {} ({msg})", item.dataset));
+                    persist_held_state(paths, receipt, &held_datasets)?;
+                    return Err(msg);
                 }
                 let (rc, _out, stderr) = run_capture_checked(
                     &zfs,
                     &["set", &format!("{PROVENANCE_PROP}=1"), &item.dataset],
                 )?;
                 if rc != 0 {
-                    return Err(format!(
-                        "cannot set provenance on {}: {stderr}",
-                        item.dataset
-                    ));
+                    let msg = format!("cannot set provenance on {}: {stderr}", item.dataset);
+                    held_datasets.insert(item.dataset.clone());
+                    held.push(format!("datasets held: {} ({msg})", item.dataset));
+                    persist_held_state(paths, receipt, &held_datasets)?;
+                    return Err(msg);
                 }
             }
             Action::SetProps => {
@@ -1357,7 +1433,11 @@ pub fn converge_datasets(
                 let argv: Vec<&str> = args.iter().map(String::as_str).collect();
                 let (rc, _out, stderr) = run_capture_checked(&zfs, &argv)?;
                 if rc != 0 {
-                    return Err(format!("zfs set failed for {}: {stderr}", item.dataset));
+                    let msg = format!("zfs set failed for {}: {stderr}", item.dataset);
+                    held_datasets.insert(item.dataset.clone());
+                    held.push(format!("datasets held: {} ({msg})", item.dataset));
+                    persist_held_state(paths, receipt, &held_datasets)?;
+                    return Err(msg);
                 }
             }
             Action::Noop | Action::Hold(_) => {}
@@ -1369,31 +1449,6 @@ pub fn converge_datasets(
     if approval.is_some() && !approved_datasets.is_empty() && held.is_empty() {
         consume_approval(&approval_file)?;
     }
-    let held_state = serde_json::json!({
-        "datasets": held_datasets.iter().collect::<Vec<_>>(),
-        "held": held.len(),
-    });
-    let held_path = paths.state_dir.join("datasets-held.json");
-    if let Err(e) = dxp4800_core::write_json_sorted(&held_path, &held_state, 0o644) {
-        // Never leave a stale held list in place when the new state could
-        // not be persisted; fail loud so callers hold all datasets.
-        let _ = std::fs::remove_file(&held_path);
-        return Err(format!(
-            "datasets-held state write failed (stale held state removed): {e}"
-        ));
-    }
-    if !held.is_empty() {
-        receipt.insert(
-            "datasets_held".to_string(),
-            Value::Array(
-                held_datasets
-                    .iter()
-                    .map(|d| Value::String(d.clone()))
-                    .collect(),
-            ),
-        );
-    } else if receipt.contains_key("datasets_held") {
-        receipt.remove("datasets_held");
-    }
+    persist_held_state(paths, receipt, &held_datasets)?;
     Ok(held)
 }

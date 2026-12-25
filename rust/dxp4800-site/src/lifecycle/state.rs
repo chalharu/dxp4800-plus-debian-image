@@ -483,6 +483,12 @@ pub fn start_enabled_apps(
         for r in reasons {
             eprintln!("site-converge: error: {r}");
             errors.push(r.clone());
+            // Alpha.16.5: keep mount/host-path/held reasons (and their
+            // subject datasets) readable in the receipt, not only in the
+            // error list: the alpha.16.4 incident receipt named only
+            // preserved apps, so the hold pinning the preserve could not
+            // be told apart from a contract failure.
+            note_receipt(receipt, &format!("blocked {name}: {r}"));
         }
         failed.insert(name.clone());
     }

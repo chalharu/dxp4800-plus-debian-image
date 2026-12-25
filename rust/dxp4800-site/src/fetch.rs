@@ -535,6 +535,15 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
         ));
         return 1;
     }
+    // Alpha.16.5: quarantine verdicts are scoped to the running base that
+    // recorded them. A declaration quarantined under an older base (or
+    // before base scoping) gets one loud retry here — before the
+    // quarantine refusals below — instead of failing fetch forever after
+    // the underlying bug was fixed.
+    let running = super::converge::running_release(&super::converge::default_paths());
+    for lifted in super::converge::lift_stale_quarantines(state_dir, running.as_deref()) {
+        log(&lifted);
+    }
     let params = match load_fetch_params(Some(site_yaml), defaults) {
         Ok(p) => p,
         Err(e) => {

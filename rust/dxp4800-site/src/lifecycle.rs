@@ -510,13 +510,27 @@ fn app_plan_block_reasons(
     (by_app, Vec::new())
 }
 
+/// Block reasons per app for mount/host-path/held-dataset verification
+/// this run (mount vs host-path vs held and the subject dataset stay
+/// readable in the receipt; the alpha.16.4 incident receipt carried only
+/// names, so the hold behind the preserve could not be told apart).
+pub fn blocked_app_reasons(
+    data: &Value,
+    user_persist: &Path,
+    state_dir: &Path,
+) -> BTreeMap<String, Vec<String>> {
+    let plans = resolve_plans(data);
+    let (blocked, _) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
+    blocked
+}
+
 /// App names blocked by mount/host-path/held-dataset verification this
 /// run (used by generation preservation so a blocked app keeps its old
 /// artifacts and never contributes a new-generation entry IP).
 pub fn blocked_app_names(data: &Value, user_persist: &Path, state_dir: &Path) -> BTreeSet<String> {
-    let plans = resolve_plans(data);
-    let (blocked, _) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
-    blocked.into_keys().collect()
+    blocked_app_reasons(data, user_persist, state_dir)
+        .into_keys()
+        .collect()
 }
 
 /// Converge-owned startup: enforce mount readback + ownership, then start
