@@ -1,0 +1,13 @@
+# Mountpoint keeper: this directory is covered by a tmpfs mount (see
+# /etc/fstab) at every boot.
+#
+# Podman network definitions must be writable on a read-only root, while
+# the compiled-in default path (/etc/containers/networks) would otherwise
+# silently discard `podman network create` (rc=0, nothing in
+# `podman network ls`). The mountpoint itself is baked into the image
+# because nothing can create directories on the read-only /etc at boot.
+#
+# The bridge definition is declarative
+# (quadlets/dxp4800-net.network, same bytes every boot) and is recreated
+# by the dxp4800-net-network.service unit on every boot, so tmpfs state
+# (wiped on reboot) is correct and no stale definitions can accumulate.

@@ -983,12 +983,14 @@ echo "PASS: Boot 3 — slot blessed (counter cleared)"
 
 # ============ Phase D (bridge network on read-only rootfs, alpha.16.2) ===
 echo "==> Phase D: bridge network persists on read-only rootfs"
-# The image fix: podman network state lives on tmpfs via the baked
-# containers.conf drop-in, not on read-only /etc (where create reports
-# success yet persists nothing).
-ssh_root "test -f /usr/share/containers/containers.conf.d/dxp4800-network.conf" \
-    || { echo "FAIL: Phase D — network config drop-in missing from image (fix not active?)" >&2; exit 1; }
-echo "PASS: Phase D — network config drop-in baked into image"
+# The image fix: /etc/containers/networks is a tmpfs mount (fstab), so the
+# compiled-in default path podman writes to is writable despite the
+# read-only root (where create reports success yet persists nothing).
+ssh_root "mount" > /tmp/fwd-mount-etc.log 2>&1 \
+    || { echo "FAIL: Phase D — cannot read guest mounts" >&2; exit 1; }
+grep -q ' on /etc/containers/networks ' /tmp/fwd-mount-etc.log \
+    || { echo "FAIL: Phase D — network state dir not on writable tmpfs (fix not active?)" >&2; exit 1; }
+echo "PASS: Phase D — network state dir on writable tmpfs"
 # Harness provisioning (not under test): production mounts
 # /var/lib/containers from @containers (fstab); the test disk does not
 # provide that mount (nofail skips it), so guarantee the same writability
@@ -996,8 +998,13 @@ echo "PASS: Phase D — network config drop-in baked into image"
 # production subvolume mount; fall back to tmpfs (podman storage works
 # on both, and only the network-definition path is under test).
 provision_container_storage() {
-    ssh_root "mount | grep -q ' on /var/lib/containers ' || sudo mount -o subvol=@containers LABEL=dxp4800-root /var/lib/containers 2>/dev/null || sudo mount -t tmpfs tmpfs /var/lib/containers" \
-        || { echo "FAIL: Phase D — cannot provision writable container storage" >&2; exit 1; }
+    ssh_root "mount" > /tmp/fwd-mount-var.log 2>&1 \
+        || { echo "FAIL: Phase D — cannot read guest mounts" >&2; return 1; }
+    if grep -q ' on /var/lib/containers ' /tmp/fwd-mount-var.log; then
+        return 0
+    fi
+    ssh_root "sudo mount -o subvol=@containers LABEL=dxp4800-root /var/lib/containers 2>/dev/null || sudo mount -t tmpfs tmpfs /var/lib/containers" \
+        || { echo "FAIL: Phase D — cannot provision writable container storage" >&2; return 1; }
 }
 provision_container_storage
 echo "PASS: Phase D — container storage writable (production mount shape)"
