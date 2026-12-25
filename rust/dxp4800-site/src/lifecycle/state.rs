@@ -334,6 +334,62 @@ pub fn start_enabled_apps(
     let old_last_good = read_link_raw(system_persist, "last-good");
     let new_specs: BTreeMap<String, EntrySpec> = entry_specs_from(new_gen);
     let old_specs: BTreeMap<String, EntrySpec> = old_gen.map(entry_specs_from).unwrap_or_default();
+    // Alpha.16.4: the candidate generation must be internally consistent
+    // BEFORE any stop/start. The render runs pre-pull with `--pull=never`
+    // resolution, so a not-yet-pulled image used to render a partial
+    // generation (preserved OLD instance quadlet names, withheld entry
+    // specs) while these plans resolve POST-pull contracts (new instance
+    // names). Starting from that skewed candidate failed mid-switch in
+    // pre-start volume revalidation — after earlier apps may already have
+    // been stopped. Refuse the whole switch up front instead: every
+    // enabled service plan needs its own candidate quadlet, and every
+    // ctdb plan needs its own candidate entry spec. A missing candidate
+    // file is loud and leaves the old generation (and its entry) running.
+    {
+        let mut skewed: Vec<String> = Vec::new();
+        for plan in &plans {
+            if !plan.service {
+                continue;
+            }
+            // Blocked apps are stopped and closed by design below (their
+            // new artifacts are stripped from the candidate by preserve
+            // and they are never started), so their missing candidate
+            // files are not a render/preserve skew.
+            if blocked.contains_key(&plan.name) {
+                continue;
+            }
+            let stem = plan.unit.strip_suffix(".service").unwrap_or(&plan.unit);
+            if !new_gen
+                .join("quadlets")
+                .join(format!("{stem}.container"))
+                .is_file()
+            {
+                skewed.push(format!(
+                    "app {}: candidate quadlet {}.container missing from the new generation (render/preserve skew: refusing to start; old generation kept)",
+                    plan.name, stem
+                ));
+            }
+            if plan
+                .contract
+                .pointer("/entry/switch")
+                .and_then(Value::as_str)
+                == Some("ctdb")
+                && !new_specs.contains_key(&plan.name)
+            {
+                skewed.push(format!(
+                    "app {}: candidate entry spec missing from the new generation (render/preserve skew: refusing to start a newcomer without its own cluster address; old generation kept)",
+                    plan.name
+                ));
+            }
+        }
+        if !skewed.is_empty() {
+            for s in &skewed {
+                eprintln!("site-converge: error: {s}");
+                errors.push(s.clone());
+            }
+            return errors;
+        }
+    }
     // Old/new generation IP hash collision is fatal before any stop/start —
     // except a same-app same-IP reuse whose old unit is confirmed down: a
     // fenced/crashed survivor can be replaced sequentially (the bridge

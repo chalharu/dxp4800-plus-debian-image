@@ -1877,7 +1877,7 @@ fn converge(
             return 1;
         }
     }
-    let fingerprint = crate::generate::generation_fingerprint(&files);
+    let mut fingerprint = crate::generate::generation_fingerprint(&files);
     receipt.insert(
         "generation_fingerprint".to_string(),
         Value::String(fingerprint.clone()),
@@ -1992,7 +1992,7 @@ fn converge(
         &stopped,
         &apps_start_long,
         &pull_set,
-        &changed,
+        &mut changed,
         &want_enabled,
         &want_images,
         &running,
@@ -2000,8 +2000,8 @@ fn converge(
         already_staged,
         cleared_hold,
         this_boot,
-        &files,
-        &fingerprint,
+        &mut files,
+        &mut fingerprint,
         &app_errors,
         base_rejected_msg.as_deref(),
         &prepulled_names,
@@ -2034,7 +2034,7 @@ fn converge_apply(
     stopped: &[String],
     apps_start_long: &[String],
     pull_set: &[String],
-    changed: &[String],
+    changed: &mut Vec<String>,
     want_enabled: &[String],
     want_images: &BTreeMap<String, String>,
     running: &Option<String>,
@@ -2042,8 +2042,8 @@ fn converge_apply(
     mountpoints_hold: bool,
     cleared_hold: bool,
     this_boot: String,
-    files: &crate::generate::GenFiles,
-    fingerprint: &str,
+    files: &mut crate::generate::GenFiles,
+    fingerprint: &mut String,
     app_errors: &[String],
     base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
