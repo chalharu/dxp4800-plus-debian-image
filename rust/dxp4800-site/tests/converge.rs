@@ -15661,3 +15661,387 @@ fn newcomer_missing_spec_cause_discriminates_render_gap() {
     assert!(cause.contains("unparsable samba entry"), "{cause}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Alpha.16.4 helper: declare the `state_host_path` CTDB param (with a
+/// fixture-default dir) on a contract written by
+/// `write_test_service_contract`, so ctdb-switch test apps can write
+/// their peers/overlap-marker files hermetically.
+fn add_state_host_path_param(cdir: &str, app: &str, _dir: &Path) {
+    // Keep the default short (<40 chars): the site engine's committed-token
+    // detector refuses long alphanumeric absolute paths as plaintext
+    // secrets. One dir per app name; the suite-wide ENV_LOCK serializes
+    // converge runs so distinct app names never share it.
+    let dir = Path::new("/tmp").join(format!("dxp4800-{app}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = Path::new(cdir).join(format!("dxp4800-{app}.app.yaml"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("params: []"),
+        "helper contract shape changed: {path:?}"
+    );
+    std::fs::write(
+        &path,
+        text.replace(
+            "params: []",
+            &format!(
+                "params:\n  - name: state_host_path\n    type: string\n    default: {dir}\n    pattern: \"^/[A-Za-z0-9_./-]+$\"",
+                dir = dir.display()
+            ),
+        ),
+    )
+    .unwrap();
+}
+
+/// Alpha.16.4 stateful podman stub: `pull` records the image as present,
+/// `create --pull=never` fails until the image was pulled (the real-machine
+/// shape: pre-pull deferred or failed, render ran against a missing image),
+/// `cp` materializes the image bundle from a prepared payload tree, `rm`
+/// succeeds, and every other subcommand (exec probes, network readback)
+/// succeeds. The payload tree mirrors the digest-pinned image bundle:
+/// `<payloads>/<app>/app.yaml` (the `dxp4800-` image prefix is stripped).
+fn write_image_bundle_stub(fx: &Fixture, payloads: &Path) {
+    let body = r#"echo "podman $*" >> "@CALLS@"
+PULLED="@TMP@/pulled"
+MAP="@TMP@/created"
+PAYLOADS="@PAYLOADS@"
+if [[ "$1" == pull ]]; then
+  img="$2"
+  grep -qxF "$img" "$PULLED" 2>/dev/null || echo "$img" >> "$PULLED"
+  exit 0
+fi
+if [[ "$1" == create ]]; then
+  img="${@: -1}"
+  cid=""
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--name" ]]; then cid="$a"; fi
+    prev="$a"
+  done
+  if grep -qxF "$img" "$PULLED" 2>/dev/null; then
+    echo "$cid $img" >> "$MAP"
+    exit 0
+  else
+    echo "Error: image not known (pull it first)" >&2
+    exit 1
+  fi
+fi
+if [[ "$1" == cp ]]; then
+  spec="$2"
+  dest="${@: -1}"
+  cid="${spec%%:*}"
+  img=$(awk -v c="$cid" '$1==c{print $2}' "$MAP" 2>/dev/null | tail -n 1)
+  app=$(basename "${img%%@*}")
+  app="${app#dxp4800-}"
+  if [[ -n "$app" && -d "$PAYLOADS/$app" ]]; then
+    cp -r "$PAYLOADS/$app/." "$dest"/
+    exit 0
+  else
+    echo "no payload for app $app" >&2
+    exit 1
+  fi
+fi
+if [[ "$1" == rm ]]; then exit 0; fi
+exit 0
+"#
+    .replace("@CALLS@", &fx.calls.to_string_lossy())
+    .replace("@TMP@", &fx.tmp.to_string_lossy())
+    .replace("@PAYLOADS@", &payloads.to_string_lossy());
+    write_stub(&fx.bin.join("podman"), &body);
+}
+
+#[test]
+fn post_pull_rerender_heals_unpulled_image_same_run() {
+    // Real-machine shape (alpha.16.3 nas102 slot-a g22): the image is not
+    // pulled at render time, so the pre-pull render only withholds the
+    // ctdb app's quadlet/entry spec loudly while the phase-2 pull lands
+    // the image. Without the post-pull re-render the candidate keeps the
+    // preserved OLD instance quadlet name while lifecycle plans resolve
+    // the POST-pull contract (new instance name) and the switch dies in
+    // pre-start volume revalidation. The same run must heal instead:
+    // re-render after the pull, rewrite the candidate (new fingerprint
+    // directory), and converge green with the newcomer started, DNAT
+    // committed and the ready probe passed.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = write_test_service_contract(&fx.tmp, "healapp", "ctdb");
+    add_state_host_path_param(&cdir, "healapp", &fx.tmp.join("state-healapp"));
+    let payloads = fx.tmp.join("payloads");
+    std::fs::create_dir_all(payloads.join("healapp")).unwrap();
+    std::fs::copy(
+        Path::new(&cdir).join("dxp4800-healapp.app.yaml"),
+        payloads.join("healapp/app.yaml"),
+    )
+    .unwrap();
+    let empty_contracts = fx.tmp.join("empty-contracts");
+    std::fs::create_dir_all(&empty_contracts).unwrap();
+    write_image_bundle_stub(&fx, &payloads);
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"healapp","image":format!("ghcr.io/chalharu/dxp4800-healapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = switch_env(&fx, empty_contracts.to_string_lossy().into_owned());
+    env.insert(
+        "DXP4800_PODMAN".into(),
+        fx.bin.join("podman").to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let fp = rec["generation_fingerprint"].as_str().unwrap_or("");
+    assert!(!fp.is_empty(), "healed run records its fingerprint: {rec}");
+    let gen_name = std::fs::read_link(fx.system.join("current")).unwrap();
+    let gen_str = gen_name.to_string_lossy().into_owned();
+    assert!(
+        gen_str.ends_with(&fp[..fp.len().min(12)]),
+        "current must point at the healed generation ({fp}), not the stale pre-pull candidate: {gen_str}"
+    );
+    // Candidate consistency: the lifecycle's unit file exists in the
+    // switched generation (same-render quadlet for the new instance).
+    let quad = gen_quadlet(&fx, &gen_str, "healapp");
+    let quad_text = std::fs::read_to_string(&quad).unwrap();
+    let stem = quad.file_stem().unwrap().to_str().unwrap().to_string();
+    let unit = format!("{stem}.service");
+    let calls = fx.calls();
+    assert!(
+        calls.contains(&format!("systemctl start {unit}")),
+        "healed newcomer must start as its own unit: {calls}"
+    );
+    // Entry recovery: the withheld spec is back, DNAT targets the new
+    // container IP, and the production table was committed once.
+    let plan: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&gen_str).join("entry/plan.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        plan.get("healapp").is_some(),
+        "healed generation must carry the recovered entry spec: {plan}"
+    );
+    let ip = unit_ip(&quad);
+    let nft = std::fs::read_to_string(fx.system.join(&gen_str).join("nftables/dxp4800-entry.nft"))
+        .unwrap();
+    assert!(
+        nft.contains(&ip),
+        "committed DNAT must target the healed container IP {ip}:\n{nft}"
+    );
+    assert_eq!(
+        calls.matches("nft -f").count(),
+        1,
+        "production DNAT commit must be exactly one transaction: {calls}"
+    );
+    let execs = podman_exec_calls(&calls);
+    assert!(
+        execs.iter().any(|e| e.contains(&ip)),
+        "direct ready probe must target the new container IP: {calls}"
+    );
+    assert!(
+        !rec.get("apps_preserved_old")
+            .and_then(Value::as_array)
+            .is_some_and(|l| l.iter().any(|v| v == "healapp")),
+        "fully healed app keeps no preserved old artifacts: {rec}"
+    );
+    let notes = rec["notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.contains("post-pull re-render healed healapp")),
+        "healing must be explicit in the receipt: {rec}"
+    );
+    assert!(
+        quad_text.contains(&format!("Network=dxp4800-net:ip={ip}")),
+        "{quad_text}"
+    );
+}
+
+#[test]
+fn next_converge_recovers_partial_entry_cell_with_new_fingerprint_generation() {
+    // Second half of the incident shape: a run whose pull never lands
+    // degrades with a partial candidate (old artifacts preserved), and
+    // the NEXT converge — with images available — writes a new
+    // fingerprint generation, flips `current` to it, and restores the
+    // ctdb newcomer with DNAT and a passing ready probe.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = write_test_service_contract(&fx.tmp, "rcvapp", "ctdb");
+    add_state_host_path_param(&cdir, "rcvapp", &fx.tmp.join("state-rcvapp"));
+    let empty_contracts = fx.tmp.join("empty-contracts-2");
+    std::fs::create_dir_all(&empty_contracts).unwrap();
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == pull ]]; then echo pull-boom >&2; exit 1; fi\nif [[ \"$1\" == create ]]; then echo contract-create-boom >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"rcvapp","image":format!("ghcr.io/chalharu/dxp4800-rcvapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env1 = switch_env(&fx, empty_contracts.to_string_lossy().into_owned());
+    env1.insert(
+        "DXP4800_PODMAN".into(),
+        fx.bin.join("podman").to_string_lossy().into_owned(),
+    );
+    let (code1, stdout1, stderr1) = fx.run_converge_env(&config, &[], &env1);
+    assert_ne!(
+        code1, 0,
+        "unpulled image with failed pull must degrade loud: {stdout1}{stderr1}"
+    );
+    let rec1 = latest_receipt(&fx.state, "converge-*-failed.json");
+    assert!(
+        rec1["apps_contract_failed"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|v| v == "rcvapp")),
+        "degraded receipt names the failed app: {rec1}"
+    );
+    // Images land: local contracts resolve and pulls succeed.
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let mut env2 = switch_env(&fx, cdir.clone());
+    env2.insert(
+        "DXP4800_PODMAN".into(),
+        fx.bin.join("podman").to_string_lossy().into_owned(),
+    );
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env2);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    let fp2 = rec2["generation_fingerprint"].as_str().unwrap_or("");
+    assert!(!fp2.is_empty(), "{rec2}");
+    let gen_str = std::fs::read_link(fx.system.join("current"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        gen_str.ends_with(&fp2[..fp2.len().min(12)]),
+        "current must flip to the recovered generation ({fp2}): {gen_str}"
+    );
+    let quad = gen_quadlet(&fx, &gen_str, "rcvapp");
+    let ip = unit_ip(&quad);
+    let plan: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&gen_str).join("entry/plan.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        plan.get("rcvapp").is_some(),
+        "recovered generation must carry the ctdb entry spec: {plan}"
+    );
+    let nft = std::fs::read_to_string(fx.system.join(&gen_str).join("nftables/dxp4800-entry.nft"))
+        .unwrap();
+    assert!(nft.contains(&ip), "recovered DNAT must target {ip}:\n{nft}");
+    let calls = fx.calls();
+    let stem = quad.file_stem().unwrap().to_str().unwrap().to_string();
+    assert!(
+        calls.contains(&format!("systemctl start {stem}.service")),
+        "recovered newcomer must start: {calls}"
+    );
+    assert!(
+        podman_exec_calls(&calls).iter().any(|e| e.contains(&ip)),
+        "recovered newcomer must pass its ready probe: {calls}"
+    );
+}
+
+#[test]
+fn skewed_candidate_fails_loud_without_stopping_old_generation() {
+    // Negative test for the candidate-consistency gate: the candidate
+    // generation lacks the lifecycle's unit quadlet (and the ctdb entry
+    // spec) while the old generation is still serving. The switch must
+    // refuse up front — no old unit stopped, no newcomer started, no
+    // entry closed.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = write_test_service_contract(&fx.tmp, "skewapp", "ctdb");
+    unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", &cdir) };
+    let sys_log = fx.tmp.join("sys-calls.log");
+    let pod_log = fx.tmp.join("pod-calls.log");
+    let sys_stub = fx.bin.join("systemctl-skew");
+    let pod_stub = fx.bin.join("podman-skew");
+    write_stub(
+        &sys_stub,
+        &format!(
+            "echo \"systemctl $*\" >> \"{log}\"\nexit 0\n",
+            log = sys_log.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &pod_stub,
+        &format!(
+            "echo \"podman $*\" >> \"{log}\"\nexit 0\n",
+            log = pod_log.to_string_lossy()
+        ),
+    );
+    // Old generation serving the previous instance.
+    let old_gen = fx.tmp.join("gen-old");
+    std::fs::create_dir_all(old_gen.join("quadlets")).unwrap();
+    std::fs::create_dir_all(old_gen.join("entry")).unwrap();
+    std::fs::write(
+        old_gen.join("quadlets/dxp4800-app-skewapp-aaaa1111.container"),
+        "ContainerName=dxp4800-app-skewapp-aaaa1111\nNetwork=dxp4800-net:ip=10.89.9.9\n",
+    )
+    .unwrap();
+    std::fs::write(
+        old_gen.join("entry/plan.json"),
+        r#"{"skewapp":{"app":"skewapp","switch":"ctdb","vip":"10.89.0.99","container_ip":"10.89.9.9","ports":[{"proto":"tcp","port":1234,"scope":"lan"}],"probe":{"kind":"command","port":1234},"instance_id":"aaaa1111"}}"#,
+    )
+    .unwrap();
+    // Skewed candidate: no quadlet for the lifecycle's new instance and
+    // no entry spec at all (pre-pull partial render shape).
+    let new_gen = fx.tmp.join("gen-new");
+    std::fs::create_dir_all(new_gen.join("quadlets")).unwrap();
+    std::fs::create_dir_all(new_gen.join("entry")).unwrap();
+    std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "apps": [
+            {"name":"skewapp","image":format!("ghcr.io/chalharu/dxp4800-skewapp@sha256:{DIGEST_A}"),"enabled":true}
+        ],
+    });
+    let state_dir = fx.tmp.join("skew-state");
+    let system_persist = fx.tmp.join("skew-system");
+    let user_persist = fx.tmp.join("skew-user");
+    for d in [&state_dir, &system_persist, &user_persist] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut receipt = serde_json::Map::new();
+    let errors = dxp4800_site::lifecycle::start_enabled_apps(
+        &sys_stub.to_string_lossy(),
+        &pod_stub.to_string_lossy(),
+        &state_dir,
+        &system_persist,
+        &data,
+        &user_persist,
+        &[],
+        &["skewapp".to_string()],
+        &mut receipt,
+        Some(&old_gen),
+        &new_gen,
+        false,
+    );
+    unsafe { std::env::remove_var("DXP4800_CONTRACT_DIR") };
+    let joined = errors.join("\n");
+    assert!(
+        joined.contains("candidate quadlet") && joined.contains("missing from the new generation"),
+        "skewed candidate quadlet must fail loud: {joined}"
+    );
+    assert!(
+        joined.contains("candidate entry spec")
+            && joined.contains("missing from the new generation"),
+        "skewed candidate entry spec must fail loud: {joined}"
+    );
+    let sys_calls = std::fs::read_to_string(&sys_log).unwrap_or_default();
+    assert!(
+        !sys_calls.contains("stop dxp4800-app-skewapp-aaaa1111"),
+        "old generation must keep serving (no stop): {sys_calls}"
+    );
+    assert!(
+        !sys_calls.contains("start dxp4800-app-skewapp-"),
+        "no newcomer may start from a skewed candidate: {sys_calls}"
+    );
+}
