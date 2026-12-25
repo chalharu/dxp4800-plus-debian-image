@@ -2179,6 +2179,33 @@ fn converge_apply(
                 "dxp4800 converge failed (mountpoint skeleton)"
             );
         }
+        // Alpha.16.1 round-3: the quiet path must still own the
+        // boot-necessary dataset state. A rebooted machine reaches this
+        // branch with an unimported pool and a cleared held file (the
+        // wrapper removes stale holds before converge runs): skipping the
+        // datasets phase would leave the import to the gate, skip mounts,
+        // and bless with a missing held file. Holds recomputed here
+        // degrade loud — a no-change success over pending adoption holds
+        // would bless a held boot.
+        match crate::datasets::converge_datasets(paths, &paths.user_persist, yaml_sha, receipt) {
+            Ok(held) => {
+                if !held.is_empty() {
+                    fail!(
+                        &format!(
+                            "fast-path datasets held (adoption pending; refusing no-change success over held datasets): {}",
+                            held.join("; ")
+                        ),
+                        "dxp4800 converge degraded (datasets held)"
+                    );
+                }
+            }
+            Err(e) => {
+                fail!(
+                    &format!("fast-path datasets-apply failed: {e}"),
+                    "dxp4800 converge failed (datasets)"
+                );
+            }
+        }
         let mut drifted: Vec<String> = Vec::new();
         for name in want_enabled {
             if !long_running.contains(name.as_str()) {
