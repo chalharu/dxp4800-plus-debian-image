@@ -922,8 +922,15 @@ echo "PASS: Boot 3 — batch adoption applied (provenance set, double key consum
 ssh_root "test ! -f /persist/dxp4800-converge/datasets-approval.json" \
     || { echo "FAIL: Boot 3 — one-shot approval not consumed" >&2; exit 1; }
 ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held2.log 2>/dev/null || true
-grep -qE '"held": 0' /tmp/fwd-held2.log \
-    || { echo "FAIL: Boot 3 — datasets still held after adoption" >&2; exit 1; }
+if ! grep -qE '"held": 0' /tmp/fwd-held2.log; then
+    echo "FAIL: Boot 3 — datasets still held after adoption (guest said:)" >&2
+    sed 's/^/    /' /tmp/fwd-held2.log >&2
+    echo "    --- latest receipt datasets_held:" >&2
+    ssh_root "grep -h datasets_held /persist/dxp4800-converge/receipts/*.json 2>/dev/null | tail -n 3" >&2 || true
+    echo "    --- latest success receipt:" >&2
+    ssh_root "ls -t /persist/dxp4800-converge/receipts/*.json 2>/dev/null | head -n 2" >&2 || true
+    exit 1
+fi
 echo "PASS: Boot 3 — nothing held (adoption complete)"
 ssh_root "test ! -f /persist/dxp4800-converge/last-converge-degraded.json" \
     || { echo "FAIL: Boot 3 — degraded marker left behind" >&2; exit 1; }
