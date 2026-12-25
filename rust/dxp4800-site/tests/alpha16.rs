@@ -303,17 +303,13 @@ fn zvol_adoption_sets_only_zvol_applicable_properties() {
                 ("volsize".into(), (500u64 * 1024 * 1024 * 1024).to_string()),
                 ("volblocksize".into(), "16384".into()),
                 ("compression".into(), "lz4".into()),
+                ("primarycache".into(), "metadata".into()),
                 ("sync".into(), "standard".into()),
             ]),
-            ..Current::default()
         },
     );
     let plan = build_plan(&desired, &current, "sha", None).unwrap();
-    let item = plan
-        .items
-        .iter()
-        .find(|i| i.dataset == "tank/k8s")
-        .unwrap();
+    let item = plan.items.iter().find(|i| i.dataset == "tank/k8s").unwrap();
     assert!(
         matches!(item.action, Action::Hold(_)),
         "unmanaged zvol must be held for adoption: {:?}",
@@ -356,6 +352,22 @@ fn zvol_adoption_sets_only_zvol_applicable_properties() {
         applied.changes
     );
     assert!(applied.changes.contains_key("com.dxp4800:managed"));
+    // A managed zvol whose volsize already matches must not re-hold:
+    // declaration "500G" vs `zfs get -p` bytes are the same value, so
+    // the next plan is quiet (the approved adoption actually heals).
+    let mut healed = current.clone();
+    healed.get_mut("tank/k8s").unwrap().managed = Some("1".into());
+    let healed_plan = build_plan(&desired, &healed, "sha", None).unwrap();
+    let healed_item = healed_plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/k8s")
+        .unwrap();
+    assert!(
+        matches!(healed_item.action, Action::Noop),
+        "matching managed zvol must converge quietly, not re-hold: {:?}",
+        healed_item.action
+    );
 }
 
 #[test]

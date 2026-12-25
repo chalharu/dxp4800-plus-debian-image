@@ -294,12 +294,16 @@ pub fn build_plan(
                 }
             }
             if k == "volsize" {
-                let want_b = parse_size_bytes(want);
-                let have_b = parse_size_bytes(&have);
-                if let (Some(w), Some(h)) = (want_b, have_b)
-                    && w < h
-                {
-                    destructive = true;
+                // Numeric comparison: the declaration ("1G") never
+                // string-matches `zfs get -p` ("1073741824"). An equal
+                // value is not a change at all (otherwise every managed
+                // zvol would hold destructively forever, and an approved
+                // adoption would never heal — alpha.16.2 tank/k8s); only
+                // real growth converges, shrinkage stays destructive
+                // (plus the in-use guard at apply).
+                match (parse_size_bytes(want), parse_size_bytes(&have)) {
+                    (Some(w), Some(h)) if w == h => continue,
+                    _ => destructive = true,
                 }
             }
             if k == "volblocksize" {
