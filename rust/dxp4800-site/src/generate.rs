@@ -466,11 +466,35 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
 }
 
 pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
+    let (files, errors) = gen_entry_report(data)?;
+    if errors.is_empty() {
+        Ok(files)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Entry render with per-app tolerance: an enabled app whose contract
+/// cannot be resolved (image not pulled yet, corrupt bundle) withholds
+/// only its own spec/DNAT as a loud per-app error. Unrelated apps still
+/// converge, the run degrades, and the missing spec is never promoted
+/// silently to last-good.
+pub fn gen_entry_report(data: &Value) -> Result<(GenFiles, Vec<String>), String> {
+    gen_entry_with_store(data, &super::app_contract::ContractStore::default())
+}
+
+/// Store-parameterized entry render (tests pin a local contract tree).
+pub fn gen_entry_with_store(
+    data: &Value,
+    store: &super::app_contract::ContractStore,
+) -> Result<(GenFiles, Vec<String>), String> {
     let mut out = GenFiles::new();
-    let store = super::app_contract::ContractStore::default();
-    let specs = crate::entry::resolve_entry_specs(data, &store)?;
+    let (specs, errors) = crate::entry::resolve_entry_specs_report(data, store);
+    // An empty spec set renders no entry files at all, but any per-app
+    // errors still travel with it: a generation without `entry/` is
+    // always loud now, never a silent all-drop.
     if specs.is_empty() {
-        return Ok(out);
+        return Ok((out, errors));
     }
     // Podman bridge network definition (generation-scoped IPs live on
     // the containers; the bridge subnet is stable).
@@ -495,7 +519,7 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
         "nftables/dxp4800-entry.nft".to_string(),
         (nft.into_bytes(), 0o644),
     );
-    Ok(out)
+    Ok((out, errors))
 }
 
 pub use crate::advertisements::{gen_discovery, gen_discovery_report};
@@ -510,6 +534,8 @@ pub struct RenderReport {
 pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<RenderReport, String> {
     let mut merged: GenFiles = BTreeMap::new();
     let (apps_files, mut app_errors) = gen_apps_impl(data, user_persist, true)?;
+    let (entry_files, entry_errors) = gen_entry_report(data)?;
+    app_errors.extend(entry_errors);
     let (disc_files, disc_errors) = gen_discovery_report(data)?;
     app_errors.extend(disc_errors);
     let (plugin_map, plugin_errors) = notify_channel_plugins_report(data);
@@ -527,7 +553,7 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
         gen_modprobe(data),
         gen_maint(data),
         gen_deadman(data, user_persist),
-        gen_entry(data),
+        Ok(entry_files),
         Ok(disc_files),
         gen_timers(data),
         Ok(apps_files),
