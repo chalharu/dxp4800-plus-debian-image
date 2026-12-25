@@ -617,6 +617,49 @@ fn old_app_units(old_gen: Option<&Path>, plans: &[AppPlan]) -> BTreeMap<String, 
     out
 }
 
+/// Bridge network verify-after-create (alpha.16.2). The quadlet-generated
+/// `dxp4800-net-network.service` runs `podman network create`, whose rc=0
+/// does not prove the definition persisted: on a read-only /etc the
+/// create reports success (network name on stdout) yet nothing lands in
+/// `podman network ls`. Read the definition back with
+/// `podman network exists` first (steady state needs no unit churn);
+/// only when it is missing, (re)start the network unit and read back
+/// again. Remaining absence is a loud refusal to start bridge apps,
+/// never a silent green.
+pub(crate) fn ensure_bridge_network(podman: &str, systemctl: &str) -> Result<(), String> {
+    if network_exists(podman) {
+        return Ok(());
+    }
+    let out = std::process::Command::new(systemctl)
+        .args(["start", "dxp4800-net-network.service"])
+        .output()
+        .map_err(|e| format!("bridge network: cannot start dxp4800-net-network.service ({e})"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "bridge network: dxp4800-net-network.service failed to start ({})",
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ));
+    }
+    if network_exists(podman) {
+        return Ok(());
+    }
+    Err(
+        "bridge network: dxp4800-net missing after network unit start (definition not persisted; refusing bridge app startup)"
+            .to_string(),
+    )
+}
+
+fn network_exists(podman: &str) -> bool {
+    std::process::Command::new(podman)
+        .args(["network", "exists", "dxp4800-net"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 fn read_bridge_ifname(podman: &str) -> Result<String, String> {
     if allow_env()
         && let Ok(v) = std::env::var("DXP4800_BRIDGE_IFNAME")
@@ -672,6 +715,54 @@ pub(crate) struct StoppedOld {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stub_bin(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn bridge_network_verify_after_create_detects_silent_success() {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-lifecycle-net-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Silent-success simulation (alpha.16.1 nas102): the unit start
+        // reports success, yet the definition never persists.
+        let systemctl = stub_bin(&root, "systemctl-ok", "exit 0");
+        let missing = stub_bin(
+            &root,
+            "podman-missing",
+            "if [[ \"$1\" == \"network\" && \"$2\" == \"exists\" ]]; then exit 1; fi\nexit 0",
+        );
+        let err = ensure_bridge_network(&missing, &systemctl)
+            .expect_err("absent definition after unit start must fail loud");
+        assert!(
+            err.contains("missing after network unit start"),
+            "silent success must be named, not a bare podman error: {err}"
+        );
+        // Loud service failure stays loud.
+        let failing = stub_bin(&root, "systemctl-fail", "echo boom >&2\nexit 1");
+        let err = ensure_bridge_network(&missing, &failing)
+            .expect_err("failed network unit start must fail loud");
+        assert!(
+            err.contains("dxp4800-net-network.service failed to start"),
+            "{err}"
+        );
+        // Healthy path: definition already present, no unit churn needed.
+        let live = stub_bin(&root, "podman-ok", "exit 0");
+        assert!(ensure_bridge_network(&live, &systemctl).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn pre_start_volume_revalidation_rejects_post_generation_change() {

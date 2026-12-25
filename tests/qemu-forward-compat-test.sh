@@ -20,6 +20,12 @@
 #      machine up for the operator instead of burning tries and falling
 #      back. Approval placed, in-place converge succeeds, a reboot then
 #      reaches import -> adoption -> success -> boot-gate OK.
+#   D. bridge network on read-only rootfs (alpha.16.2): the podman
+#      network definition persists via the baked containers.conf drop-in
+#      (tmpfs, not read-only /etc), the generator prunes hand-placed
+#      links (generation-owned namespace), a real container attaches
+#      through the bridge, and a reboot recovers the network with no
+#      manual mount and no manual create.
 #
 # Honest test-design boundaries (not hidden):
 # - The fetch TRANSPORT (GitHub tarball landing the new declaration) is
@@ -975,6 +981,86 @@ if [[ -s /tmp/fwd-esp.log ]]; then
 fi
 echo "PASS: Boot 3 — slot blessed (counter cleared)"
 
+# ============ Phase D (bridge network on read-only rootfs, alpha.16.2) ===
+echo "==> Phase D: bridge network persists on read-only rootfs"
+# The image fix: podman network state lives on tmpfs via the baked
+# containers.conf drop-in, not on read-only /etc (where create reports
+# success yet persists nothing).
+ssh_root "test -f /usr/share/containers/containers.conf.d/dxp4800-network.conf" \
+    || { echo "FAIL: Phase D — network config drop-in missing from image (fix not active?)" >&2; exit 1; }
+echo "PASS: Phase D — network config drop-in baked into image"
+# Ownership: a hand-placed link that is not part of the active generation
+# is pruned by the generator — the link namespace is generation-owned, so
+# converge deleting a manual placement is intended, not a bug.
+ssh_root "printf '[Network]\nDriver=bridge\nSubnet=10.99.0.0/16\nGateway=10.99.0.1\nNetworkName=dxp4800-net\n' > /run/containers/systemd/dxp4800-net.network && systemctl daemon-reload && echo RELOADED" \
+    || { echo "FAIL: Phase D — cannot stage prune probe" >&2; exit 1; }
+if ssh_root "test -e /run/containers/systemd/dxp4800-net.network" 2>/dev/null; then
+    echo "FAIL: Phase D — hand-placed network link survived the generator (ownership broken)" >&2
+    exit 1
+fi
+echo "PASS: Phase D — hand-placed network link pruned (generation owns the namespace)"
+# Production-flag create on the read-only rootfs, then the same read-back
+# converge performs before starting bridge apps (no silent success).
+ssh_root "podman network create --driver bridge --subnet 10.89.0.0/16 --gateway 10.89.0.1 --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net && echo CREATED" > /tmp/fwd-net-create.log 2>&1 \
+    || { echo "FAIL: Phase D — network create failed (guest said):" >&2; sed 's/^/    /' /tmp/fwd-net-create.log >&2; exit 1; }
+ssh_root "podman network exists dxp4800-net && podman network inspect dxp4800-net --format '{{.NetworkInterface}}'" > /tmp/fwd-net-inspect.log 2>&1 \
+    || { echo "FAIL: Phase D — network definition not persisted (silent create success; guest said):" >&2; sed 's/^/    /' /tmp/fwd-net-inspect.log >&2; exit 1; }
+grep -qx dxp4800br0 /tmp/fwd-net-inspect.log \
+    || { echo "FAIL: Phase D — bridge interface mismatch (guest said:)" >&2; cat /tmp/fwd-net-inspect.log >&2; exit 1; }
+echo "PASS: Phase D — network definition persisted and reads back (no silent success)"
+# Negative control: the read-back primitive must not lie — an absent
+# network reads absent.
+ssh_root "podman network exists dxp4800-net-nope" 2>/dev/null \
+    && { echo "FAIL: Phase D — network exists lies about absent networks" >&2; exit 1; }
+echo "PASS: Phase D — absent network reads absent (read-back is honest)"
+# Attach a real container through the bridge: the app-start hop the
+# defect broke ("unable to find network").
+ssh_root "podman pull --quiet docker.io/library/hello-world@sha256:8c1bdbe92e92a6c632bd8ece95b3547a40c7607df1e44fd91f649a030a4abdd1" > /tmp/fwd-net-pull.log 2>&1 \
+    || { echo "FAIL: Phase D — cannot pull probe image (registry unreachable from guest? guest said:)" >&2; sed 's/^/    /' /tmp/fwd-net-pull.log >&2; exit 1; }
+ssh_root "podman run --rm --network dxp4800-net docker.io/library/hello-world@sha256:8c1bdbe92e92a6c632bd8ece95b3547a40c7607df1e44fd91f649a030a4abdd1" > /tmp/fwd-net-run.log 2>&1 \
+    || { echo "FAIL: Phase D — container attach through bridge failed (guest said:)" >&2; sed 's/^/    /' /tmp/fwd-net-run.log >&2; exit 1; }
+grep -q "Hello from Docker!" /tmp/fwd-net-run.log \
+    || { echo "FAIL: Phase D — probe container output unexpected (guest said:)" >&2; cat /tmp/fwd-net-run.log >&2; exit 1; }
+echo "PASS: Phase D — container started through the bridge network"
+# The generation-placed unit stands in for what converge renders when
+# bridge apps are declared (Rust proves converge emits exactly these
+# bytes and the real quadlet generator accepts them): from here on the
+# guest exercises the production unit lifecycle on the read-only rootfs.
+ssh_root "cat > /persist/system-persist/current/quadlets/dxp4800-net.network <<'NEWEOF'
+[Network]
+Driver=bridge
+Subnet=10.89.0.0/16
+Gateway=10.89.0.1
+NetworkName=dxp4800-net
+Options=com.docker.network.bridge.name=dxp4800br0
+NEWEOF
+systemctl daemon-reload && test -L /run/containers/systemd/dxp4800-net.network && echo LINKED" \
+    || { echo "FAIL: Phase D — generation-placed network unit not linked" >&2; exit 1; }
+echo "PASS: Phase D — generation-placed network unit linked (production path)"
+# Unattended recovery: reboot with no hands on the machine. /run is
+# tmpfs, so the definition is gone; the production unit recreates it
+# with no overlay mount and no manual create.
+ssh_root "reboot" >/dev/null 2>&1 || true
+echo "==> Boot 4: bridge network recovers unattended (no manual mount/create)"
+wait_boot_count 2 "${TIMEOUT}" || exit 1
+wait_ssh_admin 600 || exit 1
+# The tmpfs definition is gone after reboot (expected: nothing stale persists).
+if ssh_root "podman network exists dxp4800-net" 2>/dev/null; then
+    echo "FAIL: Boot 4 — network survived reboot (stale state leaked across boots?)" >&2
+    exit 1
+fi
+echo "PASS: Boot 4 — reboot cleared the tmpfs definition (no stale state)"
+# Production unit path only: start the quadlet-generated service (linked
+# from the persisted generation) — no overlay mount, no manual create.
+ssh_root "systemctl start dxp4800-net-network.service && podman network exists dxp4800-net" \
+    || { echo "FAIL: Boot 4 — production unit path did not restore the network" >&2; exit 1; }
+echo "PASS: Boot 4 — network restored via the production unit (unattended recovery)"
+ssh_root "podman run --rm --network dxp4800-net docker.io/library/hello-world@sha256:8c1bdbe92e92a6c632bd8ece95b3547a40c7607df1e44fd91f649a030a4abdd1" > /tmp/fwd-net-run4.log 2>&1 \
+    || { echo "FAIL: Boot 4 — container attach after recovery failed (guest said:)" >&2; sed 's/^/    /' /tmp/fwd-net-run4.log >&2; exit 1; }
+grep -q "Hello from Docker!" /tmp/fwd-net-run4.log \
+    || { echo "FAIL: Boot 4 — recovered bridge output unexpected (guest said:)" >&2; cat /tmp/fwd-net-run4.log >&2; exit 1; }
+echo "PASS: Boot 4 — container started through the recovered bridge"
+
 echo ""
-echo "ALL FORWARD-COMPAT SCENARIOS PASSED (fetch terminal + transition + import + adoption)"
+echo "ALL FORWARD-COMPAT SCENARIOS PASSED (fetch terminal + transition + import + adoption + bridge network)"
 

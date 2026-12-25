@@ -289,7 +289,34 @@ pub fn start_enabled_apps(
     apply_entry: bool,
 ) -> Vec<String> {
     let plans = resolve_plans(data);
-    let (blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
+    let (mut blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
+    // alpha.16.2 bridge verify-after-create: `podman network create`
+    // (run by the quadlet-generated dxp4800-net-network.service) can
+    // report success without persisting the definition (read-only /etc),
+    // so the unit's rc=0 proves nothing. When any enabled app needs the
+    // bridge, read the definition back (starting the network unit first
+    // only when it is missing); absence fails loud and blocks bridge
+    // apps, instead of failing each app start with "unable to find
+    // network".
+    let needs_bridge: Vec<String> = plans
+        .iter()
+        .filter(|p| {
+            p.contract
+                .pointer("/network/default")
+                .and_then(Value::as_str)
+                == Some("bridge")
+        })
+        .map(|p| p.name.clone())
+        .collect();
+    if !needs_bridge.is_empty()
+        && let Err(e) = super::ensure_bridge_network(podman, systemctl)
+    {
+        eprintln!("site-converge: error: {e}");
+        errors.push(e.clone());
+        for name in &needs_bridge {
+            blocked.entry(name.clone()).or_default().push(e.clone());
+        }
+    }
     let plan_map: BTreeMap<String, &AppPlan> = plans.iter().map(|p| (p.name.clone(), p)).collect();
     let unresolved: BTreeSet<String> = want_enabled
         .iter()
