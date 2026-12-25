@@ -947,7 +947,7 @@ fn destroy_preflight(zfs: &str, targets: &BTreeSet<String>) -> BTreeMap<String, 
 /// Run the integrated datasets phase. Returns held/degraded errors (loud);
 /// `Err` is a hard apply failure (stop before app startup).
 pub fn converge_datasets(
-    paths: &crate::converge::Paths,
+    paths: &crate::converge_support::Paths,
     user_persist: &Path,
     decl_sha: &str,
     receipt: &mut serde_json::Map<String, Value>,
@@ -982,8 +982,8 @@ pub fn converge_datasets(
     if let Some(pool) = parse_pool_name(&text)
         && let Err(e) = ensure_pool_imported_and_mounted(&pool)
     {
-        crate::converge::err(&e);
-        crate::converge::note(receipt, &e);
+        crate::converge_support::err(&e);
+        crate::converge_support::note(receipt, &e);
         return Ok(vec![e]);
     }
     let zfs = zfs_bin();
@@ -1013,7 +1013,7 @@ pub fn converge_datasets(
         &plan_val,
         0o644,
     );
-    crate::converge::note(
+    crate::converge_support::note(
         receipt,
         &format!(
             "datasets plan digest {} ({} item(s))",
@@ -1029,8 +1029,8 @@ pub fn converge_datasets(
                        receipt: &mut serde_json::Map<String, Value>,
                        dataset: &str,
                        msg: String| {
-        crate::converge::err(&msg);
-        crate::converge::note(receipt, &msg);
+        crate::converge_support::err(&msg);
+        crate::converge_support::note(receipt, &msg);
         held_datasets.insert(dataset.to_string());
         held.push(msg);
     };

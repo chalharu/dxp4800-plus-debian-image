@@ -170,25 +170,8 @@ pub const WANTS_SUFFIXES: &[&str] = &[".wants", ".requires"];
 
 pub const TZ_TOPMOUNT_PREFIXES: &[&str] = &["tzswap-", "tzflag-", "update-slot-top-"];
 
-/// Host/tool paths, resolved once (ALLOW_ENV-gated exactly like Python).
-#[derive(Debug, Clone)]
-pub struct Paths {
-    pub user_persist: PathBuf,
-    pub system_persist: PathBuf,
-    pub state_dir: PathBuf,
-    pub run_dir: PathBuf,
-    pub version_file: PathBuf,
-    pub update_sh: String,
-    pub podman: String,
-    pub systemctl: String,
-    pub timedatectl: String,
-    pub early_config: String,
-    pub release_base: String,
-    pub running_override: Option<String>,
-    pub notify_override: Option<String>,
-    pub no_reboot: bool,
-    pub notify_send: String,
-}
+pub(crate) use crate::converge_support::note;
+pub use crate::converge_support::{Paths, err};
 
 pub fn allow_env() -> bool {
     std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1")
@@ -250,10 +233,6 @@ fn is_executable(_path: &str) -> bool {
 
 pub fn log(msg: &str) {
     println!("site-converge: {msg}");
-}
-
-pub fn err(msg: &str) {
-    eprintln!("site-converge: error: {msg}");
 }
 
 pub fn read_state(paths: &Paths, name: &str) -> Option<Value> {
@@ -595,12 +574,6 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
         }
     }
     converge(&paths, config, dry_run, &mut receipt, &stamp)
-}
-
-pub(crate) fn note(receipt: &mut Map<String, Value>, text: &str) {
-    if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
-        notes.push(Value::String(text.to_string()));
-    }
 }
 
 fn refuse(receipt: &mut Map<String, Value>, text: &str) {
