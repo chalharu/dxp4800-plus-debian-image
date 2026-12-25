@@ -300,6 +300,8 @@ fn zvol_adoption_sets_only_zvol_applicable_properties() {
             used: None,
             volsize: Some(500 * 1024 * 1024 * 1024),
             quota: None,
+            refquota: None,
+            reservation: None,
             kind: "zvol".into(),
             props: BTreeMap::from([
                 ("volsize".into(), (500u64 * 1024 * 1024 * 1024).to_string()),
@@ -390,6 +392,8 @@ fn volsize_growth_converges_automatically_shrinkage_holds() {
                 used: None,
                 volsize: parse_size_bytes(volsize),
                 quota: None,
+                refquota: None,
+                reservation: None,
                 kind: "zvol".into(),
                 props: BTreeMap::from([("volsize".into(), volsize.to_string())]),
             },
@@ -1799,4 +1803,383 @@ exit 0
     let logged = std::fs::read_to_string(&calls).unwrap();
     assert!(!logged.contains("10.89.0.99"), "{logged}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn datasets_quota_equal_bytes_is_noop_without_approval() {
+    use dxp4800_site::datasets::Action;
+    // Real-machine shape (alpha.16.2 nas102): declaration `quota: 1T`,
+    // `zfs get -H -p` read-back `1099511627776`. String comparison never
+    // matches; the numeric comparison must see them as equal.
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/timemachine\n    type: filesystem\n    mountpoint: /mnt/tank/timemachine\n    quota: 1T\n    snapshot: false\n",
+    )
+    .unwrap();
+    let mut current = BTreeMap::new();
+    current.insert(
+        "tank/timemachine".to_string(),
+        Current {
+            exists: true,
+            guid: Some("guid-tm".into()),
+            managed: Some("1".into()),
+            used: Some(100 * 1024 * 1024 * 1024),
+            quota: Some(1099511627776),
+            kind: "filesystem".into(),
+            props: BTreeMap::from([
+                ("mountpoint".into(), "/mnt/tank/timemachine".into()),
+                ("quota".into(), "1099511627776".into()),
+                ("snapdir".into(), "hidden".into()),
+            ]),
+            ..Current::default()
+        },
+    );
+    let plan = build_plan(&desired, &current, "decl-sha", None).unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/timemachine")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Noop),
+        "quota 1T vs 1099511627776 must be Noop, not Hold: {:?} {:?}",
+        item.action,
+        item.changes
+    );
+    assert!(
+        !plan.degraded(),
+        "equal quota must converge without approval"
+    );
+}
+
+#[test]
+fn datasets_quota_expand_is_auto_shrink_holds_and_heals_after_approval() {
+    use dxp4800_site::datasets::Action;
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/timemachine\n    type: filesystem\n    mountpoint: /mnt/tank/timemachine\n    quota: 2T\n    snapshot: false\n",
+    )
+    .unwrap();
+    let managed = |quota_bytes: &str, used: u64| {
+        let mut current = BTreeMap::new();
+        current.insert(
+            "tank/timemachine".to_string(),
+            Current {
+                exists: true,
+                guid: Some("guid-tm".into()),
+                managed: Some("1".into()),
+                used: Some(used),
+                quota: Some(quota_bytes.parse().unwrap_or(0)),
+                kind: "filesystem".into(),
+                props: BTreeMap::from([
+                    ("mountpoint".into(), "/mnt/tank/timemachine".into()),
+                    ("quota".into(), quota_bytes.into()),
+                    ("snapdir".into(), "hidden".into()),
+                ]),
+                ..Current::default()
+            },
+        );
+        current
+    };
+    // Expansion 1T -> 2T converges without approval and is not destructive.
+    let grown = build_plan(
+        &desired,
+        &managed("1099511627776", 100 * 1024 * 1024 * 1024),
+        "sha",
+        None,
+    )
+    .unwrap();
+    assert!(!grown.degraded());
+    let item = grown
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/timemachine")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::SetProps) && !item.destructive,
+        "quota expansion must converge automatically: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    // Shrink 4T -> 2T is destructive: held until the plan-digest approval.
+    let shrunk = build_plan(&desired, &managed("4398046511104", 100), "sha", None).unwrap();
+    assert!(shrunk.degraded());
+    let item = shrunk
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/timemachine")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Hold(_)) && item.destructive,
+        "quota shrink must hold destructively: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    let approval = json!({"declaration_sha": "sha", "plan_digest": shrunk.digest});
+    let released = build_plan(
+        &desired,
+        &managed("4398046511104", 100),
+        "sha",
+        Some(&approval),
+    )
+    .unwrap();
+    let item = released
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/timemachine")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::SetProps),
+        "approved quota shrink must converge: {:?}",
+        item.action
+    );
+    // After the operator applies `zfs set quota=2T`, the next read-back is
+    // `2199023255552`: re-convergence without approval must be Noop, never
+    // a re-Hold of the same plan digest (the alpha.16.2 infinite Hold).
+    let healed = build_plan(&desired, &managed("2199023255552", 100), "sha", None).unwrap();
+    let item = healed
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/timemachine")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Noop),
+        "post-approval read-back must not re-hold: {:?} {:?}",
+        item.action,
+        item.changes
+    );
+    assert!(!healed.degraded());
+}
+
+#[test]
+fn datasets_quota_unlimited_is_larger_than_any_limit() {
+    use dxp4800_site::datasets::Action;
+    let limited = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n    quota: 1T\n    snapshot: false\n",
+    )
+    .unwrap();
+    let unlimited = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n    quota: none\n    snapshot: false\n",
+    )
+    .unwrap();
+    let current_with = |quota_prop: &str| {
+        let mut current = BTreeMap::new();
+        current.insert(
+            "tank/share".to_string(),
+            Current {
+                exists: true,
+                guid: Some("guid-share".into()),
+                managed: Some("1".into()),
+                used: Some(100),
+                kind: "filesystem".into(),
+                props: BTreeMap::from([
+                    ("mountpoint".into(), "/mnt/tank/share".into()),
+                    ("quota".into(), quota_prop.into()),
+                    ("snapdir".into(), "hidden".into()),
+                ]),
+                ..Current::default()
+            },
+        );
+        current
+    };
+    // Unlimited spellings (`0` read-back vs `none` declaration) are equal.
+    for have in ["0", "none"] {
+        let plan = build_plan(&unlimited, &current_with(have), "sha", None).unwrap();
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.dataset == "tank/share")
+            .unwrap();
+        assert!(
+            matches!(item.action, Action::Noop),
+            "unlimited quota {have:?} must be Noop: {:?} {:?}",
+            item.action,
+            item.changes
+        );
+    }
+    // Removing the limit (limited -> none) is expansion: automatic.
+    let plan = build_plan(&unlimited, &current_with("1099511627776"), "sha", None).unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::SetProps) && !item.destructive,
+        "quota removal must converge automatically: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    // Adding a limit (unlimited -> 1T) is shrink: destructive Hold.
+    let plan = build_plan(&limited, &current_with("0"), "sha", None).unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Hold(_)) && item.destructive,
+        "quota addition must hold destructively: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    // Clearing the limit never trips the used guard, even above usage.
+    let item = build_plan(&unlimited, &current_with("1099511627776"), "sha", None)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    let mut over = current_with("1099511627776");
+    over.get_mut("tank/share").unwrap().used = Some(2 * 1099511627776);
+    assert!(pre_apply_guard(&item, over.get("tank/share").unwrap(), true, true, false).is_ok());
+    // A limit below usage still trips it.
+    let shrink = build_plan(&limited, &current_with("4398046511104"), "sha", None).unwrap();
+    let item = shrink
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap()
+        .clone();
+    let mut over = current_with("4398046511104");
+    over.get_mut("tank/share").unwrap().used = Some(2 * 1099511627776);
+    assert!(pre_apply_guard(&item, over.get("tank/share").unwrap(), true, true, false).is_err());
+}
+
+#[test]
+fn datasets_refquota_reservation_numeric_compare() {
+    use dxp4800_site::datasets::Action;
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n    refquota: 1T\n    reservation: 10G\n    snapshot: false\n",
+    )
+    .unwrap();
+    let current_with = |refquota: &str, reservation: &str| {
+        let mut current = BTreeMap::new();
+        current.insert(
+            "tank/share".to_string(),
+            Current {
+                exists: true,
+                guid: Some("guid-share".into()),
+                managed: Some("1".into()),
+                used: Some(100),
+                kind: "filesystem".into(),
+                props: BTreeMap::from([
+                    ("mountpoint".into(), "/mnt/tank/share".into()),
+                    ("refquota".into(), refquota.into()),
+                    ("reservation".into(), reservation.into()),
+                    ("snapdir".into(), "hidden".into()),
+                ]),
+                ..Current::default()
+            },
+        );
+        current
+    };
+    // `zfs get -H -p` byte read-backs equal the declarations: Noop.
+    let plan = build_plan(
+        &desired,
+        &current_with("1099511627776", "10737418240"),
+        "sha",
+        None,
+    )
+    .unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Noop),
+        "equal refquota/reservation must be Noop: {:?} {:?}",
+        item.action,
+        item.changes
+    );
+    assert!(!plan.degraded());
+    // Shrink of either is a destructive Hold released by plan-digest approval.
+    let plan = build_plan(
+        &desired,
+        &current_with("2199023255552", "21474836480"),
+        "sha",
+        None,
+    )
+    .unwrap();
+    assert!(plan.degraded());
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Hold(_)) && item.destructive,
+        "refquota/reservation shrink must hold: {:?} destructive={}",
+        item.action,
+        item.destructive
+    );
+    let approval = json!({"declaration_sha": "sha", "plan_digest": plan.digest});
+    let released = build_plan(
+        &desired,
+        &current_with("2199023255552", "21474836480"),
+        "sha",
+        Some(&approval),
+    )
+    .unwrap();
+    assert!(!released.degraded());
+}
+
+#[test]
+fn datasets_alias_spellings_are_noop_but_real_drift_still_changes() {
+    use dxp4800_site::datasets::Action;
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n    xattr: sa\n    acltype: posixacl\n    snapshot: false\n",
+    )
+    .unwrap();
+    let current_with = |xattr: &str, acltype: &str| {
+        let mut current = BTreeMap::new();
+        current.insert(
+            "tank/share".to_string(),
+            Current {
+                exists: true,
+                guid: Some("guid-share".into()),
+                managed: Some("1".into()),
+                used: Some(100),
+                kind: "filesystem".into(),
+                props: BTreeMap::from([
+                    ("mountpoint".into(), "/mnt/tank/share".into()),
+                    ("xattr".into(), xattr.into()),
+                    ("acltype".into(), acltype.into()),
+                    ("snapdir".into(), "hidden".into()),
+                ]),
+                ..Current::default()
+            },
+        );
+        current
+    };
+    // Real-machine read-back (`on`/`posix`, source=local) equals the
+    // declared aliases (`sa`/`posixacl`): Noop, no SetProps churn.
+    let plan = build_plan(&desired, &current_with("on", "posix"), "sha", None).unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::Noop),
+        "alias read-back must be Noop: {:?} {:?}",
+        item.action,
+        item.changes
+    );
+    // Real drift still converges: off/off must appear in changes.
+    let plan = build_plan(&desired, &current_with("off", "off"), "sha", None).unwrap();
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/share")
+        .unwrap();
+    assert!(
+        matches!(item.action, Action::SetProps),
+        "real xattr/acltype drift must converge: {:?}",
+        item.action
+    );
+    assert_eq!(item.changes.get("xattr").map(String::as_str), Some("sa"));
+    assert_eq!(
+        item.changes.get("acltype").map(String::as_str),
+        Some("posixacl")
+    );
 }

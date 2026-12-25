@@ -65,6 +65,8 @@ pub struct Current {
     pub used: Option<u64>,
     pub volsize: Option<u64>,
     pub quota: Option<u64>,
+    pub refquota: Option<u64>,
+    pub reservation: Option<u64>,
     pub kind: String,
     pub props: BTreeMap<String, String>,
 }
@@ -237,6 +239,47 @@ pub fn parse_size_bytes(s: &str) -> Option<u64> {
     num.parse::<f64>().ok().map(|n| (n * mult as f64) as u64)
 }
 
+/// Effective byte value for quota-like properties (`quota`, `refquota`,
+/// `reservation`).
+///
+/// `zfs get -H -p` reads back bytes (`1099511627776` for `1T`), so a plain
+/// string compare against the declaration never matches. `none`, `0`,
+/// empty and `-` all mean unlimited (no limit); unlimited compares greater
+/// than any limited value and is represented as `u64::MAX`:
+/// - limited -> unlimited (removing the limit) is expansion: automatic.
+/// - unlimited -> limited (adding a limit) is shrink: destructive Hold.
+/// - unlimited vs unlimited (any spelling) is equal: Noop.
+pub fn quota_effective_bytes(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() || t == "-" || t.eq_ignore_ascii_case("none") {
+        return Some(u64::MAX);
+    }
+    match parse_size_bytes(t) {
+        Some(0) => Some(u64::MAX),
+        other => other,
+    }
+}
+
+/// Alias normalization before comparison.
+///
+/// Premise: the target line runs an OpenZFS version where these aliases
+/// hold (observed on the real machine: `zfs set xattr=sa acltype=posixacl`
+/// succeeds but reads back as `on`/`posix` with `source=local`):
+/// - `acltype`: `posixacl` -> `posix`
+/// - `xattr`: `sa` -> `on`
+/// Decision material when the alias does not hold: on that host
+/// `zfs set xattr=sa acltype=posixacl <ds>` followed by
+/// `zfs get -H -o value xattr,acltype <ds>` reads back literally
+/// `sa`/`posixacl`. There the two spellings are distinct settings, so drop
+/// this normalization for that line instead of hiding a real drift.
+pub fn normalize_prop_value(key: &str, value: &str) -> String {
+    match key {
+        "acltype" if value == "posixacl" => "posix".to_string(),
+        "xattr" if value == "sa" => "on".to_string(),
+        _ => value.to_string(),
+    }
+}
+
 fn desired_props(d: &Desired) -> BTreeMap<String, String> {
     let mut p = BTreeMap::new();
     for (k, v) in &d.props {
@@ -282,16 +325,43 @@ pub fn build_plan(
         let mut destructive = false;
         let mut hold_reason: Option<String> = None;
         for (k, want) in &props {
-            let have = c.props.get(k).cloned().unwrap_or_default();
-            if have == *want {
+            let have_raw = c.props.get(k).cloned().unwrap_or_default();
+            // Alias-aware equality first: `posixacl`/`posix` and `sa`/`on`
+            // read back under the alias name, so they must not drift.
+            if normalize_prop_value(k, want) == normalize_prop_value(k, &have_raw) {
                 continue;
             }
-            if k == "quota" || k == "refquota" {
-                let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);
-                let have_b = parse_size_bytes(&have).unwrap_or(u64::MAX);
-                if want_b < have_b || c.used.map(|u| want_b < u).unwrap_or(false) {
-                    destructive = true;
+            if k == "quota" || k == "refquota" || k == "reservation" {
+                // Numeric comparison like volsize: an equal value is not a
+                // change at all (otherwise every managed dataset with a
+                // size declaration re-holds forever, and an approved
+                // adoption never heals — the alpha.16.2 quota Hold).
+                // Expansion (want > have) converges automatically; only
+                // shrink (want < have) is destructive. For quota/refquota
+                // a want below current usage is destructive even when it
+                // is an expansion on paper (the apply-time guard re-checks
+                // this TOCTOU). Unlimited (`none`/`0`) is larger than any
+                // limited value.
+                match (
+                    quota_effective_bytes(want),
+                    quota_effective_bytes(&have_raw),
+                ) {
+                    (Some(w), Some(h)) if w == h => continue,
+                    (Some(w), Some(h)) if w > h => {
+                        if (k == "quota" || k == "refquota")
+                            && c.used.map(|u| w < u).unwrap_or(false)
+                        {
+                            destructive = true;
+                        }
+                        changes.insert(k.clone(), want.clone());
+                        continue;
+                    }
+                    _ => {
+                        destructive = true;
+                    }
                 }
+                changes.insert(k.clone(), want.clone());
+                continue;
             }
             if k == "volsize" {
                 // Numeric comparison: the declaration ("1G") never
@@ -302,7 +372,7 @@ pub fn build_plan(
                 // Growth converges automatically (online-safe, never
                 // destructive); only shrinkage is destructive (plus the
                 // in-use shrink guard at apply).
-                match (parse_size_bytes(want), parse_size_bytes(&have)) {
+                match (parse_size_bytes(want), parse_size_bytes(&have_raw)) {
                     (Some(w), Some(h)) if w == h => continue,
                     (Some(w), Some(h)) if w > h => {
                         changes.insert(k.clone(), want.clone());
@@ -318,7 +388,7 @@ pub fn build_plan(
                 // `zfs get -p` "16384") so an equal value adds no change;
                 // a real drift holds loudly instead of failing at apply.
                 let want_b = parse_size_bytes(want);
-                let have_b = parse_size_bytes(&have);
+                let have_b = parse_size_bytes(&have_raw);
                 match (want_b, have_b) {
                     (Some(w), Some(h)) if w == h => continue,
                     _ => {
@@ -598,14 +668,22 @@ pub fn pre_apply_guard(
     {
         return Err("zvol is in use; refusing shrink".to_string());
     }
-    if let Some(want) = item.changes.get("quota") {
-        let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);
-        if let Some(used) = current.used
-            && want_b < used
-        {
-            return Err(format!(
-                "quota {want} is below current usage {used} bytes (re-evaluated at apply)"
-            ));
+    // Quota TOCTOU re-check (kept): usage may have grown between plan and
+    // apply. Unlimited (`none`/`0`) is larger than any usage, so clearing
+    // the limit never trips this guard. refquota gets the same re-check
+    // (it caps this dataset's own usage the same way); reservation does
+    // not (it guarantees space, it never rejects current usage).
+    for key in ["quota", "refquota"] {
+        if let Some(want) = item.changes.get(key) {
+            let want_b = quota_effective_bytes(want).unwrap_or(u64::MAX);
+            if want_b != u64::MAX
+                && let Some(used) = current.used
+                && want_b < used
+            {
+                return Err(format!(
+                    "{key} {want} is below current usage {used} bytes (re-evaluated at apply)"
+                ));
+            }
         }
     }
     if item.changes.contains_key("mountpoint") && item.action == Action::Hold(String::new()) {
@@ -827,6 +905,8 @@ fn read_current(
         let mut used = None;
         let mut volsize = None;
         let mut quota = None;
+        let mut refquota = None;
+        let mut reservation = None;
         let mut kind = "filesystem".to_string();
         if exists {
             for (k, out_key) in [
@@ -834,6 +914,8 @@ fn read_current(
                 ("volsize", "volsize"),
                 ("volblocksize", "volblocksize"),
                 ("quota", "quota"),
+                ("refquota", "refquota"),
+                ("reservation", "reservation"),
                 ("compression", "compression"),
                 ("xattr", "xattr"),
                 ("acltype", "acltype"),
@@ -869,9 +951,18 @@ fn read_current(
                     }
                     "quota" => {
                         quota = v.parse().ok();
-                        if quota.is_some() && v != "0" {
-                            props.insert("quota".to_string(), v);
-                        }
+                        // Always record the read-back (including "0" =
+                        // unlimited) so the numeric comparison sees the
+                        // real value instead of an empty have.
+                        props.insert("quota".to_string(), v);
+                    }
+                    "refquota" => {
+                        refquota = v.parse().ok();
+                        props.insert("refquota".to_string(), v);
+                    }
+                    "reservation" => {
+                        reservation = v.parse().ok();
+                        props.insert("reservation".to_string(), v);
                     }
                     _ => {
                         props.insert(out_key.to_string(), v);
@@ -888,6 +979,8 @@ fn read_current(
                 used,
                 volsize,
                 quota,
+                refquota,
+                reservation,
                 kind,
                 props,
             },
