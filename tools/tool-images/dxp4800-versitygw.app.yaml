@@ -140,11 +140,11 @@ scan_waivers:
   - rule: CVE-2026-97048
     reason: "mime header-parse resource-exhaustion class; availability-only. REMOVE on versitygw with Go >= 1.27.5."
   - rule: CVE-2026-97049
-    reason: "mime Content-Disposition resource-exhaustion class; availability-only. REMOVE on versitygw with Go >= 1.27.5."
+    reason: "mime Content-Disposition exhaustion; availability-only. REMOVE on Go >= 1.27.5."
   - rule: CVE-2026-97050
-    reason: "only with ReportErrorsWithLegacySemantics(true); gateway never sets it. REMOVE on versitygw with Go >= 1.27.5."
+    reason: "only under ReportErrorsWithLegacySemantics(true); gateway never enables it. REMOVE on Go >= 1.27.5."
   - rule: CVE-2026-97053
-    reason: "HTTPS-proxy content observation; posix backend proxies nothing upstream. REMOVE on versitygw with Go >= 1.27.5."
+    reason: "HTTPS-proxy content observation; posix backend proxies nothing. REMOVE on Go >= 1.27.5."
 secrets:
   file: versitygw.env
   uid: 1732
