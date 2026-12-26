@@ -865,29 +865,27 @@ pub fn start_enabled_apps(
                 // terminal (not an early abort) owns the outcome.
                 if matches!(unit_liveness(systemctl, &old.unit), UnitLiveness::Active) {
                     failed.insert(name.clone());
-                    // Fourteenth-review finding 4: a refused app must land
-                    // in exactly one of the closed / keep-old buckets.
-                    // The old generation is running here, but the final
-                    // commit must not DNAT the unstarted newcomer IP, and
-                    // keeping the old target would bless an unverified
-                    // survivor — close fail-closed so no DNAT points at an
-                    // unstarted or unverified target.
-                    closed_apps.insert(name.clone());
+                    // The old generation is running here: the final commit
+                    // must not DNAT the unstarted newcomer IP, so the old
+                    // target is KEPT (alpha.16.6) — closing the entry would
+                    // cut a live server on a mere pre-start race. Loud
+                    // degraded + next-converge retry instead.
+                    keep_old_apps.insert(name.clone());
                     entry_dirty = old_gen.is_some();
                     errors.push(format!(
-                        "app {name}: old unit {} is running at newcomer pre-start (start snapshot said down or unproven); refusing to start a newcomer alongside a running old generation",
+                        "app {name}: old unit {} is running at newcomer pre-start (start snapshot said down or unproven); refusing to start a newcomer alongside a running old generation; keeping the old entry (loud degraded; next converge retries)",
                         old.unit
                     ));
                     continue;
                 }
                 failed.insert(name.clone());
-                // Fourteenth-review finding 4: same classification as above
-                // — an unproven old is never kept as a DNAT target, and the
-                // unstarted newcomer IP must never be committed.
-                closed_apps.insert(name.clone());
+                // An unproven old may still serve: the old target is KEPT
+                // (alpha.16.6) instead of closed, and the unstarted
+                // newcomer IP is never committed.
+                keep_old_apps.insert(name.clone());
                 entry_dirty = old_gen.is_some();
                 errors.push(format!(
-                        "app {name}: old unit {} state is unproven (neither confirmed down nor confirmed running); refusing to start a newcomer alongside a possibly-running old generation",
+                        "app {name}: old unit {} state is unproven (neither confirmed down nor confirmed running); refusing to start a newcomer alongside a possibly-running old generation; keeping the old entry (loud degraded; next converge retries)",
                         old.unit
                     ));
                 continue;
@@ -939,13 +937,59 @@ pub fn start_enabled_apps(
                 }
                 return errors;
             };
+            // Solo-vs-overlap discrimination, re-proven immediately before
+            // the peers write: the start-of-converge `old_down` snapshot
+            // is stale by now, and an old generation that came back (or
+            // was never provably down) must take the loud-refusal path
+            // instead of being silently dropped from the cluster view
+            // while it may still serve. A newcomer that lists a dead old
+            // as active can never boot: the in-container startup gate
+            // (`refusing partial cluster view`) kills it for the missing
+            // peer, so a proven-down old is NOT listed — the newcomer
+            // forms the cluster solo with a single-IP node list.
+            let old_confirmed_down_now = old_down.contains(name)
+                && old.as_ref().is_some_and(|o| {
+                    old_down_confirmed(
+                        systemctl,
+                        podman,
+                        &o.unit,
+                        &o.container,
+                        o.container_ip.as_deref().unwrap_or(""),
+                    )
+                });
+            if old_down.contains(name) && !old_confirmed_down_now {
+                // The old generation is no longer confirmed down: starting
+                // the newcomer alongside it would fork two writers, so
+                // refuse loudly; the old entry is KEPT (the unstarted
+                // newcomer IP never reaches the final commit, and the
+                // possibly-serving old keeps its DNAT).
+                let msg = format!(
+                    "app {name}: old generation liveness changed since the start-of-converge snapshot (no longer confirmed down); refusing to start a newcomer alongside a possibly-running old generation; keeping the old entry (loud degraded; next converge retries)"
+                );
+                eprintln!("site-converge: error: {msg}");
+                errors.push(msg);
+                failed.insert(name.clone());
+                keep_old_apps.insert(name.clone());
+                entry_dirty = old_gen.is_some();
+                continue;
+            }
             let mut peers: Vec<String> = Vec::new();
             // Old generation first keeps its PNN (index 0); the new
             // generation is appended at PNN 1 for the overlap window.
-            if let Some(old) = old
+            // A proven-down old is deliberately NOT listed: no live
+            // daemon will ever join from it, and listing it bricks the
+            // newcomer's startup gate (Size < active lines).
+            if !old_confirmed_down_now
+                && let Some(old) = old
                 && let Some(ip) = old.container_ip.clone()
             {
                 peers.push(ip);
+            }
+            if old_confirmed_down_now {
+                eprintln!(
+                    "site-converge: ctdb solo formation for app {name}: old generation verified down, newcomer {} boots solo (dead old tombstoned, only the newcomer active; no overlap, no join wait)",
+                    new_spec.container_ip
+                );
             }
             peers.push(new_spec.container_ip.clone());
             if let Err(e) = write_ctdb_peers_file(plan, &peers) {
@@ -1017,14 +1061,14 @@ pub fn start_enabled_apps(
             // daemon booting into the old daemon's add-node recovery each
             // complete a solo recovery and then refuse each other forever
             // (split-brain, divergent generations, no auto-merge).
-            if peers.len() < 2 {
+            if peers.len() < 2 && !old_down.contains(name) {
                 eprintln!(
                     "site-converge: ctdb join gate for app {name} skipped (single-node peers: no old generation to join)"
                 );
             }
-            if peers.len() >= 2 && old_down.contains(name) {
+            if peers.len() < 2 && old_down.contains(name) {
                 eprintln!(
-                    "site-converge: ctdb join gate for app {name} skipped (same-IP sequential replacement: old unit verified down, no old cluster to settle; newcomer boots fresh)"
+                    "site-converge: ctdb join gate for app {name} skipped (old generation verified down, newcomer forms the cluster solo; no old cluster to settle)"
                 );
             }
             if peers.len() >= 2
@@ -1123,22 +1167,23 @@ pub fn start_enabled_apps(
             if !still_down {
                 let msg = if stopped_this_converge.contains(name) {
                     format!(
-                        "app {name}: old generation returned after this converge stopped it; refusing to start a newcomer alongside a running old generation"
+                        "app {name}: old generation returned after this converge stopped it; refusing to start a newcomer alongside a running old generation; keeping the old entry (loud degraded; next converge retries)"
                     )
                 } else {
                     // Recorded-down (snapshot said down, never stopped):
                     // the old came back during the prep window.
                     format!(
-                        "app {name}: old generation returned after the start-of-converge snapshot confirmed it down; refusing to start a newcomer alongside a running old generation"
+                        "app {name}: old generation returned after the start-of-converge snapshot confirmed it down; refusing to start a newcomer alongside a running old generation; keeping the old entry (loud degraded; next converge retries)"
                     )
                 };
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
-                // Fourteenth-review finding 4: the refused app must be
-                // classified — close fail-closed so the unstarted newcomer
-                // IP never reaches the final commit's live+files DNAT.
-                closed_apps.insert(name.clone());
+                // The refused app must be classified so the unstarted
+                // newcomer IP never reaches the final commit's live+files
+                // DNAT — but the entry is KEPT on the old target
+                // (alpha.16.6), never closed: the old may be serving.
+                keep_old_apps.insert(name.clone());
                 entry_dirty = old_gen.is_some();
                 continue;
             }
@@ -1322,10 +1367,73 @@ pub fn start_enabled_apps(
                 name,
                 "DirectProbe",
                 Some(serde_json::json!({
-                    "target": direct_ip, "port": port, "via_dnat": false,
+                    "target": direct_ip.clone(), "port": port, "via_dnat": false,
                     "dependency_ordered": true
                 })),
             );
+            // Old-down CTDB newcomer: no overlap ever existed (solo
+            // peers, no marker), so the post-switch old-down loop below
+            // would read this cell as already settled and never prove
+            // anything. Prove the survivor healthy solo NOW, before the
+            // DNAT commit: committing production to an unproven
+            // singleton repeats the incident (newcomer listed a dead old,
+            // died on the partial-view gate, rollback could not restart
+            // the old either). A failed solo proof degrades loudly via
+            // the same rollback as a failed direct probe.
+            if plan
+                .contract
+                .pointer("/entry/switch")
+                .and_then(Value::as_str)
+                == Some("ctdb")
+                && old_down.contains(name)
+                && !failed.contains(name)
+            {
+                if let Err(e) = wait_new_ctdb_solo(podman, name, &plan.container, &direct_ip) {
+                    eprintln!("site-converge: error: app {name}: {e}");
+                    errors.push(format!(
+                        "app {name}: solo formation failed (new IP {direct_ip}): {e}; next converge retries (solo unproven)"
+                    ));
+                    failed.insert(name.clone());
+                    rollback_switch(
+                        systemctl,
+                        podman,
+                        system_persist,
+                        old_gen,
+                        old_last_good.as_deref(),
+                        &started,
+                        production_committed,
+                        entry_dirty,
+                        rollback_old_nft.as_deref(),
+                        &old_restarts,
+                        &order,
+                        &plans,
+                        data,
+                        &old_specs,
+                        &closed_apps,
+                        &mut errors,
+                    );
+                    if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                        errors.push(e);
+                    }
+                    errors.push("solo formation failed; new generation rolled back before DNAT commit; old generation kept".to_string());
+                    return errors;
+                }
+                push_switch_trace(
+                    receipt,
+                    name,
+                    "SoloProve",
+                    Some(serde_json::json!({
+                        "target": direct_ip, "via_dnat": false,
+                        "solo_peers": true
+                    })),
+                );
+                note_receipt(
+                    receipt,
+                    &format!(
+                        "lifecycle: app {name} switched with old down (solo peers, solo proven, no overlap marker)"
+                    ),
+                );
+            }
         } else {
             std::thread::sleep(Duration::from_millis(100));
             if !unit_is_active(systemctl, &plan.unit) {

@@ -132,11 +132,15 @@ pub(crate) fn rollback_switch(
             stop_failed = true;
         }
     }
-    // Apps whose old generation cannot be restarted: the live table
-    // (restored to the old view above when live was touched) still DNATs
-    // to a dead old, so their closure is attempted at the end even when
-    // no DNAT was committed in this converge (eleventh-review finding 7).
-    let mut restart_failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Apps whose old generation cannot be restarted keep their old entry
+    // (alpha.16.6): the live table (restored to the old view above when
+    // live was touched) still DNATs to the old target, and the old files
+    // keep the old spec — the rollback stays loud-degraded on the old
+    // generation instead of closing the entry and reporting success.
+    // Closing would cut the only remaining route to a generation the next
+    // converge may still revive; the loud errors below name the dead
+    // target so the retry is directed, and boot replay + the next converge
+    // re-drive the old restart from the preserved old view.
     // The exact close set this rollback applies (fourteenth-review finding
     // 1): the degraded terminal re-closes with this set, never with the
     // narrower `closed_apps` alone.
@@ -215,42 +219,38 @@ pub(crate) fn rollback_switch(
         });
         for r in restarts {
             if let Err(e) = revalidate_quadlet_volumes_before_start(old_gen, &r.name, &r.unit) {
-                // Twelfth-review finding 4: a unit that never restarts is
-                // a dead DNAT target like any other restart failure — join
-                // the close set and name the live mismatch loudly instead
-                // of leaving live DNAT to the dead old unnamed.
+                // The unit never restarts, so no ready proof exists — but
+                // the old entry is KEPT (alpha.16.6), never closed: the
+                // live DNAT still targets the old IP and the failure is
+                // loud, so the degraded terminal keeps the old generation
+                // and the next converge retries the restart.
                 let ip = r.container_ip.as_deref().unwrap_or("unknown");
                 errors.push(format!(
-                    "rollback old generation app {} ({}): volume revalidation before start failed: {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
+                    "rollback old generation app {} ({}): volume revalidation before start failed: {e}; live DNAT still targets the old IP {ip}, keeping the old entry (loud degraded; next converge retries the old restart)",
                     r.name, r.unit
                 ));
-                restart_failed.insert(r.name.clone());
                 continue;
             }
             if let Err(e) = run_systemctl_ok(systemctl, &["start", &r.unit]) {
                 let ip = r.container_ip.as_deref().unwrap_or("unknown");
                 errors.push(format!(
-                    "rollback failed to restore old generation app {} ({}): {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
+                    "rollback failed to restore old generation app {} ({}): {e}; live DNAT still targets the old IP {ip}, keeping the old entry (loud degraded; next converge retries the old restart)",
                     r.name, r.unit
                 ));
-                restart_failed.insert(r.name.clone());
                 continue;
             }
             let _ = plans;
             let old_plan = match load_old_app_plan(old_gen, &r.name) {
                 Ok(p) => p,
                 Err(e) => {
-                    // Twelfth-review finding 4: without the old plan there
-                    // is no ready proof — the restart is unproven, so the
-                    // app joins the close set like every other restart
-                    // failure instead of keeping a live DNAT to a
-                    // possibly dead old.
+                    // Without the old plan there is no ready proof — the
+                    // restart is unproven, but the old entry is KEPT
+                    // (alpha.16.6), never closed, with the failure loud.
                     let ip = r.container_ip.as_deref().unwrap_or("unknown");
                     errors.push(format!(
-                        "rollback old generation app {} ({}): cannot generate old-contract ready probe: {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
+                        "rollback old generation app {} ({}): cannot generate old-contract ready probe: {e}; live DNAT still targets the old IP {ip}, keeping the old entry (loud degraded; next converge retries the old restart)",
                         r.name, r.unit
                     ));
-                    restart_failed.insert(r.name.clone());
                     continue;
                 }
             };
@@ -267,30 +267,31 @@ pub(crate) fn rollback_switch(
                 if let Some(ip) = target {
                     if let Err(e) = probe_app_in(podman, &r.container, &old_plan, &ip, port, &kind)
                     {
+                        // No ready proof — but the old entry is KEPT
+                        // (alpha.16.6), never closed, with the failure
+                        // loud (the probe error now carries the container
+                        // exit reason, so a nodes-file-missing or
+                        // KDC-unreachable rollback is diagnosable).
                         errors.push(format!(
-                            "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
+                            "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}; live DNAT still targets the old IP {ip}, keeping the old entry (loud degraded; next converge retries the old restart)",
                             r.name, r.unit, r.container
                         ));
-                        restart_failed.insert(r.name.clone());
                     }
                 } else {
-                    // Twelfth-review finding 4: no probe target means no
-                    // ready proof — same close-set treatment, with the
-                    // live mismatch named loudly.
+                    // No probe target means no ready proof — same
+                    // keep-old-entry treatment, with the failure loud.
                     let ip = r.container_ip.as_deref().unwrap_or("unknown");
                     errors.push(format!(
-                        "rollback old generation app {} ({}) has no container IP for ready probe; live DNAT still targets the dead old IP {ip}, attempting closure",
+                        "rollback old generation app {} ({}) has no container IP for ready probe; live DNAT still targets the old IP {ip}, keeping the old entry (loud degraded; next converge retries the old restart)",
                         r.name, r.unit
                     ));
-                    restart_failed.insert(r.name.clone());
                 }
             } else if !unit_is_active(systemctl, &r.unit) {
                 let ip = r.container_ip.as_deref().unwrap_or("unknown");
                 errors.push(format!(
-                    "rollback old generation app {} ({}) is not active after start; live DNAT still targets the dead old IP {ip}, attempting closure",
+                    "rollback old generation app {} ({}) is not active after start; live DNAT still targets the old IP {ip}, keeping the old entry (loud degraded; next converge retries the old restart)",
                     r.name, r.unit
                 ));
-                restart_failed.insert(r.name.clone());
             }
         }
     }
@@ -331,16 +332,16 @@ pub(crate) fn rollback_switch(
     // post-commit rollback re-applies the closed view live (the abort
     // cell: rollback restored the stale pre-close table, and only the
     // re-apply closes the live blocked entries so replay cannot revive
-    // them). Apps whose old restart failed keep a live DNAT to a dead
-    // old, so they join the close set (eleventh-review finding 7).
-    // The stop_failed cell handled its files-only close above and must NOT
+    // them). Apps whose old restart failed are NOT in the close set
+    // (alpha.16.6): their old entry is kept in files and live, and the
+    // loud errors above carry the retry. The stop_failed cell handled its
+    // files-only close above and must NOT
     // reach the live re-apply: its live table carries the restored old view
     // while some new units still run, and re-applying the closed old view
     // live would steer traffic from the running new generation to dead old
     // units (thirteenth-review finding 5).
     if !stop_failed {
-        let mut close_set = closed_apps.clone();
-        close_set.extend(restart_failed.iter().cloned());
+        let close_set = closed_apps.clone();
         if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
             errors.push(format!("close old generation entries failed: {e}"));
         }

@@ -11881,16 +11881,18 @@ exit 0
     );
 }
 
-/// Twelfth-review finding 4: every old-restart failure joins the close
-/// set. A poisoned old quadlet (bad Volume= host path) fails the
+/// Alpha.16.6 keep-old-entry posture: an old-restart failure keeps the
+/// old entry. A poisoned old quadlet (bad Volume= host path) fails the
 /// pre-start volume revalidation, so the old unit never restarts — the
-/// app must still be closed in the files AND live (read back from the
-/// APPLIED table, not the hook log), with the dead-old live mismatch
-/// named loudly. Fail-before: revalidation/plan-load/missing-IP failures
-/// never joined the close set, so the live table kept DNATing to the
-/// dead old and the mismatch stayed unnamed.
+/// app must keep its old target in the files AND live (read back from the
+/// APPLIED table, not the hook log), with the failure named loudly and
+/// the run degraded. Closing would cut the only remaining route to a
+/// generation the next converge may still revive.
+/// Fail-before (old behavior): revalidation failures joined the close
+/// set, so the live table and the old pair files DNATed nowhere for the
+/// app — the old entry was not maintained.
 #[test]
-fn rollback_restart_volume_failure_closes_dead_old_live_and_loud() {
+fn rollback_restart_volume_failure_keeps_old_entry_live_and_loud() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let cdir = fx.tmp.join("rbvol-contracts");
@@ -11963,25 +11965,34 @@ fn rollback_restart_volume_failure_closes_dead_old_live_and_loud() {
     assert!(
         combined2.contains("volume revalidation before start failed")
             && combined2.contains(&old_unit)
-            && combined2.contains("live DNAT still targets the dead old"),
-        "the dead-old live mismatch must be named loudly with the unit: {combined2}"
+            && combined2.contains("keeping the old entry"),
+        "the un-restartable old generation must fail loudly and name the kept old entry: {combined2}"
     );
-    // The closure is read back from the APPLIED live table, not the hook
-    // log: no live DNAT may target the dead old IP after the rollback.
+    // The kept entry is read back from the APPLIED live table, not the
+    // hook log: live DNAT must still target the old IP after the rollback.
     let live = std::fs::read_to_string(&applied).unwrap();
     assert!(
-        !live.contains(&old_ip),
-        "live table must close the un-restartable dead old target: {live}"
+        live.contains(&old_ip),
+        "live table must keep the un-restartable old target (old entry maintained): {live}"
     );
-    // Boot-replay safety: the files must close it too (or remove it).
+    // Files and live must agree on the kept old view: the fail-before
+    // shape closed the entry on disk and live.
     let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
-    if old_nft.is_file() {
-        let files = std::fs::read_to_string(&old_nft).unwrap();
-        assert!(
-            !files.contains(&old_ip),
-            "old pair files must close the un-restartable dead old target: {files}"
-        );
-    }
+    let files = std::fs::read_to_string(&old_nft).unwrap_or_default();
+    assert!(
+        files.contains(&old_ip),
+        "old pair files must keep the un-restartable old target (old entry maintained): {files}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        old_gen,
+        "failed run must keep the current link on the old generation"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("last-good")).unwrap(),
+        old_gen,
+        "failed run must keep the last-good link on the old generation"
+    );
     assert!(
         fx.state.join("last-converge-degraded.json").is_file(),
         "failed run must end degraded"
@@ -12448,23 +12459,19 @@ fn stopped_old_return_before_newcomer_start_refuses_loud() {
     );
 }
 
-/// Fourteenth-review findings 1 + 4 (fifteenth-review item 3 shape): a
-/// degraded run with a refused app (the old generation returned after
-/// this converge stopped it, so the newcomer never starts and the app is
-/// classified closed) AND a restart-failed app (the old unit cannot be
-/// restored, so it joins the rollback close set) must close BOTH apps in
-/// the files AND the live table, read back from both. The refusal errors
-/// alone drive the run (both entry probes pass), so the failure reaches
-/// the degraded TERMINAL — the early entry-probe rollback return would
-/// never exercise the terminal re-close. Fail-before: the terminal
-/// re-closed with the narrower `closed_apps` alone (and the refusal left
-/// no classification at all, so the unstarted newcomer IP reached the
-/// final commit), rewriting the restart-failed app's old DNAT to the
-/// files while live stayed closed — a silent files/live divergence that
-/// boot replay would resurrect. A narrow-set mutation of the terminal
-/// re-close fails the file readbacks below.
+/// Alpha.16.6 keep-old-entry posture (replaces the close-on-failure
+/// behavior): a degraded run with a refused app (the old generation
+/// returned after this converge stopped it, so the newcomer never starts)
+/// AND a restart-failed app (the old unit cannot be restored — poisoned
+/// quadlet) must KEEP both old entries in the files AND the live table,
+/// read back from both, while refusing loudly. Closing would cut the only
+/// remaining route to generations the next converge may still revive. The
+/// refusal errors alone drive the run (both entry probes pass), so the
+/// failure reaches the degraded TERMINAL. Fail-before (old behavior):
+/// the terminal closed both apps, so the live table and the old pair
+/// files DNAT nowhere for them — the old entry was not maintained.
 #[test]
-fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
+fn degraded_terminal_keeps_old_entry_for_refused_and_unrestorable() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let cdir = fx.tmp.join("f14-contracts");
@@ -12577,7 +12584,11 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     );
     assert!(
         combined2.contains("volume revalidation before start failed") && combined2.contains("rstb"),
-        "the unrestorable old generation must join the close set loudly: {combined2}"
+        "the unrestorable old generation must fail loudly: {combined2}"
+    );
+    assert!(
+        combined2.contains("keeping the old entry"),
+        "restart/return failures must name the kept old entry: {combined2}"
     );
     // The failure must travel through the degraded TERMINAL (not the
     // early entry-probe rollback return): only the terminal performs the
@@ -12586,10 +12597,10 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
         combined2.contains("degraded terminal"),
         "the refusal-driven failure must reach the degraded terminal: {combined2}"
     );
-    // The refused newcomer IP must never reach DNAT: refb is classified
-    // closed, so neither its old nor its (unstarted) new IP may serve.
-    // The rejected generation's rstb newcomer IP must not serve either:
-    // the terminal rolled the switch back to the closed old view.
+    // The refused newcomer IP must never reach DNAT: refb keeps its old
+    // target, so its (unstarted) new IP may never serve. The rejected
+    // generation's rstb newcomer IP must not serve either: the terminal
+    // rolled the switch back to the old view.
     let new_gen = std::fs::read_dir(&fx.system)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -12600,36 +12611,54 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
         new_gen.file_name().unwrap().to_str().unwrap(),
         "rstb",
     ));
+    let refb_new_ip = unit_ip(&gen_quadlet(
+        &fx,
+        new_gen.file_name().unwrap().to_str().unwrap(),
+        "refb",
+    ));
     let live = std::fs::read_to_string(&applied).unwrap();
     assert!(
-        !live.contains(&refb_ip),
-        "live table must not DNAT the refused app's old target: {live}"
+        live.contains(&refb_ip),
+        "live table must keep the refused app's old target (old entry maintained): {live}"
     );
     assert!(
-        !live.contains(&rstb_ip),
-        "live table must close the unrestorable dead old target: {live}"
+        live.contains(&rstb_ip),
+        "live table must keep the unrestorable app's old target (old entry maintained): {live}"
     );
     assert!(
-        !live.contains(&rstb_new_ip),
-        "live table must not serve the rolled-back newcomer target: {live}"
+        !live.contains(&rstb_new_ip) && !live.contains(&refb_new_ip),
+        "live table must not serve the rolled-back newcomer targets: {live}"
     );
-    // Boot-replay safety: the old pair files must close both as well. The
-    // fail-before shape rewrote the files with the narrow closed set, so
-    // rstb's old DNAT survived on disk while live stayed closed.
+    // Files and live must agree on the kept old view: the fail-before
+    // shape closed both apps on disk and live, cutting the only remaining
+    // route to generations the next converge may still revive.
     let pair = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
-    // Unconditional readback: an absent nft reads as closed at boot replay
-    // (the product's own safe direction), so absence passes here while a
-    // present-but-warm file fails. No existence branch to hide behind.
+    // Unconditional readback: the old pair must still carry both old
+    // targets. No existence branch to hide behind.
     let files = std::fs::read_to_string(&pair).unwrap_or_default();
     assert!(
-        !files.contains(&refb_ip) && !files.contains(&rstb_ip) && !files.contains(&rstb_new_ip),
-        "old pair files must close both the refused and the unrestorable targets: {files}"
+        files.contains(&refb_ip) && files.contains(&rstb_ip),
+        "old pair files must keep both old targets: {files}"
+    );
+    assert!(
+        !files.contains(&rstb_new_ip) && !files.contains(&refb_new_ip),
+        "old pair files must not serve the rolled-back newcomer targets: {files}"
     );
     let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
     let plan = std::fs::read_to_string(&plan_path).unwrap_or_default();
     assert!(
-        !plan.contains("\"refb\"") && !plan.contains("\"rstb\""),
-        "old pair plan must close both apps: {plan}"
+        plan.contains("\"refb\"") && plan.contains("\"rstb\""),
+        "old pair plan must keep both apps: {plan}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        old_gen,
+        "failed run must keep the current link on the old generation"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("last-good")).unwrap(),
+        old_gen,
+        "failed run must keep the last-good link on the old generation"
     );
     assert!(
         fx.state.join("last-converge-degraded.json").is_file(),
@@ -14771,17 +14800,51 @@ fn unknown_old_with_live_container_refuses_parallel_start() {
         !calls.contains(&format!("systemctl stop {old_unit}")),
         "the unproven old unit must not be touched: {calls}"
     );
+    assert!(
+        combined.contains("keeping the old entry"),
+        "the unproven-old refusal must name the kept old entry: {combined}"
+    );
+    // Alpha.16.6 negative test (unknown liveness): loud refusal AND the
+    // old entry is maintained — live keeps the old target, the old pair
+    // files keep the old spec, and the links stay on the old generation.
+    // Fail-before (old behavior): the refusal classified the app closed,
+    // so the live table was cleared and the old pair files dropped depb.
+    let live = std::fs::read_to_string(&applied).unwrap();
+    assert!(
+        live.contains(&old_ip),
+        "live table must keep the unproven old target (old entry maintained): {live}"
+    );
+    let pair_files =
+        std::fs::read_to_string(fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft"))
+            .unwrap_or_default();
+    assert!(
+        pair_files.contains(&old_ip),
+        "old pair files must keep the unproven old target (old entry maintained): {pair_files}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        old_gen,
+        "unproven-old refusal must keep the current link on the old generation"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("last-good")).unwrap(),
+        old_gen,
+        "unproven-old refusal must keep the last-good link on the old generation"
+    );
 }
 
 /// Eleventh-review finding 2: an old-down success must still prune the
-/// peers file, prove the survivor healthy solo, and clear the overlap
-/// marker — otherwise the peers keep both generations active, solo is
-/// never proven, and the marker suppresses fencing for 15 minutes while
-/// last-good advances. Fail-before: the switched-old loop never ran for
-/// a verified-down old, so the peers file kept both entries, no solo
-/// proof ran, and the marker stayed behind on a successful switch.
+/// Old-down CTDB newcomer forms the cluster solo: at start the dead old
+/// is already tombstoned (exactly one active line: the newcomer), because
+/// a dead old listed active bricks the in-container startup gate —
+/// `refusing partial cluster view`, Size 1 vs 2 active lines — and the
+/// container exits, which is the alpha.16.6 incident. No overlap marker
+/// is written (there is no overlap), no join gate waits on the dead old,
+/// and the survivor is proven healthy solo before the DNAT commit.
+/// Fail-before: the start peers file listed both generations active
+/// (`{old} {new}`), so the newcomer could never boot next to a down old.
 #[test]
-fn ctdb_old_down_success_prunes_peers_proves_solo_clears_marker() {
+fn ctdb_old_down_success_solo_formation_proves_solo_no_marker() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let state_path = std::env::temp_dir().join(format!("ctdbf2{}", std::process::id()));
@@ -14935,8 +14998,45 @@ entry:
     assert_eq!(
         final_peers.trim(),
         format!("# {}\n{}", ip_a, ip_b),
-        "old-down success must prune the old generation to a tombstone (PNN slot kept), newcomer alone active: {final_peers}"
+        "old-down success must tombstone the dead old (PNN slot kept) with the newcomer alone active: {final_peers}"
     );
+    // Fail-before acceptance: at newcomer START the dead old must already
+    // be a tombstone (exactly one active line: the newcomer). The old code
+    // wrote `{old} {new}` both active here, which bricks the newcomer on
+    // a down old (partial cluster view refusal -> exit); the merge turns
+    // the proven-down old into `# old` so the nodes file carries 2 slots
+    // with 1 active line and Size 1 verifies.
+    let calls_text = fx.calls();
+    let newcomer_starts: Vec<&str> = calls_text
+        .lines()
+        .filter(|l| {
+            l.starts_with("peers-at-start ")
+                && !l.starts_with(&format!("peers-at-start {old_unit}:"))
+        })
+        .collect();
+    assert!(
+        !newcomer_starts.is_empty(),
+        "the newcomer unit must start (peers-at-start logged for it): {calls_text}"
+    );
+    for line in &newcomer_starts {
+        // `tr '\n' ' '` flattens the peers file: `#` starts a tombstone
+        // pair, a bare token is an active line.
+        let at_peers = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+        let mut toks = at_peers.split_whitespace();
+        let mut act: Vec<String> = Vec::new();
+        while let Some(t) = toks.next() {
+            if t == "#" {
+                let _ = toks.next();
+            } else {
+                act.push(t.to_string());
+            }
+        }
+        assert_eq!(
+            act,
+            vec![ip_b.clone()],
+            "newcomer must boot with the dead old tombstoned and only its own IP active: {line}"
+        );
+    }
     assert!(
         combined.contains("solo gate for app ctdbapp passed"),
         "old-down success must prove the survivor healthy solo: {combined}"
@@ -14949,6 +15049,221 @@ entry:
     assert!(
         !state_path.join("ctdb/switch_active").exists(),
         "old-down success must clear the switch overlap marker (fencing resumes)"
+    );
+}
+
+/// Alpha.16.6 solo-vs-overlap discrimination: the start-of-converge
+/// snapshot said the old generation was down, but it came back before the
+/// peers file was written. The peers-time recheck must refuse loudly —
+/// BEFORE any peers write, marker, or newcomer start — and keep the old
+/// entry. Fail-before: the old code wrote `{old} {new}` peers and the
+/// overlap marker, started the newcomer next to the revived old, and
+/// classified the app closed (live cleared, old pair files dropped the
+/// old target).
+#[test]
+fn ctdb_old_revived_before_peers_write_refuses_loud_keeps_old() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let state_path = std::env::temp_dir().join(format!("ctdbrev{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+    let contracts = fx.tmp.join("contracts-rev");
+    std::fs::create_dir_all(&contracts).unwrap();
+    std::fs::write(
+        contracts.join("dxp4800-ctdbapp.app.yaml"),
+        format!(
+            r#"contract_schema: 1
+app: ctdbapp
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-ctdbapp:0.1.0-p0
+containerfile: dxp4800-ctdbapp.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params:
+  - name: state_host_path
+    type: string
+    default: {state}
+    pattern: "^/[A-Za-z0-9_./-]+$"
+smoke: {{run: --version, expect: ctdbapp}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.55
+  ip_octet: 55
+  switch: ctdb
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 445, scope: lan}}
+  probe:
+    kind: command
+    port: 445
+    command: 'test "{{{{host}}}}" = "203.0.113.12"'
+"#,
+            state = state_path.display()
+        ),
+    )
+    .unwrap();
+    let peers = state_path.join("ctdb/peers");
+    let calls = fx.calls.clone();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == start ]]; then\n  echo \"peers-at-start $2: $(tr '\\n' ' ' < \"{peers}\" 2>/dev/null || true)\" >> \"{calls}\"\nfi\nexit 0\n",
+            calls = calls.display(),
+            peers = peers.display()
+        ),
+    );
+    let applied = fx.tmp.join("ctdb-rev-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    write_nft_tracking_stub(&fx.tmp.join("nft"), &calls, &applied);
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"ctdbapp","image":format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "5".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        contracts.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.tmp.join("nft").to_string_lossy().into_owned(),
+    );
+    let conntrack = fx.tmp.join("ctdb-rev-conntrack");
+    std::fs::write(&conntrack, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        conntrack.to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_a = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qa = gen_quadlet(&fx, gen_a.to_str().unwrap(), "ctdbapp");
+    let old_unit = format!("{}.service", qa.file_stem().unwrap().to_str().unwrap());
+    let ip_a = std::fs::read_to_string(&qa)
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    // Second generation: the old unit reads down at the snapshot and the
+    // pre-start confirmation, then comes back before the peers file is
+    // written (fourth is-active read flips to active). No container ever
+    // runs and the old IP is held by nobody throughout, so only the
+    // liveness flip distinguishes this cell from a clean old-down switch.
+    std::fs::write(&fx.calls, "").unwrap();
+    let counter = fx.tmp.join("ctdb-rev-isactive-count");
+    std::fs::write(&counter, "0").unwrap();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == start ]]; then\n  echo \"peers-at-start $2: $(tr '\\n' ' ' < \"{peers}\" 2>/dev/null || true)\" >> \"{calls}\"\nfi\nif [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then n=$(cat \"{counter}\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"{counter}\"; if (( n <= 3 )); then printf 'inactive\\n'; exit 1; fi; printf 'active\\n'; exit 0; fi; fi\nexit 0\n",
+            calls = calls.display(),
+            peers = peers.display(),
+            old_unit = old_unit,
+            counter = counter.display(),
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\n  printf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\nfi\nexit 0\n",
+            calls = calls.display()
+        ),
+    );
+    let digest_b = pick_noncolliding_digest(
+        &contracts.join("dxp4800-ctdbapp.app.yaml"),
+        "ctdbapp",
+        &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
+        &ip_a,
+    );
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
+    ));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "revived old generation must fail loud, not switch: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("liveness changed since the start-of-converge snapshot"),
+        "the peers-time recheck must name the liveness change loudly: {combined2}"
+    );
+    assert!(
+        combined2.contains("keeping the old entry"),
+        "the revived-old refusal must name the kept old entry: {combined2}"
+    );
+    // The newcomer must never start: every peers-at-start line belongs to
+    // the restarted old unit (rollback), never to a newcomer.
+    let calls_text = fx.calls();
+    let starts: Vec<&str> = calls_text
+        .lines()
+        .filter(|l| l.starts_with("peers-at-start "))
+        .collect();
+    assert!(
+        !starts.is_empty(),
+        "rollback must restart the recorded-down old unit: {calls_text}"
+    );
+    assert!(
+        starts
+            .iter()
+            .all(|l| l.starts_with(&format!("peers-at-start {old_unit}:"))),
+        "no newcomer may start next to the revived old generation: {calls_text}"
+    );
+    // The peers file must never have listed the newcomer: the fail-before
+    // shape wrote `{old} {new}` before refusing (and dropped the dead old
+    // to a tombstone only in rollback), bricking any boot that trusted it.
+    assert_eq!(
+        std::fs::read_to_string(&peers).unwrap().trim(),
+        ip_a,
+        "revived-old refusal must leave the peers file untouched (old alone): {}",
+        std::fs::read_to_string(&peers).unwrap()
+    );
+    assert!(
+        !state_path.join("ctdb/switch_active").exists(),
+        "revived-old refusal must never write an overlap marker (no overlap ever existed)"
+    );
+    // Old entry maintained in live and files; links stay on the old
+    // generation; the run ends degraded, never successful.
+    let live = std::fs::read_to_string(&applied).unwrap();
+    assert!(
+        live.contains(&ip_a),
+        "live table must keep the revived old target (old entry maintained): {live}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        gen_a,
+        "revived-old refusal must keep the current link on the old generation"
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*-failed.json");
+    assert!(
+        !rec2.to_string().contains("switched with old down"),
+        "a refused solo formation must not receipt success: {rec2}"
+    );
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "refused run must end degraded"
     );
 }
 
@@ -15113,45 +15428,48 @@ entry:
     );
     let combined2 = format!("{stdout2}{stderr2}");
     assert!(
+        combined2.contains("solo formation failed"),
+        "solo failure must name the failed solo formation: {combined2}"
+    );
+    assert!(
         combined2.contains("next converge retries (solo unproven"),
         "solo failure must name the next-converge retry: {combined2}"
     );
     let rec2 = latest_receipt(&fx.state, "converge-*-failed.json");
     assert!(
         !rec2.to_string().contains("switched with old down"),
-        "a failed solo must not receipt prune+solo+clear success: {rec2}"
+        "a failed solo must not receipt solo-formation success: {rec2}"
     );
     assert!(
         !rec2.to_string().contains("started and probed"),
         "a failed old-down app must not receipt started-and-probed: {rec2}"
     );
     assert!(
-        marker.is_file(),
-        "failed solo must keep the overlap marker (fencing stays suppressed)"
+        !marker.exists(),
+        "failed solo formation must never create an overlap marker (no overlap ever existed)"
     );
+    // The failure happens before any DNAT commit, so the rollback keeps
+    // the OLD generation: the old entry/DNAT is preserved (degraded but
+    // serving the old), never flipped to the unproven newcomer.
     let peers2 = std::fs::read_to_string(&peers).unwrap();
-    assert!(
-        peers2.contains(&format!("# {ip_a}")),
-        "failed solo must still prune the old generation to a tombstone: {peers2}"
-    );
     let active2: Vec<&str> = peers2
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
     assert_eq!(
-        active2.len(),
-        1,
-        "exactly the newcomer must stay active after the pruned retry point: {peers2}"
+        active2,
+        vec![ip_a.as_str()],
+        "failed solo formation must restore the old generation as the sole active peer (old entry kept): {peers2}"
     );
-    assert_ne!(
-        active2[0], ip_a,
-        "the active line must be the newcomer, not the dead old: {peers2}"
+    let gen_still_old = std::fs::read_link(fx.system.join("current")).unwrap();
+    assert_eq!(
+        gen_still_old, gen_a,
+        "failed solo formation must keep the current link on the old generation"
     );
-    // Run 3: the survivor reports a healthy singleton. Run 2 flipped the
-    // links before solo failed, so run 3 is steady-state (no re-switch):
-    // the steady-state settle retries the unachieved outcome and receipts
-    // it. Fail-before: the steady-state skip never re-ran the cell.
+    // Run 3: the newcomer reports a healthy singleton. Run 2 failed
+    // before the DNAT commit, so run 3 re-runs the solo formation from
+    // the old generation and receipts it.
     fx.stub(
         "podman",
         "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\nprintf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:NORMAL (0)\\nLeader:1\\n'\nfi\nexit 0\n",
@@ -15159,15 +15477,19 @@ entry:
     std::fs::write(&fx.calls, "").unwrap();
     let (code3, stdout3, stderr3) = fx.run_converge_env(&config2, &[], &env2);
     assert_eq!(code3, 0, "{stdout3}{stderr3}");
+    let combined3 = format!("{stdout3}{stderr3}");
+    assert!(
+        combined3.contains("solo gate for app ctdbretry passed"),
+        "retried solo formation must prove the survivor healthy solo: {combined3}"
+    );
     let rec3 = latest_receipt(&fx.state, "converge-*.json");
     assert!(
-        rec3.to_string()
-            .contains("post-switch settled with current generation"),
-        "the retried cell must receipt its success: {rec3}"
+        rec3.to_string().contains("switched with old down"),
+        "the retried solo formation must receipt its success: {rec3}"
     );
     assert!(
         !marker.exists(),
-        "retried success must clear the switch overlap marker (fencing resumes)"
+        "retried success must leave no switch overlap marker behind (fencing resumes)"
     );
     let gen_b = std::fs::read_link(fx.system.join("current")).unwrap();
     let qb = gen_quadlet(&fx, gen_b.to_str().unwrap(), "ctdbretry");
@@ -15183,7 +15505,7 @@ entry:
     assert_eq!(
         std::fs::read_to_string(&peers).unwrap().trim(),
         format!("# {ip_a}\n{ip_b}"),
-        "retried success must prune the old generation to a tombstone with the newcomer alone active"
+        "retried success must leave the dead old tombstoned with the newcomer alone active"
     );
 }
 
