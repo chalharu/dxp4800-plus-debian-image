@@ -19,7 +19,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         heimdal-kdc=7.8.git20240113.1b4565a+dfsg-2 \
         heimdal-clients=7.8.git20240113.1b4565a+dfsg-2 \
-        ldap-utils=2.6.14+dfsg-2+b1 \
+        ldap-utils=2.6.16+dfsg-1 \
         openssl \
         procps \
         ca-certificates \

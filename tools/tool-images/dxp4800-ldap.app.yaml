@@ -40,8 +40,8 @@
 # material fails loud (never silent fallback).
 contract_schema: 1
 app: ldap
-version: 2.6.14-p0
-image: ghcr.io/chalharu/dxp4800-ldap:2.6.14-p0
+version: 2.6.16-p0
+image: ghcr.io/chalharu/dxp4800-ldap:2.6.16-p0
 containerfile: dxp4800-ldap.Containerfile
 base_pin: base-forky.pin
 # Service: slapd is the long-running process holding dxp4800-app-ldap.

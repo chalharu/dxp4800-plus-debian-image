@@ -288,7 +288,7 @@ The converger renders ONLY from declaration + validated site params:
 - Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
   app (built or stub); tags are `<upstream>-p<patch>` for
   built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`,
-  `samba 4.25.4-p2`, `ldap 2.6.14-p0`,
+  `samba 4.25.4-p2`, `ldap 2.6.16-p0`,
   `heimdal 7.8-p1`, `lego 5.10.3-p1`, `versitygw 1.12.0-p0`;
   each tracks its upstream release). A rename needs a declaration
   change (which the schema gate pins), never a site edit.

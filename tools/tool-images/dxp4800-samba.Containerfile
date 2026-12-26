@@ -46,7 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ctdb=2:4.25.4+dfsg-1 \
         smbclient=2:4.25.4+dfsg-1 \
         krb5-user=1.22.3-1 \
-        ldap-utils=2.6.14+dfsg-2+b1 \
+        ldap-utils=2.6.16+dfsg-1 \
         openssl \
         iproute2 \
         procps \
