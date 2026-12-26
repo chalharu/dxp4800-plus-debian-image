@@ -116,7 +116,35 @@ privileges:
     reason: per-app TLS bundle consumed at every start; renewed bundles need a consumer restart
   - grant: the root credential env file (read-only)
     reason: S3 root credential, rendered from the 0600 host file, never in params/logs
-scan_waivers: []
+scan_waivers:
+  # Same time-boxed base-image 0-day as the other forky images
+  # (disclosed 2026-12-16, mid-PR): CVE-2026-150246 (DSA-6714-1) is a
+  # shadow-utils LPE needing AccountsService plus a local attacker
+  # steering a privileged account-tool call plus a symlink race.
+  # This image runs no AccountsService, has no local users, and runs as
+  # non-root uid 1732. REMOVE when the base carries the fix
+  # (trixie 1:4.17.5-0+deb13u1 at the next base-pin bump; forky still
+  # 1:4.20.4-1 vulnerable, fixed in sid).
+  - rule: CVE-2026-150246
+    reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+  # Time-boxed upstream vendored-Go HIGHs: v1.12.0 is the newest upstream
+  # release (2026-12-07) and bundles Go 1.27.4 / x/net < 0.64.0, so no
+  # fixed binary exists yet. All five are availability- or
+  # proxy-config-class issues (no RCE, no credential/data-exfiltration
+  # path in the posix gateway): reachable only after a full TLS
+  # handshake on the TLS-only 443 socket, and the gateway runs as
+  # non-root uid 1732 with NET_BIND_SERVICE only. REMOVE all five on the
+  # first versitygw release built with Go >= 1.27.5.
+  - rule: CVE-2026-97044
+    reason: "x/net net/http DoS via DNS label length; availability-only. REMOVE on versitygw with x/net >= 0.64.0."
+  - rule: CVE-2026-97048
+    reason: "mime header-parse resource-exhaustion class; availability-only. REMOVE on versitygw with Go >= 1.27.5."
+  - rule: CVE-2026-97049
+    reason: "mime Content-Disposition resource-exhaustion class; availability-only. REMOVE on versitygw with Go >= 1.27.5."
+  - rule: CVE-2026-97050
+    reason: "only with ReportErrorsWithLegacySemantics(true); gateway never sets it. REMOVE on versitygw with Go >= 1.27.5."
+  - rule: CVE-2026-97053
+    reason: "HTTPS-proxy content observation; posix backend proxies nothing upstream. REMOVE on versitygw with Go >= 1.27.5."
 secrets:
   file: versitygw.env
   uid: 1732
