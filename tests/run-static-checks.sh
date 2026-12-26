@@ -27,7 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
-            tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh \
+            tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
@@ -3148,6 +3148,8 @@ check_grep .github/workflows/app-images.yml 'name: app-images gate' "app-images 
 check_grep .github/workflows/ci.yml 'name: ci gate' "ci aggregates in one gate job (NAS-8 required check)"
 check_grep .github/workflows/app-images.yml 'check-gate.sh' "app-images gate executes the shared verdict script (NAS-8)"
 check_grep .github/workflows/ci.yml 'check-gate.sh' "ci gate executes the shared verdict script (NAS-8)"
+check_grep .github/workflows/app-images.yml 'gate-expects.sh' "app-images gate computes expectations from the tested script (NAS-8)"
+check_grep .github/workflows/ci.yml 'gate-expects.sh' "ci gate computes expectations from the tested script (NAS-8)"
 check_grep .github/workflows/app-images.yml 'needs: \[validate-dispatch, detect, verify\]' "publish legs need the verify leg (NAS-8: never publish unverified bytes)"
 check_grep .github/workflows/app-images.yml 'needs: \[validate-dispatch, detect, verify-samba\]' "samba publish needs the verify-samba leg (NAS-8)"
 if grep -q 'permissions:' .github/workflows/app-images.yml; then

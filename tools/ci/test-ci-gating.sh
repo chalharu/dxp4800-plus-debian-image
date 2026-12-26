@@ -9,6 +9,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 DETECT="${SCRIPT_DIR}/detect-changes.sh"
 GATE="${SCRIPT_DIR}/check-gate.sh"
 
@@ -97,7 +98,7 @@ fi
 
 echo "== check-gate: verdict =="
 gate_case "all-expected-success" 0 \
-    --expect verify=1 --expect publish=1 --expect os=1 \
+    --expect static=1 --expect verify=1 --expect publish=1 --expect os=1 \
     --result static:lint=success \
     --result verify:publish-lego=success \
     --result publish:push-lego=success \
@@ -111,7 +112,7 @@ gate_case "unjustified-skip-fails" 1 \
     --result static:lint=success \
     --result verify:publish-lego=skipped
 gate_case "legitimate-skip-passes" 0 \
-    --expect verify=0 --expect publish=0 --expect os=0 \
+    --expect static=1 --expect verify=0 --expect publish=0 --expect os=0 \
     --result static:lint=success \
     --result verify:publish-lego=skipped \
     --result publish:push-lego=skipped \
@@ -126,7 +127,7 @@ gate_case "out-of-scope-failure-fails" 1 \
     --result verify:publish-lego=failure \
     --result os:build=success
 gate_case "over-run-success-passes" 0 \
-    --expect verify=0 --expect publish=0 --expect os=1 \
+    --expect static=1 --expect verify=0 --expect publish=0 --expect os=1 \
     --result static:lint=success \
     --result verify:publish-lego=success \
     --result os:build=success
@@ -144,13 +145,107 @@ gate_case "unknown-scope-fails" 1 \
     --expect verify=0 --expect publish=0 --expect os=0 \
     --result static:lint=success \
     --result bogus:job=success
-if "${GATE}" --expect verify=1 --expect publish=0 \
-    --result static:lint=success 2>/dev/null; then
-    bad "missing --expect os should exit 2"
-elif [[ "$?" == "2" ]]; then
-    ok "missing --expect exits 2"
+gate_case "result-scope-without-expect-fails" 1 \
+    --expect static=1 \
+    --result static:lint=success \
+    --result mverify:verify=success
+gate_case "no-expect-at-all-fails" 1 \
+    --result static:lint=success
+# Unused scopes need no --expect (dynamic scopes): omitting publish
+# while nothing references it is valid.
+if "${GATE}" --expect static=1 --expect verify=1 \
+    --result static:lint=success \
+    --result verify:publish-lego=success >/dev/null 2>&1; then
+    ok "unused scope needs no expect"
 else
-    bad "missing --expect wrong rc"
+    bad "unused scope should need no expect"
+fi
+
+echo "== gate-expects: event shaping =="
+EXPECTS="${SCRIPT_DIR}/gate-expects.sh"
+# expect_case <name> <script args...> -- <want lines...>
+expect_case() {
+    local name="$1"; shift
+    local args=() want=()
+    while [[ "$1" != "--" ]]; do args+=("$1"); shift; done
+    shift
+    want=("$@")
+    local got
+    got="$("${EXPECTS}" "${args[@]}")" || { bad "${name}: gate-expects exited nonzero"; return; }
+    local w
+    for w in "${want[@]}"; do
+        if ! grep -qF "${w}" <<<"${got}"; then
+            bad "${name}: want '${w}' in [${got}]"
+            return
+        fi
+    done
+    if [[ "$(grep -c '=' <<<"${got}")" -ne "${#want[@]}" ]]; then
+        bad "${name}: extra scopes in [${got}]"
+        return
+    fi
+    ok "${name}"
+}
+expect_case "app PR with app changes" \
+    --workflow app-images --event pull_request \
+    --detect-verify 1 --detect-publish 1 --detect-failed 0 \
+    -- static=1 mverify=1 mpublish=0 sverify=1 spublish=0
+expect_case "app push to main with app changes" \
+    --workflow app-images --event push \
+    --detect-verify 1 --detect-publish 1 --detect-failed 0 \
+    -- static=1 mverify=1 mpublish=1 sverify=1 spublish=1
+expect_case "app docs-only PR" \
+    --workflow app-images --event pull_request \
+    --detect-verify 0 --detect-publish 0 --detect-failed 0 \
+    -- static=1 mverify=0 mpublish=0 sverify=0 spublish=0
+expect_case "app dispatch named matrix app" \
+    --workflow app-images --event workflow_dispatch --dispatch-app ldap \
+    --detect-verify 1 --detect-publish 1 --detect-failed 0 \
+    -- static=1 mverify=1 mpublish=1 sverify=0 spublish=0
+expect_case "app dispatch samba" \
+    --workflow app-images --event workflow_dispatch --dispatch-app samba \
+    --detect-verify 1 --detect-publish 1 --detect-failed 0 \
+    -- static=1 mverify=0 mpublish=0 sverify=1 spublish=1
+expect_case "app dispatch all" \
+    --workflow app-images --event workflow_dispatch --dispatch-app all \
+    --detect-verify 1 --detect-publish 1 --detect-failed 0 \
+    -- static=1 mverify=1 mpublish=1 sverify=1 spublish=1
+expect_case "app detector failed fails open" \
+    --workflow app-images --event pull_request \
+    --detect-verify 0 --detect-publish 0 --detect-failed 1 \
+    -- static=1 mverify=1 mpublish=1 sverify=1 spublish=1
+expect_case "ci tag with OS changes" \
+    --workflow ci --event push --ref refs/tags/v1.2.3 \
+    --detect-os 1 --detect-failed 0 \
+    -- static=1 os=1 publish=1
+expect_case "ci PR docs-only" \
+    --workflow ci --event pull_request --ref refs/pull/54/merge \
+    --detect-os 0 --detect-failed 0 \
+    -- static=1 os=0 publish=0
+expect_case "ci non-tag push with OS changes" \
+    --workflow ci --event push --ref refs/heads/main \
+    --detect-os 1 --detect-failed 0 \
+    -- static=1 os=1 publish=0
+expect_case "ci detector failed fails open" \
+    --workflow ci --event pull_request --ref refs/pull/54/merge \
+    --detect-os 0 --detect-failed 1 \
+    -- static=1 os=1 publish=1
+if "${EXPECTS}" --workflow bogus --event push 2>/dev/null; then
+    bad "bad workflow should exit 2"
+elif [[ "$?" == "2" ]]; then
+    ok "bad workflow exits 2"
+else
+    bad "bad workflow wrong rc"
+fi
+
+echo "== gate-expects: matrix sync =="
+# The dispatch admission list must equal the workflow verify matrix
+# (duplication is pinned, not trusted).
+_matrix="$(grep -oE 'app: \[[^]]+\]' "${REPO_ROOT}/.github/workflows/app-images.yml" | head -n 1)"
+_sync_list="$(grep -E '^MATRIX_APPS=' "${EXPECTS}" | cut -d'"' -f2)"
+if [[ "app: [${_sync_list// /, }]" == "${_matrix}" ]]; then
+    ok "gate-expects MATRIX_APPS matches the workflow matrix"
+else
+    bad "gate-expects MATRIX_APPS desynced from workflow matrix ([${_sync_list}] vs ${_matrix})"
 fi
 
 echo "PASS=${PASS} FAIL=${FAIL}"

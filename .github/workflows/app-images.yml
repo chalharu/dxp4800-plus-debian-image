@@ -914,10 +914,10 @@ jobs:
   # workflow (branch protection needs only `app-images-gate`, never the
   # matrix legs, so job renames stop forcing protection updates). Runs
   # always and verifies that every job the detector asked for succeeded
-  # while every skipped job was legitimately skipped. Publish legs are
-  # expected only on non-PR events: on a PR with app changes the publish
-  # jobs stay skipped by their event condition and the gate expects
-  # publish=0 there.
+  # while every skipped job was legitimately skipped. Expectations come
+  # from tools/ci/gate-expects.sh (unit-tested, incl. dispatch scoping),
+  # with one scope per leg family so a named dispatch can legitimately
+  # skip one side while the other runs.
   gate:
     name: app-images gate
     needs: [validate-dispatch, detect, verify, publish, verify-samba, publish-samba, samba-cells, loadback-negatives]
@@ -935,33 +935,33 @@ jobs:
       - name: Aggregate job results (fail closed on unjustified skip)
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
-          DETECT_VERIFY: ${{ needs.detect.outputs.run_app_verify }}
-          DETECT_PUBLISH: ${{ needs.detect.outputs.run_app_publish }}
         run: |
           set -euo pipefail
-          # A broken detector fails open: expect everything, so skipped
-          # jobs fail this gate instead of silently passing.
-          if [[ "${{ needs.detect.result }}" != "success" ]]; then
-            echo "gate: detect did not succeed (result=${{ needs.detect.result }}); expecting everything"
-            EXPECT_V=1
-            EXPECT_P=1
+          if [[ "${{ needs.detect.result }}" == "success" ]]; then
+            DET_FAILED=0
           else
-            EXPECT_V="${DETECT_VERIFY:-1}"
-            EXPECT_P="${DETECT_PUBLISH:-1}"
+            # A broken detector fails open: expect everything, so skipped
+            # jobs fail this gate instead of silently passing.
+            echo "gate: detect did not succeed (result=${{ needs.detect.result }}); expecting everything"
+            DET_FAILED=1
           fi
-          # Publish legs never run on PRs (event condition); expecting
-          # them there would fail every app PR. Non-PR runs expect what
-          # the detector said.
-          if [[ "${EVENT}" == "pull_request" ]]; then
-            EXPECT_P=0
-          fi
-          ARGS=(--expect "verify=${EXPECT_V}" --expect "publish=${EXPECT_P}" --expect os=0)
+          ARGS=()
+          while IFS='=' read -r scope want; do
+            [[ -n "${scope}" ]] || continue
+            ARGS+=(--expect "${scope}=${want}")
+          done < <(./tools/ci/gate-expects.sh \
+            --workflow app-images --event "${{ github.event_name }}" \
+            --detect-verify "${{ needs.detect.outputs.run_app_verify }}" \
+            --detect-publish "${{ needs.detect.outputs.run_app_publish }}" \
+            --detect-failed "${DET_FAILED}" \
+            --dispatch-app "${{ inputs.app || 'none' }}")
           while IFS=$'\t' read -r job result; do
             case "${job}" in
               validate-dispatch|detect) scope="static" ;;
-              verify|verify-samba|samba-cells|loadback-negatives) scope="verify" ;;
-              publish|publish-samba) scope="publish" ;;
+              verify|loadback-negatives) scope="mverify" ;;
+              publish) scope="mpublish" ;;
+              verify-samba|samba-cells) scope="sverify" ;;
+              publish-samba) scope="spublish" ;;
               gate) continue ;;
               *) echo "gate: FAIL (unknown job '${job}' in needs graph)" >&2; exit 1 ;;
             esac

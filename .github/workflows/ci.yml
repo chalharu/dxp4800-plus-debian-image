@@ -2682,26 +2682,25 @@ jobs:
       - name: Aggregate job results (fail closed on unjustified skip)
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          DETECT_OS: ${{ needs.detect.outputs.run_os }}
         run: |
           set -euo pipefail
-          # A broken detector fails open: expect everything, so skipped
-          # jobs fail this gate instead of silently passing.
-          if [[ "${{ needs.detect.result }}" != "success" ]]; then
-            echo "gate: detect did not succeed (result=${{ needs.detect.result }}); expecting everything"
-            EXPECT_O=1
-            EXPECT_P=1
+          if [[ "${{ needs.detect.result }}" == "success" ]]; then
+            DET_FAILED=0
           else
-            EXPECT_O="${DETECT_OS:-1}"
-            EXPECT_P=0
-            # The tag-only release leg runs only on tag refs with an OS
-            # verdict; expecting it elsewhere would fail every PR.
-            if [[ "${IS_TAG}" == "true" && "${EXPECT_O}" == "1" ]]; then
-              EXPECT_P=1
-            fi
+            # A broken detector fails open: expect everything, so skipped
+            # jobs fail this gate instead of silently passing.
+            echo "gate: detect did not succeed (result=${{ needs.detect.result }}); expecting everything"
+            DET_FAILED=1
           fi
-          ARGS=(--expect verify=0 --expect "publish=${EXPECT_P}" --expect "os=${EXPECT_O}")
+          ARGS=()
+          while IFS='=' read -r scope want; do
+            [[ -n "${scope}" ]] || continue
+            ARGS+=(--expect "${scope}=${want}")
+          done < <(./tools/ci/gate-expects.sh \
+            --workflow ci --event "${{ github.event_name }}" \
+            --ref "${{ github.ref }}" \
+            --detect-os "${{ needs.detect.outputs.run_os }}" \
+            --detect-failed "${DET_FAILED}")
           while IFS=$'\t' read -r job result; do
             case "${job}" in
               detect|lint) scope="static" ;;
