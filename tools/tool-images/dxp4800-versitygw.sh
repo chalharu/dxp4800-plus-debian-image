@@ -152,7 +152,9 @@ smoke() {
     # The production bundle assertion (the shipped function, not a copy)
     # runs against the throwaway bundle: SAN/expiry/key-match proven.
     assert_bundle "${tmp}/tls" "${s_fqdn}"
-    mkdir -p "${tmp}/state/tls"
+    # The gateway refuses to start when --iam-dir does not exist (loud
+    # init error, no TLS to probe), so both state subdirs are pre-made.
+    mkdir -p "${tmp}/state/tls" "${tmp}/state/iam"
     cat "${tmp}/tls/cert.pem" "${tmp}/tls/chain.pem" >"${tmp}/state/tls/combined.pem"
     chmod 600 "${tmp}/state/tls/combined.pem"
     # Missing-bundle negative: the same assertion must die loud on an
