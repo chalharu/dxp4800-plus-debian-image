@@ -512,6 +512,54 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Running release for the quarantine lift, mirroring
+/// `converge::base::running_release` without depending on the converger
+/// (the fetcher must stay decoupled from it): ALLOW_ENV-gated override,
+/// else the image version file.
+fn running_release_for_lift() -> Option<String> {
+    let allow_env = std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1");
+    if allow_env
+        && let Ok(r) = std::env::var("DXP4800_RUNNING_RELEASE")
+        && let Some(normed) = norm_running_release(&r)
+    {
+        return Some(normed);
+    }
+    let version_file = if allow_env {
+        std::env::var("DXP4800_IMAGE_VERSION_FILE")
+            .unwrap_or_else(|_| "/etc/dxp4800-version".into())
+    } else {
+        "/etc/dxp4800-version".to_string()
+    };
+    let text = std::fs::read_to_string(version_file).ok()?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("IMAGE_VERSION=") {
+            let v = rest.trim().trim_matches(|c| c == '\'' || c == '"');
+            if let Some(normed) = norm_running_release(v) {
+                return Some(normed);
+            }
+        }
+        if line.starts_with('v')
+            && let Some(normed) = norm_running_release(line)
+        {
+            return Some(normed);
+        }
+    }
+    None
+}
+
+/// Strip a leading `v` and surrounding whitespace (mirrors the converger's
+/// release normalization without depending on it).
+fn norm_running_release(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let v = trimmed.strip_prefix('v').unwrap_or(trimmed).trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
 pub mod fetch_lock {
     //! Lock acquisition wrapper so the bin stays thin.
     use super::*;
@@ -534,6 +582,15 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
             "cannot recover interrupted snapshot transaction: {e} (nothing changed)"
         ));
         return 1;
+    }
+    // Alpha.16.5: quarantine verdicts are scoped to the running base that
+    // recorded them. A declaration quarantined under an older base (or
+    // before base scoping) gets one loud retry here — before the
+    // quarantine refusals below — instead of failing fetch forever after
+    // the underlying bug was fixed.
+    let running = running_release_for_lift();
+    for lifted in super::converge_support::lift_stale_quarantines(state_dir, running.as_deref()) {
+        log(&lifted);
     }
     let params = match load_fetch_params(Some(site_yaml), defaults) {
         Ok(p) => p,

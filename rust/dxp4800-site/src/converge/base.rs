@@ -718,6 +718,221 @@ impl Drop for CandidateProductionGuard<'_> {
     }
 }
 
+/// Owner of an `app <name>: ...` degraded error (mirrors
+/// `lifecycle::app_error_owner`, which stays private to that module).
+fn heal_error_owner(e: &str) -> Option<String> {
+    let rest = e.strip_prefix("app ")?;
+    let (name, _) = rest.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Adopted render state after a healing re-render.
+struct HealedAdopt {
+    failed: BTreeSet<String>,
+    blocked: BTreeSet<String>,
+}
+
+/// Replace the candidate with a healed re-render (same-render quadlets /
+/// entry / contracts / manifest), re-preserve only the still-failing and
+/// still-blocked apps, rewrite the generation (new fingerprint directory
+/// when content changed), re-stage the candidate runtime, and refresh
+/// receipt/changed accounting. Returns the new failed/blocked sets on
+/// success; on error returns (stderr message, receipt title) for the
+/// caller to `fail!` with — the pre-heal candidate is left untouched.
+#[allow(clippy::too_many_arguments)]
+fn adopt_healed_render(
+    paths: &Paths,
+    data: &Value,
+    receipt: &mut Map<String, Value>,
+    meta: &mut Map<String, Value>,
+    files: &mut crate::generate::GenFiles,
+    new_files: crate::generate::GenFiles,
+    report_errors: &[String],
+    new_failed: BTreeSet<String>,
+    new_blocked: BTreeSet<String>,
+    healed_contract: &BTreeSet<String>,
+    healed_list: Vec<String>,
+    context: &str,
+    fingerprint: &mut String,
+    changed: &mut Vec<String>,
+    gen_dir: &mut PathBuf,
+    old_gen_dir: Option<&Path>,
+    degraded_errors: &mut Vec<String>,
+    prev_candidate_root: Option<PathBuf>,
+    fail_candidate_root: &mut Option<PathBuf>,
+    production_guard: &mut Option<CandidateProductionGuard>,
+) -> Result<HealedAdopt, (String, String)> {
+    *files = new_files;
+    let mut new_preserve: BTreeSet<String> = new_failed.clone();
+    new_preserve.extend(new_blocked.iter().cloned());
+    if !new_preserve.is_empty()
+        && let Err(e) =
+            super::preserve_failed_app_artifacts(paths, &new_preserve, &new_blocked, files, data)
+    {
+        return Err((
+            format!(
+                "{context} re-render preserve failed ({e}); refusing to switch on a half-preserved candidate"
+            ),
+            "dxp4800 converge failed (preserve)".to_string(),
+        ));
+    }
+    degraded_errors.retain(|e| {
+        heal_error_owner(e)
+            .map(|n| !healed_contract.contains(&n))
+            .unwrap_or(true)
+    });
+    for e in report_errors {
+        if !degraded_errors.contains(e) {
+            degraded_errors.push(e.clone());
+        }
+    }
+    let new_fp = crate::generate::generation_fingerprint(files);
+    *fingerprint = new_fp.clone();
+    receipt.insert(
+        "generation_fingerprint".to_string(),
+        Value::String(new_fp.clone()),
+    );
+    receipt.insert(
+        "apps_contract_failed".to_string(),
+        Value::Array(new_failed.iter().cloned().map(Value::String).collect()),
+    );
+    if new_preserve.is_empty() {
+        receipt.remove("apps_preserved_old");
+    } else {
+        receipt.insert(
+            "apps_preserved_old".to_string(),
+            Value::Array(new_preserve.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if new_blocked.is_empty() {
+        receipt.remove("apps_blocked");
+    } else {
+        receipt.insert(
+            "apps_blocked".to_string(),
+            Value::Array(new_blocked.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    meta.insert("fingerprint".to_string(), Value::String(new_fp.clone()));
+    if let Some(old) = old_gen_dir {
+        let snap = snapshot_generation(old);
+        let mut keys = BTreeSet::new();
+        for k in snap.keys() {
+            keys.insert(k.clone());
+        }
+        for k in files.keys() {
+            keys.insert(k.clone());
+        }
+        *changed = keys
+            .into_iter()
+            .filter(|p| {
+                let old_b = snap.get(p).map(Vec::as_slice);
+                let new_b = files.get(p).map(|(c, _)| c.as_slice());
+                old_b != new_b
+            })
+            .collect();
+        changed.sort();
+        receipt.insert(
+            "changed".to_string(),
+            Value::Array(changed.iter().cloned().map(Value::String).collect()),
+        );
+    } else {
+        // No baseline generation (first boot): every adopted file is a change.
+        *changed = files.keys().cloned().collect();
+        changed.sort();
+        receipt.insert(
+            "changed".to_string(),
+            Value::Array(changed.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    match write_generation(paths, files, meta) {
+        Ok(d) => {
+            *gen_dir = d;
+        }
+        Err(e) => {
+            return Err((
+                format!("{context} re-render generation swap failed ({e}); old generation kept"),
+                "dxp4800 converge failed (generation)".to_string(),
+            ));
+        }
+    }
+    // The staged candidate runtime (early-config replay into the old
+    // candidate root) is stale now: drop it and re-stage from the healed
+    // generation. The network render is data-deterministic and already
+    // applied, so only the runtime stage is repeated here.
+    if let Some(old_cand) = prev_candidate_root.as_ref() {
+        let _ = std::fs::remove_dir_all(old_cand);
+    }
+    let new_cand = candidate_runtime_root(paths, gen_dir);
+    let _ = std::fs::remove_dir_all(&new_cand);
+    let mut replay = std::process::Command::new(&paths.early_config);
+    replay
+        .env("DXP4800_GATE_LOG", "/dev/null")
+        .arg("--generation-dir")
+        .arg(&*gen_dir)
+        .arg("--stage-dir")
+        .arg(&new_cand);
+    match replay.output() {
+        Ok(o) if o.status.success() => {
+            note(
+                receipt,
+                &format!(
+                    "{context} re-render healed {} (candidate rewritten, fingerprint {}); early-config replay re-staged",
+                    healed_list.join(", "),
+                    &new_fp[..new_fp.len().min(12)]
+                ),
+            );
+        }
+        Ok(o) => {
+            let detail = String::from_utf8_lossy(&o.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>();
+            return Err((
+                format!(
+                    "{context} re-render candidate staging failed: early-config replay exited {} ({detail}); affected apps cannot be staged (no success receipt)",
+                    o.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string())
+                ),
+                "dxp4800 converge degraded (candidate staging)".to_string(),
+            ));
+        }
+        Err(e) if allow_env() && e.kind() == std::io::ErrorKind::NotFound => {
+            note(
+                receipt,
+                &format!(
+                    "{context} re-render healed {} (candidate rewritten, fingerprint {}); early-config replay skipped in fixture (binary absent: {e})",
+                    healed_list.join(", "),
+                    &new_fp[..new_fp.len().min(12)]
+                ),
+            );
+        }
+        Err(e) => {
+            return Err((
+                format!(
+                    "{context} re-render candidate staging failed: early-config replay failed to spawn ({e}); affected apps cannot be staged (no success receipt)"
+                ),
+                "dxp4800 converge degraded (candidate staging)".to_string(),
+            ));
+        }
+    }
+    *fail_candidate_root = Some(new_cand.clone());
+    if let Some(g) = production_guard.as_mut() {
+        g.candidate_root = new_cand;
+    }
+    Ok(HealedAdopt {
+        failed: new_failed,
+        blocked: new_blocked,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_zero(
     paths: &Paths,
@@ -745,6 +960,7 @@ pub(super) fn phase_zero(
     base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
     forward_base_only: bool,
+    render_blocked: &BTreeSet<String>,
 ) -> i32 {
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -1358,177 +1574,64 @@ pub(super) fn phase_zero(
     // preserved old artifacts; healed apps move to their same-render
     // quadlets/entry/contracts/manifest. A re-render that heals nothing
     // (or fails) keeps the pre-pull candidate untouched.
+    //
+    // Alpha.16.5: the same skew arises when preserve is pinned by a STALE
+    // datasets-held file (lifecycle-blocked, not contract failure): the
+    // render-time preserve strips new artifacts while the datasets phase
+    // below clears the hold, so lifecycle plans (unblocked) miss their
+    // candidate quadlets. Track the render-time failed/blocked sets and
+    // re-heal after the datasets phase when the blocked set shrinks.
+    let mut cur_failed: BTreeSet<String> = app_errors
+        .iter()
+        .filter_map(|e| heal_error_owner(e))
+        .collect();
+    let mut cur_blocked: BTreeSet<String> = render_blocked.clone();
     if !pulled.is_empty() && !app_errors.is_empty() {
-        let owner_of = |e: &String| -> Option<String> {
-            e.strip_prefix("app ")
-                .and_then(|r| r.split(':').next())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
         match crate::generate::render_all_with_report(data, &paths.user_persist.to_string_lossy()) {
             Ok(report2) if report2.app_errors.len() < app_errors.len() => {
-                let before: BTreeSet<String> = app_errors.iter().filter_map(owner_of).collect();
-                let after: BTreeSet<String> =
-                    report2.app_errors.iter().filter_map(owner_of).collect();
-                let healed: BTreeSet<String> = before.difference(&after).cloned().collect();
+                let after: BTreeSet<String> = report2
+                    .app_errors
+                    .iter()
+                    .filter_map(|e| heal_error_owner(e))
+                    .collect();
+                let healed: BTreeSet<String> = cur_failed.difference(&after).cloned().collect();
                 if !healed.is_empty() {
                     let mut healed_list: Vec<String> = healed.iter().cloned().collect();
                     healed_list.sort();
-                    *files = report2.files;
-                    // Still-failing apps (plus lifecycle-blocked ones) keep
-                    // their preserved old artifacts under the healed render.
                     let reblocked = crate::lifecycle::blocked_app_names(
                         data,
                         &paths.user_persist,
                         &paths.state_dir,
                     );
-                    let mut new_preserve: BTreeSet<String> = after.clone();
-                    new_preserve.extend(reblocked.iter().cloned());
-                    if !new_preserve.is_empty()
-                        && let Err(e) = super::preserve_failed_app_artifacts(
-                            paths,
-                            &new_preserve,
-                            &reblocked,
-                            files,
-                            data,
-                        )
-                    {
-                        fail!(
-                            &format!(
-                                "post-pull re-render preserve failed ({e}); refusing to switch on a half-preserved candidate"
-                            ),
-                            "dxp4800 converge failed (post-pull preserve)"
-                        );
-                    }
-                    degraded_errors
-                        .retain(|e| owner_of(e).map(|n| !healed.contains(&n)).unwrap_or(true));
-                    for e in &report2.app_errors {
-                        if !degraded_errors.contains(e) {
-                            degraded_errors.push(e.clone());
+                    match adopt_healed_render(
+                        paths,
+                        data,
+                        receipt,
+                        &mut meta,
+                        files,
+                        report2.files,
+                        &report2.app_errors,
+                        after,
+                        reblocked,
+                        &healed,
+                        healed_list,
+                        "post-pull",
+                        fingerprint,
+                        changed,
+                        &mut gen_dir,
+                        old_gen_dir.as_deref(),
+                        &mut degraded_errors,
+                        candidate_root_for_fail.clone(),
+                        &mut fail_candidate_root,
+                        &mut production_guard,
+                    ) {
+                        Ok(adopted) => {
+                            cur_failed = adopted.failed;
+                            cur_blocked = adopted.blocked;
                         }
-                    }
-                    let new_fp = crate::generate::generation_fingerprint(files);
-                    *fingerprint = new_fp.clone();
-                    receipt.insert(
-                        "generation_fingerprint".to_string(),
-                        Value::String(new_fp.clone()),
-                    );
-                    receipt.insert(
-                        "apps_contract_failed".to_string(),
-                        Value::Array(after.iter().cloned().map(Value::String).collect()),
-                    );
-                    if new_preserve.is_empty() {
-                        receipt.remove("apps_preserved_old");
-                    } else {
-                        receipt.insert(
-                            "apps_preserved_old".to_string(),
-                            Value::Array(new_preserve.iter().cloned().map(Value::String).collect()),
-                        );
-                    }
-                    meta.insert("fingerprint".to_string(), Value::String(new_fp.clone()));
-                    if let Some(old) = old_gen_dir.as_deref() {
-                        let snap = snapshot_generation(old);
-                        let mut keys = BTreeSet::new();
-                        for k in snap.keys() {
-                            keys.insert(k.clone());
+                        Err((msg, title)) => {
+                            fail!(&msg, &title);
                         }
-                        for k in files.keys() {
-                            keys.insert(k.clone());
-                        }
-                        *changed = keys
-                            .into_iter()
-                            .filter(|p| {
-                                let old_b = snap.get(p).map(Vec::as_slice);
-                                let new_b = files.get(p).map(|(c, _)| c.as_slice());
-                                old_b != new_b
-                            })
-                            .collect();
-                        changed.sort();
-                        receipt.insert(
-                            "changed".to_string(),
-                            Value::Array(changed.iter().cloned().map(Value::String).collect()),
-                        );
-                    }
-                    match write_generation(paths, files, &meta) {
-                        Ok(d) => {
-                            gen_dir = d;
-                        }
-                        Err(e) => {
-                            fail!(
-                                &format!(
-                                    "post-pull re-render generation swap failed ({e}); old generation kept"
-                                ),
-                                "dxp4800 converge failed (generation)"
-                            );
-                        }
-                    }
-                    // The pre-pull candidate staging (early-config replay
-                    // into the old candidate root) is stale now: drop it
-                    // and re-stage from the healed generation. The network
-                    // render is data-deterministic and already applied, so
-                    // only the runtime stage is repeated here.
-                    if let Some(old_cand) = candidate_root_for_fail.as_ref() {
-                        let _ = std::fs::remove_dir_all(old_cand);
-                    }
-                    let new_cand = candidate_runtime_root(paths, &gen_dir);
-                    let _ = std::fs::remove_dir_all(&new_cand);
-                    let mut replay = std::process::Command::new(&paths.early_config);
-                    replay
-                        .env("DXP4800_GATE_LOG", "/dev/null")
-                        .arg("--generation-dir")
-                        .arg(&gen_dir)
-                        .arg("--stage-dir")
-                        .arg(&new_cand);
-                    match replay.output() {
-                        Ok(o) if o.status.success() => {
-                            note(
-                                receipt,
-                                &format!(
-                                    "post-pull re-render healed {} (candidate rewritten, fingerprint {}); early-config replay re-staged",
-                                    healed_list.join(", "),
-                                    &new_fp[..new_fp.len().min(12)]
-                                ),
-                            );
-                        }
-                        Ok(o) => {
-                            let detail = String::from_utf8_lossy(&o.stderr)
-                                .trim()
-                                .chars()
-                                .take(200)
-                                .collect::<String>();
-                            fail!(
-                                &format!(
-                                    "post-pull re-render candidate staging failed: early-config replay exited {} ({detail}); affected apps cannot be staged (no success receipt)",
-                                    o.status
-                                        .code()
-                                        .map(|c| c.to_string())
-                                        .unwrap_or_else(|| "signal".to_string())
-                                ),
-                                "dxp4800 converge degraded (candidate staging)"
-                            );
-                        }
-                        Err(e) if allow_env() && e.kind() == std::io::ErrorKind::NotFound => {
-                            note(
-                                receipt,
-                                &format!(
-                                    "post-pull re-render healed {} (candidate rewritten, fingerprint {}); early-config replay skipped in fixture (binary absent: {e})",
-                                    healed_list.join(", "),
-                                    &new_fp[..new_fp.len().min(12)]
-                                ),
-                            );
-                        }
-                        Err(e) => {
-                            fail!(
-                                &format!(
-                                    "post-pull re-render candidate staging failed: early-config replay failed to spawn ({e}); affected apps cannot be staged (no success receipt)"
-                                ),
-                                "dxp4800 converge degraded (candidate staging)"
-                            );
-                        }
-                    }
-                    fail_candidate_root = Some(new_cand.clone());
-                    if let Some(g) = production_guard.as_mut() {
-                        g.candidate_root = new_cand;
                     }
                 }
             }
@@ -1554,6 +1657,85 @@ pub(super) fn phase_zero(
                 &format!("datasets-apply failed: {e}"),
                 "dxp4800 converge failed (datasets)"
             );
+        }
+    }
+    // Alpha.16.5 (see above): the datasets phase just rewrote
+    // datasets-held.json authoritatively. When it cleared holds the
+    // render-time preserve was built on, the candidate still carries the
+    // stale skew (old instance quadlets, withheld entry specs) while the
+    // lifecycle plans below are unblocked. Re-render without the stale
+    // preserve and adopt when the blocked set strictly shrinks and no new
+    // contract failure appears, so the candidate self-recovers in the
+    // same run instead of failing the pre-start gate on every boot.
+    {
+        let post_blocked =
+            crate::lifecycle::blocked_app_names(data, &paths.user_persist, &paths.state_dir);
+        if post_blocked.len() < cur_blocked.len()
+            && post_blocked.iter().all(|n| cur_blocked.contains(n))
+        {
+            match crate::generate::render_all_with_report(
+                data,
+                &paths.user_persist.to_string_lossy(),
+            ) {
+                Ok(report3) => {
+                    let new_failed: BTreeSet<String> = report3
+                        .app_errors
+                        .iter()
+                        .filter_map(|e| heal_error_owner(e))
+                        .collect();
+                    if new_failed.iter().all(|n| cur_failed.contains(n)) {
+                        let mut healed_list: Vec<String> = cur_failed
+                            .difference(&new_failed)
+                            .chain(cur_blocked.difference(&post_blocked))
+                            .cloned()
+                            .collect();
+                        healed_list.sort();
+                        healed_list.dedup();
+                        if !healed_list.is_empty() {
+                            let healed_contract: BTreeSet<String> =
+                                cur_failed.difference(&new_failed).cloned().collect();
+                            match adopt_healed_render(
+                                paths,
+                                data,
+                                receipt,
+                                &mut meta,
+                                files,
+                                report3.files,
+                                &report3.app_errors,
+                                new_failed,
+                                post_blocked,
+                                &healed_contract,
+                                healed_list,
+                                "post-datasets (blocked resolved)",
+                                fingerprint,
+                                changed,
+                                &mut gen_dir,
+                                old_gen_dir.as_deref(),
+                                &mut degraded_errors,
+                                candidate_root_for_fail.clone(),
+                                &mut fail_candidate_root,
+                                &mut production_guard,
+                            ) {
+                                Ok(_) => {}
+                                Err((msg, title)) => {
+                                    fail!(&msg, &title);
+                                }
+                            }
+                        }
+                    } else {
+                        note(
+                            receipt,
+                            "post-datasets re-render introduced new contract failures; keeping candidate",
+                        );
+                    }
+                }
+                Err(e) => {
+                    note(
+                        receipt,
+                        &format!("post-datasets re-render failed ({e}); keeping candidate"),
+                    );
+                }
+            }
         }
     }
     // Production always applies nft. Fixture runs (DXP4800_ALLOW_ENV=1)

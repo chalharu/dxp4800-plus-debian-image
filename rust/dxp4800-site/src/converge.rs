@@ -585,7 +585,15 @@ fn refuse(receipt: &mut Map<String, Value>, text: &str) {
 /// Record a rejected declaration generation (both the YAML sha and the
 /// fetched git source sha when available) so fetch forward-compat option C
 /// quarantines it instead of silently re-staging the same generation.
-fn quarantine_declaration(paths: &Paths, yaml_sha: &str, reason: &str, stamp: &str) {
+/// The verdict is scoped to the running base: a newer base lifts it for
+/// one retry (see `lift_stale_quarantines`).
+fn quarantine_declaration(
+    paths: &Paths,
+    yaml_sha: &str,
+    reason: &str,
+    stamp: &str,
+    running: Option<&str>,
+) {
     let source_sha = std::fs::read_to_string(paths.user_persist.join(".site-sha"))
         .ok()
         .map(|s| s.trim().to_string())
@@ -598,14 +606,18 @@ fn quarantine_declaration(paths: &Paths, yaml_sha: &str, reason: &str, stamp: &s
         if h.len() < 12 {
             continue;
         }
-        let q = json_obj_owned(&[
+        let mut fields = vec![
             ("sha".to_string(), Value::String(h.clone())),
             ("reason".to_string(), Value::String(reason.to_string())),
             (
                 "quarantined_at".to_string(),
                 Value::String(stamp.to_string()),
             ),
-        ]);
+        ];
+        if let Some(base) = running.filter(|b| !b.is_empty()) {
+            fields.push(("base".to_string(), Value::String(base.to_string())));
+        }
+        let q = json_obj_owned(&fields);
         write_state(paths, &format!("quarantine-decl-{}.json", &h[..12]), &q);
     }
 }
@@ -1203,6 +1215,7 @@ fn converge(
                 &raw_sha_for_quarantine,
                 &schema_errors.join("; "),
                 stamp,
+                running_rel_schema.as_deref(),
             );
         } else if stale_fetch_failure {
             let n = "stale declaration kept (not quarantined): boot-time fetch failed, retry after fixing fetch";
@@ -1299,6 +1312,16 @@ fn converge(
     // Reconcile an in-flight base update.
     let pending = read_state(paths, PENDING_BASE_FILE);
     let running = running_release(paths);
+    // Alpha.16.5: quarantine verdicts are scoped to the running base that
+    // recorded them. A declaration quarantined under an older base (or
+    // before base scoping) gets one loud retry instead of freezing fetch
+    // forever after the underlying bug was fixed.
+    for lifted in
+        crate::converge_support::lift_stale_quarantines(&paths.state_dir, running.as_deref())
+    {
+        log(&lifted);
+        note(receipt, &lifted);
+    }
     let mut base_rejected = false;
     receipt.insert(
         "running_release".to_string(),
@@ -1463,6 +1486,7 @@ fn converge(
                 &yaml_sha,
                 "counted boot rollback / gate rejected the declared base generation",
                 stamp,
+                running.as_deref(),
             );
         }
         base_rejected = true;
@@ -1650,6 +1674,7 @@ fn converge(
                     &yaml_sha,
                     "counted boot rollback / gate rejected the declared base generation",
                     stamp,
+                    running.as_deref(),
                 );
             }
         } else {
@@ -1842,10 +1867,30 @@ fn converge(
             ),
         );
     }
-    let lifecycle_blocked = if forward_base_only {
+    let lifecycle_blocked: BTreeSet<String> = if forward_base_only {
         BTreeSet::new()
     } else {
-        crate::lifecycle::blocked_app_names(&data, &paths.user_persist, &paths.state_dir)
+        let reasons =
+            crate::lifecycle::blocked_app_reasons(&data, &paths.user_persist, &paths.state_dir);
+        // Alpha.16.5: keep mount/host-path/held reasons (and their subject
+        // datasets) readable in the receipt. The alpha.16.4 incident
+        // receipt named only preserved apps, so the hold that pinned the
+        // preserve could not be told apart from a contract failure.
+        let mut names: Vec<String> = Vec::new();
+        for (app, app_reasons) in &reasons {
+            names.push(app.clone());
+            for r in app_reasons {
+                note(receipt, &format!("blocked {app}: {r}"));
+            }
+        }
+        names.sort();
+        if !names.is_empty() {
+            receipt.insert(
+                "apps_blocked".to_string(),
+                Value::Array(names.iter().map(|n| Value::String(n.clone())).collect()),
+            );
+        }
+        names.into_iter().collect()
     };
     let mut preserve_apps = failed_apps.clone();
     preserve_apps.extend(lifecycle_blocked.iter().cloned());
@@ -2006,6 +2051,7 @@ fn converge(
         base_rejected_msg.as_deref(),
         &prepulled_names,
         forward_base_only,
+        &lifecycle_blocked,
     )
 }
 
@@ -2048,6 +2094,7 @@ fn converge_apply(
     base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
     forward_base_only: bool,
+    render_blocked: &BTreeSet<String>,
 ) -> i32 {
     let allow_env = allow_env();
     let tz_etc_link: PathBuf = if allow_env {
@@ -2610,6 +2657,7 @@ fn converge_apply(
         base_rejected_msg,
         pre_pulled,
         forward_base_only,
+        render_blocked,
     )
 }
 

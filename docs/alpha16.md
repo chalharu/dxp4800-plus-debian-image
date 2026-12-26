@@ -559,6 +559,15 @@ implemented surfaces and the acceptance/rollout boundaries.
   records for the declaration generation (YAML sha and fetched source sha),
   fetch refuses to re-stage a quarantined generation, and the run ends
   degraded with a failed receipt rather than silent success.
+- Quarantine records are scoped to the running base that recorded them
+  (`base` field; alpha.16.5): a newer base — or a record written before
+  base scoping — lifts the quarantine for exactly one loud retry
+  (`quarantine lifted ... one loud retry` in the log/receipt) instead of
+  freezing fetch forever after the underlying bug was fixed. A declaration
+  that still fails is re-quarantined under the current base and stays
+  quarantined. Operator note: no manual deletion is needed; if a lift
+  loops (retry quarantined again every base change), the declaration
+  itself is invalid — fix the declaration, not the marker files.
 
 ### SSH PQC key exchange
 
