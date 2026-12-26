@@ -1,23 +1,15 @@
 name: app-images
+# NAS-8: no paths/paths-ignore filters here. This workflow always starts;
+# the detect job below classifies the changed files (tools/ci/
+# detect-changes.sh, unit-tested locally) and every heavy job takes its
+# run/skip verdict from a job-side `if` on that output. A docs-only PR
+# therefore runs only validate-dispatch + gate to green; an undecidable
+# change (unknown path, detector error) runs everything.
 on:
   push:
     branches: [main]
-    paths:
-      - tools/tool-images/**
-      - tools/build-tool-images.sh
-      - .github/workflows/app-images.yml
-      - rust/dxp4800-site/**
-      - rust/Cargo.toml
-      - rust/Cargo.lock
   pull_request:
     branches: [main]
-    paths:
-      - tools/tool-images/**
-      - tools/build-tool-images.sh
-      - .github/workflows/app-images.yml
-      - rust/dxp4800-site/**
-      - rust/Cargo.toml
-      - rust/Cargo.lock
   # Out-of-band app publish without an OS release (e.g. CVE rebuild):
   # publishes only the selected app at its declared version.
   workflow_dispatch:
@@ -35,6 +27,76 @@ env:
   TRIVY_VERSION: "0.69.3"
   TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
 jobs:
+  # NAS-8 change detection: exactly one place decides what runs. The
+  # classification lives in tools/ci/detect-changes.sh (locally
+  # unit-tested, including negative cells); this job only feeds it the
+  # changed-file list and publishes the verdict as outputs. Detector
+  # errors yield run_*=1 (fail open: the script exits 0), so a broken
+  # detector runs everything instead of silently skipping.
+  detect:
+    name: detect changed scopes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_app_verify: ${{ steps.detect.outputs.run_app_verify }}
+      run_app_publish: ${{ steps.detect.outputs.run_app_publish }}
+      run_os: ${{ steps.detect.outputs.run_os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          # The diff needs the merge base: PRs compare against main,
+          # pushes against their parent commit.
+          fetch-depth: 0
+      - name: Classify changed files
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+          HEAD_SHA: ${{ github.sha }}
+          DISPATCH_APP: ${{ inputs.app || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT}" == "workflow_dispatch" ]]; then
+            # A manual publish runs the app legs (verify + publish) but no
+            # OS jobs: dispatch republishes image bytes, never the OS image.
+            echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
+            echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
+            echo "run_os=0" >> "${GITHUB_OUTPUT}"
+            echo "reason=workflow_dispatch app=${DISPATCH_APP}" >> "${GITHUB_OUTPUT}"
+          elif [[ "${EVENT}" == "pull_request" && -n "${BASE_SHA}" ]]; then
+            git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt || {
+              echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
+              echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
+              echo "run_os=1" >> "${GITHUB_OUTPUT}"
+              echo "reason=detect-error: git diff failed (fail open)" >> "${GITHUB_OUTPUT}"
+              exit 0
+            }
+            ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt >> "${GITHUB_OUTPUT}"
+          else
+            # push (or an event without a base): diff against the parent.
+            # A fresh branch (all-zero $BEFORE_SHA) has no parent to diff:
+            # fail open and run everything.
+            if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
+              echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
+              echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
+              echo "run_os=1" >> "${GITHUB_OUTPUT}"
+              echo "reason=push without parent (fail open)" >> "${GITHUB_OUTPUT}"
+            else
+              git diff --name-only "${BEFORE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt || {
+                echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
+                echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
+                echo "run_os=1" >> "${GITHUB_OUTPUT}"
+                echo "reason=detect-error: git diff failed (fail open)" >> "${GITHUB_OUTPUT}"
+                exit 0
+              }
+              ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+          cat "${GITHUB_OUTPUT}"
   validate-dispatch:
     name: validate dispatch input
     runs-on: ubuntu-24.04
@@ -42,7 +104,7 @@ jobs:
     permissions:
       contents: read
     # Eighteenth-review item 1: validate against the actually-building set
-    # (publish matrix + publish-samba), not declaration/containerfile
+    # (verify/publish matrices + verify-samba/publish-samba), not declaration/containerfile
     # existence. A declaration-only stub (versitygw) — or any
     # containerfile-having but unpublished declaration — used to pass this
     # gate while no leg built it, so the run went green with nothing
@@ -62,18 +124,29 @@ jobs:
         env:
           WANT: ${{ inputs.app }}
         run: ./tools/tool-images/validate-dispatch.sh --app "${WANT}"
-  publish:
-    name: build, scan and push app images
-    needs: [validate-dispatch]
+  verify:
+    name: build, smoke and scan app images (no push)
+    # NAS-8 verify/publish split: this leg builds, smokes, saves and
+    # trivy-scans the tarball that the publish job below pushes
+    # unmodified (single-build invariant). It holds NO publish permission,
+    # so a PR run cannot push even if a step condition drifts: the token
+    # simply lacks packages:write. PRs and main prove the identical bytes.
+    needs: [validate-dispatch, detect]
+    # Fail open on a broken detector (detect did not report success), but
+    # never run on an invalid dispatch input (the dispatch gate keeps its
+    # fail-before-any-leg property).
+    if: >-
+      always() && (needs.detect.outputs.run_app_verify == '1'
+      || needs.detect.result != 'success')
+      && needs.validate-dispatch.result == 'success'
     runs-on: ubuntu-24.04
     # Fifteenth-review item 4: this job covers the nine non-samba apps
     # only. Samba (plus its ldap/heimdal handoff copies) lives in the
-    # publish-samba job below, so the samba E2E cells wait only on the leg
+    # verify-samba job below, so the samba E2E cells wait only on the leg
     # they actually need. Each leg finishes in ~1min.
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
     strategy:
       # A 2-minute flake in one app must never cancel another leg: every
       # matrix job is a required check, so a failure still fails the run.
@@ -246,15 +319,82 @@ jobs:
             --severity HIGH,CRITICAL --ignore-unfixed \
             --ignorefile /tmp/dxp4800-trivy.ignore \
             --input "out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
-      # PR runs prove build+smoke+scan only: pushing a candidate tag from a
-      # PR would publish unreviewed bytes under a floating name.
-      # Single-build publish (PM-13): the tarball trivy just scanned above
-      # is the exact bytes pushed — no rebuild in between. The build step
-      # saved `podman save` output of localhost/dxp4800-<app>:1, so
-      # `podman load` restores that tag; tag it at the canonical GHCR ref
-      # and push. The digest is resolved from the pushed ref and recorded.
+      # Handoff to the publish job below (single-build invariant): the
+      # tarball trivy just scanned is the exact bytes pushed — no rebuild
+      # in between. PRs and main upload the same artifact; only publish
+      # (which needs verify + a non-PR event) loads and pushes it.
+      - name: Upload verified tarball (artifact handoff, no rebuild in publish)
+        if: env.SKIP_APP != '1'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: app-tarball-${{ matrix.app }}
+          path: out-${{ matrix.app }}/dxp4800-tool-${{ matrix.app }}_*.tar.gz
+          retention-days: 7
+  publish:
+    name: push verified app images to GHCR
+    # NAS-8 verify/publish split: loads the tarball verify proved above
+    # and pushes it unmodified. Needs verify (never publishes unverified
+    # bytes) and a non-PR event; PR legs stay skipped even when the
+    # detector asked for a publish (the gate expects publish=0 on PRs).
+    needs: [validate-dispatch, detect, verify]
+    if: >-
+      always() && needs.detect.outputs.run_app_publish == '1'
+      && github.event_name != 'pull_request'
+      && needs.detect.result == 'success'
+      && needs.validate-dispatch.result == 'success'
+      && needs.verify.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # workflow_dispatch "all" pushes every app; a named app pushes one.
+      - name: Select app for dispatch publish
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          WANT: ${{ inputs.app }}
+        run: |
+          if [[ "${WANT}" != "all" && "${WANT}" != "${{ matrix.app }}" ]]; then
+            echo "dispatch selected '${WANT}': skipping ${{ matrix.app }}"
+            echo "SKIP_APP=1" >> "${GITHUB_ENV}"
+          fi
+      - name: Read app version and ref from the declaration
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          VERSION="$(grep -E '^version: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
+          IMAGE="$(grep -E '^image: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
+          [[ "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+-p[0-9]+$ ]] \
+            || { echo "error: bad version '${VERSION}' (want <upstream>-p<N>)" >&2; exit 1; }
+          WANT="ghcr.io/chalharu/dxp4800-${APP}:${VERSION}"
+          [[ "${IMAGE}" == "${WANT}" ]] \
+            || { echo "error: image ref must be ${WANT}, got '${IMAGE}'" >&2; exit 1; }
+          echo "app version: ${VERSION}"
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+      - name: Download verified tarball (no rebuild)
+        if: env.SKIP_APP != '1'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: app-tarball-${{ matrix.app }}
+          path: out-${{ matrix.app }}
+      - name: Restore apt package cache (podman install)
+        if: env.SKIP_APP != '1'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/apt-archives
+          key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
       - name: Push to GHCR (main and dispatch only)
-        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        if: env.SKIP_APP != '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
@@ -263,7 +403,13 @@ jobs:
           APP="${{ matrix.app }}"
           TARBALL="${GITHUB_WORKSPACE}/out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
           [[ -s "${TARBALL}" ]] \
-            || { echo "error: scanned tarball missing: ${TARBALL}" >&2; exit 1; }
+            || { echo "error: verified tarball missing: ${TARBALL}" >&2; exit 1; }
+          APT_CACHE_DIR="${HOME}/.cache/apt-archives"
+          mkdir -p "${APT_CACHE_DIR}"
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
+          }
           echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${GH_ACTOR}" --password-stdin
           gzip -dc "${TARBALL}" | sudo podman load
           sudo podman tag "localhost/dxp4800-${APP}:1" "${APP_IMAGE}"
@@ -284,7 +430,7 @@ jobs:
             echo "\`${APP_IMAGE}@${DIGEST}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
       - name: Ensure GHCR package is public (main and dispatch only)
-        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        if: env.SKIP_APP != '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -301,34 +447,44 @@ jobs:
             echo "package dxp4800-${APP} is already public"
           fi
       - name: Upload digest record
-        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        if: env.SKIP_APP != '1'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ghcr-digest-${{ matrix.app }}
           path: ghcr-digest-${{ matrix.app }}.txt
           retention-days: 90
-  # Fifteenth-review item 4: the samba publish path lives in its own job
+  # Fifteenth-review item 4: the samba verify path lives in its own job
   # so the E2E cells wait only on the leg they actually need
-  # (needs: [publish-samba]). It builds samba+ldap+heimdal, runs the
+  # (needs: [verify-samba]). It builds samba+ldap+heimdal, runs the
   # MINIMAL samba smoke only (no converge-switch E2E, no converge binary
   # build — minimal mode never executes it), saves all three tarballs,
   # and hands them to the cells. ldap/heimdal are handoff-only copies
-  # here (no smoke, no roundtrip): their canonical publish legs prove
+  # here (no smoke, no roundtrip): their canonical verify legs prove
   # them and the cells E2E these exact bytes.
   # Dispatch scope (sixteenth-review item 2, kept): a single-non-samba
   # dispatch skips this job (if below), so the cells skip with it — no
   # handoff bytes ship on such dispatches. Seventeenth-review item 1:
   # this job needs validate-dispatch, so an invalid dispatch input fails
   # here instead of silently skipping.
-  publish-samba:
-    name: build, scan and push samba (+ handoff tarballs)
-    needs: [validate-dispatch]
-    # Sixteenth-review item 2: dispatch scope. A single-non-samba
-    # dispatch ships only its target app from the publish matrix above;
+  verify-samba:
+    name: build, scan samba + handoff tarballs (no push)
+    # NAS-8 verify/publish split (samba leg): builds samba+ldap+heimdal,
+    # minimal-smokes, saves the handoff tarballs the cells E2E, and
+    # trivy-scans the samba tarball the publish-samba job pushes
+    # unmodified. No publish permission: PRs cannot push from here.
+    needs: [validate-dispatch, detect]
+    # Dispatch scope (sixteenth-review item 2, kept): a single-non-samba
+    # dispatch ships only its target app from the verify matrix above;
     # rebuilding samba here would re-push an unchanged version tag (and
     # run all seven cells). Run only for samba/all dispatches and for
-    # push/PR.
-    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
+    # push/PR with the detector's verify verdict (fail open on a broken
+    # detector, never on an invalid dispatch input).
+    if: >-
+      always() && (github.event_name != 'workflow_dispatch'
+      || inputs.app == 'all' || inputs.app == 'samba')
+      && (needs.detect.outputs.run_app_verify == '1'
+      || needs.detect.result != 'success')
+      && needs.validate-dispatch.result == 'success'
     runs-on: ubuntu-24.04
     # Measured 8m26s on b195d3b (with the duplicated ldap/heimdal smokes
     # still in); the handoff-only dedup above only shortens it. 30 keeps
@@ -336,7 +492,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -475,8 +630,9 @@ jobs:
           cat /tmp/dxp4800-trivy.ignore
           echo "--- end ---"
       - name: Vulnerability scan of the published bytes (fail closed)
-        # Single-build invariant: this scans the tarball the push step loads
-        # and pushes unmodified — the verdict covers the published bytes.
+        # Single-build invariant: this scans the tarball the publish-samba
+        # job below loads and pushes unmodified — the verdict covers the
+        # published bytes.
         run: |
           set -euo pipefail
           echo "==> trivy image scan: dxp4800-tool-samba_${APP_VERSION}.tar.gz"
@@ -485,10 +641,53 @@ jobs:
             --severity HIGH,CRITICAL --ignore-unfixed \
             --ignorefile /tmp/dxp4800-trivy.ignore \
             --input "out-samba/dxp4800-tool-samba_${APP_VERSION}.tar.gz"
-      # PR runs prove build+smoke+scan only: pushing a candidate tag from a
-      # PR would publish unreviewed bytes under a floating name.
+  publish-samba:
+    name: push verified samba image to GHCR
+    # NAS-8 verify/publish split (samba leg): loads the tarball
+    # verify-samba proved above and pushes it unmodified. Needs
+    # verify-samba (never publishes unverified bytes) and a non-PR event.
+    needs: [validate-dispatch, detect, verify-samba]
+    if: >-
+      always() && (github.event_name != 'workflow_dispatch'
+      || inputs.app == 'all' || inputs.app == 'samba')
+      && needs.detect.outputs.run_app_publish == '1'
+      && github.event_name != 'pull_request'
+      && needs.detect.result == 'success'
+      && needs.validate-dispatch.result == 'success'
+      && needs.verify-samba.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read samba version and ref from the declaration
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
+          IMAGE="$(grep -E '^image: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
+          [[ "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+-p[0-9]+$ ]] \
+            || { echo "error: bad version '${VERSION}' (want <upstream>-p<N>)" >&2; exit 1; }
+          WANT="ghcr.io/chalharu/dxp4800-samba:${VERSION}"
+          [[ "${IMAGE}" == "${WANT}" ]] \
+            || { echo "error: image ref must be ${WANT}, got '${IMAGE}'" >&2; exit 1; }
+          echo "app version: ${VERSION}"
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+      - name: Restore apt package cache (podman install)
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/apt-archives
+          key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
+      - name: Download verified samba tarballs (no rebuild)
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: samba-cell-tarballs
+          path: out-samba
       - name: Push to GHCR (main and dispatch only)
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
@@ -496,7 +695,13 @@ jobs:
           set -euo pipefail
           TARBALL="${GITHUB_WORKSPACE}/out-samba/dxp4800-tool-samba_${APP_VERSION}.tar.gz"
           [[ -s "${TARBALL}" ]] \
-            || { echo "error: scanned tarball missing: ${TARBALL}" >&2; exit 1; }
+            || { echo "error: verified tarball missing: ${TARBALL}" >&2; exit 1; }
+          APT_CACHE_DIR="${HOME}/.cache/apt-archives"
+          mkdir -p "${APT_CACHE_DIR}"
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
+          }
           echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${GH_ACTOR}" --password-stdin
           gzip -dc "${TARBALL}" | sudo podman load
           sudo podman tag "localhost/dxp4800-samba:1" "${APP_IMAGE}"
@@ -517,7 +722,6 @@ jobs:
             echo "\`${APP_IMAGE}@${DIGEST}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
       - name: Ensure GHCR package is public (main and dispatch only)
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -533,7 +737,6 @@ jobs:
             echo "package dxp4800-samba is already public"
           fi
       - name: Upload digest record
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ghcr-digest-samba
@@ -550,20 +753,29 @@ jobs:
   # the old full chain (gen1, gen2, gen3, phase_retry, A, C, B1, B2,
   # D1, D2, D3) — no scenario runs twice, none is missing. Every cell is
   # a required check; a failing cell fails the run. Cells download the
-  # publish-built samba+ldap+heimdal tarballs (artifact handoff) and run
+  # verify-built samba+ldap+heimdal tarballs (artifact handoff) and run
   # the full E2E on those exact bytes with NO rebuild — the ONLY place the
   # converge-switch E2E runs. Never publishes (no push/scan steps).
+  # NAS-8: cells depend on verify-samba, not the publish leg — E2E gates
+  # verified bytes, and verification needs no publish permission. The
+  # publish-samba job pushes the same tarballs afterwards on main.
   samba-cells:
     name: samba E2E cell (${{ matrix.cell }})
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     # Fifteenth-review item 4: wait only on the leg whose bytes the cells
     # need. Sixteenth-review item 2: dispatch scope. On a single-non-samba
-    # dispatch publish-samba is skipped above, so the cells skip here too
+    # dispatch verify-samba is skipped above, so the cells skip here too
     # (no samba bytes ship, no E2E to gate). On samba/all dispatches and
     # on push/PR the cells run as before and gate the handoff bytes.
-    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
-    needs: [validate-dispatch, publish-samba]
+    # NAS-8: also gated on the detector's verify verdict.
+    if: >-
+      always() && (github.event_name != 'workflow_dispatch'
+      || inputs.app == 'all' || inputs.app == 'samba')
+      && (needs.detect.outputs.run_app_verify == '1'
+      || needs.detect.result != 'success')
+      && needs.validate-dispatch.result == 'success'
+    needs: [validate-dispatch, detect, verify-samba]
     permissions:
       contents: read
     strategy:
@@ -574,7 +786,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Download publish-built tarballs (artifact handoff, no rebuild)
+      - name: Download verify-built tarballs (artifact handoff, no rebuild)
         uses: actions/download-artifact@v8.0.2
         with:
           name: samba-cell-tarballs
@@ -598,7 +810,7 @@ jobs:
           cargo --version
           cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
-      - name: Load publish-built stack and run E2E cell (no rebuild)
+      - name: Load verify-built stack and run E2E cell (no rebuild)
         run: |
           set -euo pipefail
           APP_VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
@@ -630,7 +842,13 @@ jobs:
     name: load-back tamper negative (${{ matrix.tamper }})
     # Seventeenth-review item 1: gate on validate-dispatch so an invalid
     # dispatch input fails this job instead of running green beside it.
-    needs: [validate-dispatch]
+    # NAS-8: also gated on the detector's verify verdict (tamper cells
+    # are verification, not publishing).
+    needs: [validate-dispatch, detect]
+    if: >-
+      always() && (needs.detect.outputs.run_app_verify == '1'
+      || needs.detect.result != 'success')
+      && needs.validate-dispatch.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -688,3 +906,61 @@ jobs:
                 || { echo "error: corrupt/truncate must fail at load" >&2; exit 1; } ;;
           esac
           echo "negative OK: tampered load-back failed loudly as required"
+  # NAS-8 aggregate gate: the single stable required check for this
+  # workflow (branch protection needs only `app-images-gate`, never the
+  # matrix legs, so job renames stop forcing protection updates). Runs
+  # always and verifies that every job the detector asked for succeeded
+  # while every skipped job was legitimately skipped. Publish legs are
+  # expected only on non-PR events: on a PR with app changes the publish
+  # jobs stay skipped by their event condition and the gate expects
+  # publish=0 there.
+  gate:
+    name: app-images gate
+    needs: [validate-dispatch, detect, verify, publish, verify-samba, publish-samba, samba-cells, loadback-negatives]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          # The gate reads scripts only; a shallow checkout is enough.
+          fetch-depth: 1
+      - name: Aggregate job results (fail closed on unjustified skip)
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          DETECT_VERIFY: ${{ needs.detect.outputs.run_app_verify }}
+          DETECT_PUBLISH: ${{ needs.detect.outputs.run_app_publish }}
+        run: |
+          set -euo pipefail
+          # A broken detector fails open: expect everything, so skipped
+          # jobs fail this gate instead of silently passing.
+          if [[ "${{ needs.detect.result }}" != "success" ]]; then
+            echo "gate: detect did not succeed (result=${{ needs.detect.result }}); expecting everything"
+            EXPECT_V=1
+            EXPECT_P=1
+          else
+            EXPECT_V="${DETECT_VERIFY:-1}"
+            EXPECT_P="${DETECT_PUBLISH:-1}"
+          fi
+          # Publish legs never run on PRs (event condition); expecting
+          # them there would fail every app PR. Non-PR runs expect what
+          # the detector said.
+          if [[ "${EVENT}" == "pull_request" ]]; then
+            EXPECT_P=0
+          fi
+          ARGS=(--expect "verify=${EXPECT_V}" --expect "publish=${EXPECT_P}" --expect os=0)
+          while IFS=$'\t' read -r job result; do
+            case "${job}" in
+              validate-dispatch|detect) scope="static" ;;
+              verify|verify-samba|samba-cells|loadback-negatives) scope="verify" ;;
+              publish|publish-samba) scope="publish" ;;
+              gate) continue ;;
+              *) echo "gate: FAIL (unknown job '${job}' in needs graph)" >&2; exit 1 ;;
+            esac
+            ARGS+=(--result "${scope}:${job}=${result}")
+          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.result)"' <<<"${NEEDS_JSON}")
+          ./tools/ci/check-gate.sh "${ARGS[@]}"

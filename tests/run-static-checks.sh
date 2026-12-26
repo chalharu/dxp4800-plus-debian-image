@@ -27,6 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
+            tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
@@ -159,6 +160,12 @@ if ./tests/gate-watch-fixture.sh >/tmp/gate-watch-fixture.log 2>&1; then
     ok "gate-watch fixtures pass (degraded rescue + hold + uncounted mount mail)"
 else
     bad "gate-watch fixtures fail (see /tmp/gate-watch-fixture.log)"
+fi
+if ./tools/ci/test-ci-gating.sh >/tmp/ci-gating.log 2>&1; then
+    ok "ci gating unit tests pass (detect-changes classification + check-gate verdicts)"
+else
+    bad "ci gating unit tests fail (see /tmp/ci-gating.log)"
+    tail -n 10 /tmp/ci-gating.log || true
 fi
 if ./tests/dataset-gate-fixture.sh >/tmp/dataset-gate-fixture.log 2>&1; then
     ok "declared-dataset gate fixtures pass (child-only unmounted, source mismatch, no-pool)"
@@ -2229,7 +2236,7 @@ check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollba
 check_grep tests/qemu-gitops-test.sh 'REAL converge/generate/early-boot code' "gitops test drives production code paths (no stubs in the boot path)"
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all nine scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop test"
-check_grep .github/workflows/ci.yml 'needs: \[build\]' "gitops test job gates on the OS build"
+check_grep .github/workflows/ci.yml 'needs: \[build, detect\]' "gitops test job gates on the OS build plus detect (NAS-8)"
 check_grep .github/workflows/ci.yml 'qemu-degraded-root-test' "ci runs the single-lung root QEMU test (alpha.15 item-1)"
 check_grep tests/qemu-degraded-root-test.sh 'Some devices missing' "degraded-root test reads the limping mirror in either row format (MISSING row or banner)"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
@@ -2564,7 +2571,7 @@ check_apt_file_in_sync() { # $1 = package file, $2 = workflow, $3 = job name
         bad "apt key input $1 drifted from the $3 install set (want '${want}', have '${got}')"
     fi
 }
-check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml publish
+check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml verify
 # Thirteenth-review finding 6: the gate covers every install line that
 # reads an apt cache, not just the per-job equality pairs above. Jobs
 # that install a subset through a shared key (loadback-negatives
@@ -2596,6 +2603,10 @@ check_apt_file_covers() { # $1 = package file, $2 = workflow, $3 = job name
 }
 check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml loadback-negatives
 check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml samba-cells
+# NAS-8: the publish legs install only podman through the same cache key
+# (subset containment, not equality with the full install set).
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml publish
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml publish-samba
 check_apt_file_in_sync .github/apt/ci-build.txt .github/workflows/ci.yml build
 check_apt_file_in_sync .github/apt/ci-qemu-boot-md.txt .github/workflows/ci.yml qemu-boot-md
 check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-deployed
@@ -2783,7 +2794,7 @@ check_grep tests/qemu-rollback-test.sh 'objcopy --dump-section' "rollback test r
 check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
-check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
+check_grep .github/workflows/ci.yml 'needs: \[build, detect\]' "QEMU jobs run after the build plus detect (artifacts first, guests in parallel, NAS-8)"
 check_grep .github/workflows/ci.yml 'qemu-rollback-gate' "ci runs the gate-failure rollback as its own job"
 check_grep .github/workflows/ci.yml 'qemu-rollback-panic' "ci runs the panic rollback as its own job"
 check_grep .github/workflows/ci.yml 'qemu-rollback-samever' "ci runs the same-version redeploy as its own job (publish needs it too)"
@@ -3113,11 +3124,38 @@ else
     ok "dispatch gate rejects unknown app bogus00"
 fi
 rm -rf "${_D18D}"
-check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch\]" "publishing jobs gate on validate-dispatch (invalid input fails before any leg runs)"
-if grep -q "needs: \[validate-dispatch, publish-samba\]" .github/workflows/app-images.yml; then
-    ok "samba cells gate on validate-dispatch plus publish-samba"
+check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch, detect" "verify/publish legs gate on validate-dispatch plus detect (invalid input fails before any leg runs)"
+if grep -q "needs: \[validate-dispatch, detect, verify-samba\]" .github/workflows/app-images.yml; then
+    ok "samba cells gate on validate-dispatch plus detect plus verify-samba"
 else
-    bad "samba cells must gate on validate-dispatch plus publish-samba"
+    bad "samba cells must gate on validate-dispatch plus detect plus verify-samba"
+fi
+# NAS-8: workflows start unconditionally (no trigger paths filters, so
+# required checks are never absent), detection is scripted and tested,
+# and one gate job aggregates each workflow.
+if grep -qE '^[[:space:]]*paths(-ignore)?:' .github/workflows/app-images.yml .github/workflows/ci.yml; then
+    bad "workflows must start unconditionally (NAS-8: trigger paths filters forbid required checks)"
+else
+    ok "workflows start unconditionally (NAS-8: no trigger paths filters)"
+fi
+check_grep .github/workflows/app-images.yml 'name: detect changed scopes' "app-images classifies changes in a detect job (NAS-8)"
+check_grep .github/workflows/ci.yml 'name: detect changed scopes' "ci classifies changes in a detect job (NAS-8)"
+check_grep .github/workflows/app-images.yml 'name: app-images gate' "app-images aggregates in one gate job (NAS-8 required check)"
+check_grep .github/workflows/ci.yml 'name: ci gate' "ci aggregates in one gate job (NAS-8 required check)"
+check_grep .github/workflows/app-images.yml 'check-gate.sh' "app-images gate executes the shared verdict script (NAS-8)"
+check_grep .github/workflows/ci.yml 'check-gate.sh' "ci gate executes the shared verdict script (NAS-8)"
+check_grep .github/workflows/app-images.yml 'needs: \[validate-dispatch, detect, verify\]' "publish legs need the verify leg (NAS-8: never publish unverified bytes)"
+check_grep .github/workflows/app-images.yml 'needs: \[validate-dispatch, detect, verify-samba\]' "samba publish needs the verify-samba leg (NAS-8)"
+if grep -q 'permissions:' .github/workflows/app-images.yml; then
+    # The verify legs must not hold publish permission (a PR run cannot
+    # push even if a step condition drifts); only publish legs may.
+    _verify_perm="$(awk '/^  verify:/,/^  publish:/' .github/workflows/app-images.yml | grep -c 'packages: write' || true)"
+    _verify_samba_perm="$(awk '/^  verify-samba:/,/^  publish-samba:/' .github/workflows/app-images.yml | grep -c 'packages: write' || true)"
+    if [[ "${_verify_perm}" == "0" && "${_verify_samba_perm}" == "0" ]]; then
+        ok "verify legs hold no publish permission (NAS-8: PRs cannot push by token)"
+    else
+        bad "verify legs must not hold packages:write (NAS-8 verify/publish split)"
+    fi
 fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
