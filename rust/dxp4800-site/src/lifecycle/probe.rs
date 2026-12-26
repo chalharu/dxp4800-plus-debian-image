@@ -87,6 +87,81 @@ fn probe_once_in(
     }
 }
 
+/// Best-effort container readback appended to a failed ready/entry probe:
+/// a bare `no such container` (or an empty probe stderr) never says WHY
+/// the container is gone — the ctdb startup refusal, a fence suicide, or
+/// a crash-loop tail is what the next converge needs. Never fails: any
+/// interrogation error is reported inline instead of replacing the probe
+/// error.
+fn container_exit_context(podman: &str, container: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match std::process::Command::new(podman)
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.Status}} exit={{.State.ExitCode}} err={{.State.Error}}",
+            container,
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            parts.push(format!(
+                "container state: {}",
+                if state.is_empty() {
+                    "(empty inspect output)"
+                } else {
+                    &state
+                }
+            ));
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            parts.push(format!(
+                "container inspect failed: {}",
+                if err.is_empty() {
+                    "(empty stderr)"
+                } else {
+                    &err
+                }
+            ));
+        }
+        Err(e) => parts.push(format!("container inspect unavailable: {e}")),
+    }
+    match std::process::Command::new(podman)
+        .args(["logs", "--tail", "20", container])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let both = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let tail: String = both
+                .trim()
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            parts.push(format!(
+                "container log tail: {}",
+                if tail.is_empty() { "(empty)" } else { &tail }
+            ));
+        }
+        Ok(_) => parts.push("container log tail unavailable (logs failed)".to_string()),
+        Err(e) => parts.push(format!("container log tail unavailable: {e}")),
+    }
+    parts.join("; ")
+}
+
 pub(crate) fn probe_app_in(
     podman: &str,
     container: &str,
@@ -103,8 +178,9 @@ pub(crate) fn probe_app_in(
             Err(e) => last = e,
         }
         if Instant::now() >= deadline {
+            let context = container_exit_context(podman, container);
             return Err(format!(
-                "app {} ready probe did not pass within {}s (container {container}): {last}",
+                "app {} ready probe did not pass within {}s (container {container}): {last}; {context}",
                 plan.name,
                 probe_timeout().as_secs()
             ));

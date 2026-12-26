@@ -268,7 +268,7 @@ smbd_kill_after_join() { # $1 tag, $2 survivor container, $3 survivor IP, $4 new
             # Never touch the survivor: during overlap its own status
             # also lists both generations and would match below.
             [[ "${_kc}" == "${surv_c}" ]] && continue
-            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
+            case " ${_known_f6_cnames:-} " in *" ${_kc} "*) continue ;; esac
             _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
             if grep -qF "${surv_ip}" <<<"${_kst}" && grep -qF "${new_ip}" <<<"${_kst}" \
                 && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
@@ -313,24 +313,36 @@ smbd_kill_after_solo_healthy() { # $1 tag, $2 newcomer IP (tenth-review finding 
     local klog="${WORK}/killer-${tag}.log"
     : >"${klog}" || die "killer ${tag}: cannot reset log"
     (
+    _seen_healthy=""
     for _ktry in $(seq 1 150); do
         for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
-            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
+            case " ${_known_f6_cnames:-} " in *" ${_kc} "*) continue ;; esac
             _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
             if grep -qF "${new_ip}" <<<"${_kst}" \
                 && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
-                {
-                    echo "=== killer ${tag}: newcomer solo-healthy in ${_kc} ==="
-                    printf '%s\n' "${_kst}"
-                    echo "--- killing smbd in ${_kc} ---"
-                    "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
-                    for _wt in $(seq 1 30); do
-                        [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
-                        sleep 1
-                    done
-                    echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
-                } >>"${klog}" 2>&1
-                exit 0
+                # Solo-healthy ctdb is not enough: smbd may not serve yet
+                # (a solo newcomer answers healthy before the first sync
+                # finishes) and a kill now would miss. Fire only once
+                # smbd exists, so the forced death always lands in the
+                # serving window the probe checks.
+                if [[ -z "${_seen_healthy}" ]]; then
+                    echo "killer ${tag}: newcomer solo-healthy in ${_kc}, waiting for smbd" >>"${klog}" 2>&1
+                    _seen_healthy=1
+                fi
+                if "${REAL_PODMAN}" exec "${_kc}" pgrep -x smbd >/dev/null 2>&1; then
+                    {
+                        echo "=== killer ${tag}: newcomer solo-healthy in ${_kc} ==="
+                        printf '%s\n' "${_kst}"
+                        echo "--- killing smbd in ${_kc} ---"
+                        "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
+                        for _wt in $(seq 1 30); do
+                            [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
+                            sleep 1
+                        done
+                        echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
+                    } >>"${klog}" 2>&1
+                    exit 0
+                fi
             fi
         done
         sleep 1
