@@ -22,6 +22,24 @@
 			"depNameTemplate": "systemd/mkosi",
 			"datasourceTemplate": "github-tags",
 			"extractVersionTemplate": "^v(?<version>.*)$"
+		},
+		{
+			"customType": "regex",
+			"description": "Track base.pin/base-forky.pin digests with the Containerfile FROM lines.",
+			"managerFilePatterns": ["/(^|/)tools\\/tool-images\\/base(-forky)?\\.pin$/"],
+			"matchStrings": [
+				"docker\\.io/library/debian:(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+			],
+			"depNameTemplate": "debian",
+			"datasourceTemplate": "docker"
+		}
+	],
+	"packageRules": [
+		{
+			"description": "Bundle Debian base digest updates (FROM plus base.pin/base-forky.pin) into one PR.",
+			"matchDatasources": ["docker"],
+			"matchPackageNames": ["debian", "library/debian"],
+			"groupName": "debian base images"
 		}
 	]
 }

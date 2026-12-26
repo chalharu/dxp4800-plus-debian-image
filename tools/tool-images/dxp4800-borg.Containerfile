@@ -16,7 +16,7 @@
 # fails LOUD at backup time instead of silently skipping. HEALTHCHECK
 # NONE is explicit: this is a run-to-completion oneshot with no listener
 # to probe; liveness is the timer/service state on the consuming site.
-FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update && apt-get install -y --no-install-recommends \
         borgbackup=1.4.0-5 \
         openssh-client=1:10.0p1-7+deb13u4 \

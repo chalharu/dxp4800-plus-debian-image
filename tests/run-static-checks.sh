@@ -2890,6 +2890,8 @@ else
 fi
 check_grep renovate.json 'gitleaks/gitleaks' "renovate tracks gitleaks"
 check_grep renovate.json 'systemd/mkosi' "renovate tracks mkosi"
+check_grep renovate.json 'base-forky' "renovate tracks base.pin/base-forky.pin digests"
+check_grep renovate.json 'debian base images' "renovate groups debian base updates in one PR"
 if grep -q '"enabledManagers"' renovate.json; then
     bad "renovate must not restrict managers (github-actions needed for lockfile)"
 else
@@ -3042,6 +3044,8 @@ for tool_job in smart iscsi borg; do
 done
 # shellcheck disable=SC1091
 source tools/tool-images/base.pin
+# shellcheck disable=SC1091
+source tools/tool-images/base-forky.pin
 PIN_FROM="$(grep -E '^FROM ' tools/tool-images/dxp4800-smart.Containerfile | head -n 1 | cut -d' ' -f2)"
 PIN_ISCSI="$(grep -E '^FROM ' tools/tool-images/dxp4800-iscsi.Containerfile | head -n 1 | cut -d' ' -f2)"
 PIN_BORG="$(grep -E '^FROM ' tools/tool-images/dxp4800-borg.Containerfile | head -n 1 | cut -d' ' -f2)"
@@ -3051,6 +3055,23 @@ if [[ -n "${DEBIAN_IMAGE:-}" && "${PIN_FROM}" == "${DEBIAN_IMAGE}" \
 else
     bad "tool FROM lines diverge from base.pin (single digest anchor broken)"
 fi
+# Every Containerfile FROM must equal its declared base_pin file (the same
+# invariant build-tool-images.sh asserts before building): trixie jobs
+# track base.pin, forky jobs track base-forky.pin. A FROM-only or pin-only
+# drift fails here, mirroring the loud build-time assert.
+for tool_job in smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line; do
+    _decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
+    _cf="tools/tool-images/dxp4800-${tool_job}.Containerfile"
+    _pinfile="tools/tool-images/$(grep -E '^base_pin: ' "${_decl}" | head -n 1 | sed 's/^base_pin: //')"
+    _from="$(grep -E '^FROM ' "${_cf}" | head -n 1 | cut -d' ' -f2)"
+    _want="$(grep -E '^(DEBIAN_IMAGE|DEBIAN_FORKY_IMAGE)=' "${_pinfile}" | cut -d= -f2)"
+    if [[ -n "${_want}" && "${_from}" == "${_want}" ]]; then
+        ok "FROM matches declared base_pin: ${tool_job}"
+    else
+        bad "FROM diverges from declared base_pin: ${tool_job}"
+    fi
+done
+unset _decl _cf _pinfile _from _want
 if grep -qE '^ENTRYPOINT \["smartctl"\]' tools/tool-images/dxp4800-smart.Containerfile \
     && grep -qE '^ENTRYPOINT \["borg"\]' tools/tool-images/dxp4800-borg.Containerfile; then
     ok "smart/borg keep their entrypoints (smoke contract)"

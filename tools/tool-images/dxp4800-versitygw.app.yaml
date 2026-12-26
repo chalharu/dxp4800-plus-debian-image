@@ -122,9 +122,9 @@ scan_waivers:
   # shadow-utils LPE needing AccountsService plus a local attacker
   # steering a privileged account-tool call plus a symlink race.
   # This image runs no AccountsService, has no local users, and runs as
-  # non-root uid 1732. REMOVE when the base carries the fix
-  # (trixie 1:4.17.5-0+deb13u1 at the next base-pin bump; forky still
-  # 1:4.20.4-1 vulnerable, fixed in sid).
+  # non-root uid 1732. REMOVE when forky carries shadow >= 1:4.20.5
+  # (new forky pin still 1:4.20.4-1, verified in the base layer
+  # 2026-12-27; fix in sid only).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
   # Time-boxed upstream vendored-Go HIGHs: v1.12.0 is the newest upstream
