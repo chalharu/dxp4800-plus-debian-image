@@ -204,6 +204,57 @@ pub fn write_generation(
                     let _ = std::fs::remove_dir_all(&backup);
                 }
             } else {
+                // Same-fingerprint reuse must not resurrect a stale
+                // candidate plan: a previous FAILED switch may have
+                // overwritten the entry files via its final commit
+                // (keep_old records old specs in the candidate plan)
+                // while the directory never became current, and the next
+                // same-config converge would then read specs its own
+                // quadlets disagree with and wedge at the IP-collision
+                // gate. The current generation's plan is authoritative
+                // post-commit (it records keep_old/closed outcomes the
+                // next converge reads as old specs), so refresh
+                // render-derived entry files only for non-current
+                // generations; a same-config retry then re-renders the
+                // retry from declarations instead of replaying residue.
+                if current_generation(paths).as_deref() != Some(final_dir.as_path()) {
+                    for rel in [
+                        "entry/plan.json",
+                        "nftables/dxp4800-entry.nft",
+                    ] {
+                        if let Some((content, mode)) = files.get(rel) {
+                            let dest = final_dir.join(rel);
+                            let same = std::fs::read(&dest).is_ok_and(|b| b == *content);
+                            if !same {
+                                eprintln!(
+                                    "dxp4800-converge: refreshing stale {rel} in reused generation {} (failed-switch residue; render is authoritative for non-current generations)",
+                                    final_dir
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                );
+                                std::fs::write(&dest, content).map_err(|e| {
+                                    let _ = std::fs::remove_dir_all(&staging);
+                                    format!(
+                                        "generation reuse {}: entry refresh failed ({e})",
+                                        final_dir
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy()
+                                    )
+                                })?;
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt as _;
+                                    let _ = std::fs::set_permissions(
+                                        &dest,
+                                        std::fs::Permissions::from_mode(*mode),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 // Review7 item-3: same-fingerprint reuse must not ride on
                 // wrong-owned (or vanished) secrets. Repair the owner/mode
                 // in place; anything unrepairable fails loud, and the

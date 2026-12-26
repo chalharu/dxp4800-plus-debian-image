@@ -11881,18 +11881,16 @@ exit 0
     );
 }
 
-/// Alpha.16.6 keep-old-entry posture: an old-restart failure keeps the
-/// old entry. A poisoned old quadlet (bad Volume= host path) fails the
+/// Twelfth-review finding 4: every old-restart failure joins the close
+/// set. A poisoned old quadlet (bad Volume= host path) fails the
 /// pre-start volume revalidation, so the old unit never restarts — the
-/// app must keep its old target in the files AND live (read back from the
-/// APPLIED table, not the hook log), with the failure named loudly and
-/// the run degraded. Closing would cut the only remaining route to a
-/// generation the next converge may still revive.
-/// Fail-before (old behavior): revalidation failures joined the close
-/// set, so the live table and the old pair files DNATed nowhere for the
-/// app — the old entry was not maintained.
+/// app must still be closed in the files AND live (read back from the
+/// APPLIED table, not the hook log), with the dead-old live mismatch
+/// named loudly. Fail-before: revalidation/plan-load/missing-IP failures
+/// never joined the close set, so the live table kept DNATing to the
+/// dead old and the mismatch stayed unnamed.
 #[test]
-fn rollback_restart_volume_failure_keeps_old_entry_live_and_loud() {
+fn rollback_restart_volume_failure_closes_dead_old_live_and_loud() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let cdir = fx.tmp.join("rbvol-contracts");
@@ -11965,24 +11963,27 @@ fn rollback_restart_volume_failure_keeps_old_entry_live_and_loud() {
     assert!(
         combined2.contains("volume revalidation before start failed")
             && combined2.contains(&old_unit)
-            && combined2.contains("keeping the old entry"),
-        "the un-restartable old generation must fail loudly and name the kept old entry: {combined2}"
+            && combined2.contains("live DNAT still targets the dead old"),
+        "the dead-old live mismatch must be named loudly with the unit: {combined2}"
     );
-    // The kept entry is read back from the APPLIED live table, not the
-    // hook log: live DNAT must still target the old IP after the rollback.
+    // The closure is read back from the APPLIED live table, not the hook
+    // log: no live DNAT may target the dead old IP after the rollback.
+    // (Fail-before: the keep-old shape left the dead target serving live
+    // and on disk, a blackhole that also risks misdelivery on IP reuse.)
     let live = std::fs::read_to_string(&applied).unwrap();
     assert!(
-        live.contains(&old_ip),
-        "live table must keep the un-restartable old target (old entry maintained): {live}"
+        !live.contains(&old_ip),
+        "live table must close the un-restartable dead old target: {live}"
     );
-    // Files and live must agree on the kept old view: the fail-before
-    // shape closed the entry on disk and live.
+    // Boot-replay safety: the files must close it too (or remove it).
     let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
-    let files = std::fs::read_to_string(&old_nft).unwrap_or_default();
-    assert!(
-        files.contains(&old_ip),
-        "old pair files must keep the un-restartable old target (old entry maintained): {files}"
-    );
+    if old_nft.is_file() {
+        let files = std::fs::read_to_string(&old_nft).unwrap();
+        assert!(
+            !files.contains(&old_ip),
+            "old pair files must close the un-restartable dead old target: {files}"
+        );
+    }
     assert_eq!(
         std::fs::read_link(fx.system.join("current")).unwrap(),
         old_gen,
@@ -11996,6 +11997,40 @@ fn rollback_restart_volume_failure_keeps_old_entry_live_and_loud() {
     assert!(
         fx.state.join("last-converge-degraded.json").is_file(),
         "failed run must end degraded"
+    );
+    // Run 3 (alpha.16.6 discrimination): the close does not strand the
+    // system — the retry is driven by the old generation files and the
+    // declarations, never by the closed live DNAT. Unpoison the quadlet
+    // and let every probe pass with the SAME config: the next converge
+    // must heal to rc=0. (Same-config retry reuses the candidate
+    // generation by fingerprint; the reuse path refreshes render-derived
+    // entry files, so the stale keep_old plan a failed switch left
+    // behind cannot wedge the retry at the IP-collision gate.)
+    std::fs::write(&old_q, &old_text).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    std::fs::write(&applied, "").unwrap();
+    // The old unit stayed down since run 2 (its restart was poisoned):
+    // report it down so the retry switches sequentially onto the
+    // newcomer instead of refusing against a phantom-active old.
+    fx.stub(
+        "systemctl",
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then printf 'inactive\\n'; exit 3; fi; fi\nexit 0\n",
+            calls = fx.calls.display(),
+            old_unit = old_unit,
+        ),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    let config3 = fx.write_config(&doc);
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config3, &[], &env);
+    assert_eq!(code3, 0, "healed retry must converge: {stdout3}{stderr3}");
+    let live3 = std::fs::read_to_string(&applied).unwrap();
+    assert!(
+        !live3.contains(&old_ip),
+        "healed retry serves the new generation, never the dead old IP: {live3}"
     );
 }
 
@@ -12459,19 +12494,22 @@ fn stopped_old_return_before_newcomer_start_refuses_loud() {
     );
 }
 
-/// Alpha.16.6 keep-old-entry posture (replaces the close-on-failure
-/// behavior): a degraded run with a refused app (the old generation
-/// returned after this converge stopped it, so the newcomer never starts)
-/// AND a restart-failed app (the old unit cannot be restored — poisoned
-/// quadlet) must KEEP both old entries in the files AND the live table,
-/// read back from both, while refusing loudly. Closing would cut the only
-/// remaining route to generations the next converge may still revive. The
-/// refusal errors alone drive the run (both entry probes pass), so the
-/// failure reaches the degraded TERMINAL. Fail-before (old behavior):
-/// the terminal closed both apps, so the live table and the old pair
-/// files DNAT nowhere for them — the old entry was not maintained.
+/// Alpha.16.6 keep-old/close discrimination: a degraded run with a
+/// refused app (the old generation returned after this converge stopped
+/// it, so the newcomer never starts — pre-start refusal keeps the old
+/// entry: the old may still serve) AND a restart-failed app (the old
+/// unit cannot be restored — poisoned quadlet — rollback restart failure
+/// closes the entry fail-closed: the retry is driven by files and
+/// declarations, never by live DNAT, and a dead IP must neither
+/// blackhole nor risk misdelivery on reuse) must keep the refused old
+/// target and close the unrestorable one, in the files AND the live
+/// table, read back from both, while refusing loudly. The refusal errors
+/// alone drive the run (both entry probes pass), so the failure reaches
+/// the degraded TERMINAL. Fail-before (undiscriminated keep-both shape):
+/// the live table and the old pair files still DNAT the dead rstb
+/// target — the close did not happen.
 #[test]
-fn degraded_terminal_keeps_old_entry_for_refused_and_unrestorable() {
+fn degraded_terminal_discriminates_keep_old_refusal_from_closed_unrestorable() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let cdir = fx.tmp.join("f14-contracts");
@@ -12587,8 +12625,12 @@ fn degraded_terminal_keeps_old_entry_for_refused_and_unrestorable() {
         "the unrestorable old generation must fail loudly: {combined2}"
     );
     assert!(
-        combined2.contains("keeping the old entry"),
-        "restart/return failures must name the kept old entry: {combined2}"
+        combined2.contains("keeping the old entry") && combined2.contains("refb"),
+        "the returned-old refusal must name the kept old entry: {combined2}"
+    );
+    assert!(
+        combined2.contains("attempting closure") && combined2.contains("rstb"),
+        "the unrestorable-old restart failure must name the fail-closed closure: {combined2}"
     );
     // The failure must travel through the degraded TERMINAL (not the
     // early entry-probe rollback return): only the terminal performs the
@@ -12599,8 +12641,9 @@ fn degraded_terminal_keeps_old_entry_for_refused_and_unrestorable() {
     );
     // The refused newcomer IP must never reach DNAT: refb keeps its old
     // target, so its (unstarted) new IP may never serve. The rejected
-    // generation's rstb newcomer IP must not serve either: the terminal
-    // rolled the switch back to the old view.
+    // generation's rstb newcomer IP must not serve either, and the dead
+    // rstb old target must be closed fail-closed: the terminal rolled the
+    // switch back, then closed the unrestorable entry.
     let new_gen = std::fs::read_dir(&fx.system)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -12622,23 +12665,27 @@ fn degraded_terminal_keeps_old_entry_for_refused_and_unrestorable() {
         "live table must keep the refused app's old target (old entry maintained): {live}"
     );
     assert!(
-        live.contains(&rstb_ip),
-        "live table must keep the unrestorable app's old target (old entry maintained): {live}"
+        !live.contains(&rstb_ip),
+        "live table must close the unrestorable dead old target (fail-closed): {live}"
     );
     assert!(
         !live.contains(&rstb_new_ip) && !live.contains(&refb_new_ip),
         "live table must not serve the rolled-back newcomer targets: {live}"
     );
-    // Files and live must agree on the kept old view: the fail-before
-    // shape closed both apps on disk and live, cutting the only remaining
-    // route to generations the next converge may still revive.
+    // Files and live must agree on the discriminated view: refb kept, the
+    // dead rstb target closed. The fail-before shape kept both, leaving
+    // the dead rstb target serving live and on disk.
     let pair = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
-    // Unconditional readback: the old pair must still carry both old
-    // targets. No existence branch to hide behind.
+    // Unconditional readback: the old pair must carry the kept refb target
+    // and no dead rstb target. No existence branch to hide behind.
     let files = std::fs::read_to_string(&pair).unwrap_or_default();
     assert!(
-        files.contains(&refb_ip) && files.contains(&rstb_ip),
-        "old pair files must keep both old targets: {files}"
+        files.contains(&refb_ip),
+        "old pair files must keep the refused old target: {files}"
+    );
+    assert!(
+        !files.contains(&rstb_ip),
+        "old pair files must close the unrestorable dead old target (fail-closed): {files}"
     );
     assert!(
         !files.contains(&rstb_new_ip) && !files.contains(&refb_new_ip),
@@ -12647,8 +12694,12 @@ fn degraded_terminal_keeps_old_entry_for_refused_and_unrestorable() {
     let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
     let plan = std::fs::read_to_string(&plan_path).unwrap_or_default();
     assert!(
-        plan.contains("\"refb\"") && plan.contains("\"rstb\""),
-        "old pair plan must keep both apps: {plan}"
+        plan.contains("\"refb\""),
+        "old pair plan must keep the refused app: {plan}"
+    );
+    assert!(
+        !plan.contains("\"rstb\""),
+        "old pair plan must close the unrestorable app (fail-closed): {plan}"
     );
     assert_eq!(
         std::fs::read_link(fx.system.join("current")).unwrap(),
