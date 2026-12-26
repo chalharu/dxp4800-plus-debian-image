@@ -37,7 +37,7 @@ env:
 jobs:
   validate-dispatch:
     name: validate dispatch input
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -65,7 +65,7 @@ jobs:
   publish:
     name: build, scan and push app images
     needs: [validate-dispatch]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Fifteenth-review item 4: this job covers the nine non-samba apps
     # only. Samba (plus its ldap/heimdal handoff copies) lives in the
     # publish-samba job below, so the samba E2E cells wait only on the leg
@@ -329,7 +329,7 @@ jobs:
     # run all seven cells). Run only for samba/all dispatches and for
     # push/PR.
     if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Measured 8m26s on b195d3b (with the duplicated ldap/heimdal smokes
     # still in); the handoff-only dedup above only shortens it. 30 keeps
     # headroom without masking a hang.
@@ -555,7 +555,7 @@ jobs:
   # converge-switch E2E runs. Never publishes (no push/scan steps).
   samba-cells:
     name: samba E2E cell (${{ matrix.cell }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 35
     # Fifteenth-review item 4: wait only on the leg whose bytes the cells
     # need. Sixteenth-review item 2: dispatch scope. On a single-non-samba
@@ -631,7 +631,7 @@ jobs:
     # Seventeenth-review item 1: gate on validate-dispatch so an invalid
     # dispatch input fails this job instead of running green beside it.
     needs: [validate-dispatch]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
