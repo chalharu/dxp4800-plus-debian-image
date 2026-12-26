@@ -933,16 +933,24 @@ jobs:
           # The gate reads scripts only; a shallow checkout is enough.
           fetch-depth: 1
       - name: Aggregate job results (fail closed on unjustified skip)
+        # All ${{ }} expansions stay in env (data), never inline in the
+        # script: zizmor template-injection forbids expanding
+        # needs/outputs/inputs/ref values into executable code.
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DETECT_VERIFY: ${{ needs.detect.outputs.run_app_verify }}
+          DETECT_PUBLISH: ${{ needs.detect.outputs.run_app_publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_APP: ${{ inputs.app || 'none' }}
         run: |
           set -euo pipefail
-          if [[ "${{ needs.detect.result }}" == "success" ]]; then
+          if [[ "${DETECT_RESULT}" == "success" ]]; then
             DET_FAILED=0
           else
             # A broken detector fails open: expect everything, so skipped
             # jobs fail this gate instead of silently passing.
-            echo "gate: detect did not succeed (result=${{ needs.detect.result }}); expecting everything"
+            echo "gate: detect did not succeed (result=${DETECT_RESULT}); expecting everything"
             DET_FAILED=1
           fi
           ARGS=()
@@ -950,11 +958,11 @@ jobs:
             [[ -n "${scope}" ]] || continue
             ARGS+=(--expect "${scope}=${want}")
           done < <(./tools/ci/gate-expects.sh \
-            --workflow app-images --event "${{ github.event_name }}" \
-            --detect-verify "${{ needs.detect.outputs.run_app_verify }}" \
-            --detect-publish "${{ needs.detect.outputs.run_app_publish }}" \
+            --workflow app-images --event "${EVENT_NAME}" \
+            --detect-verify "${DETECT_VERIFY}" \
+            --detect-publish "${DETECT_PUBLISH}" \
             --detect-failed "${DET_FAILED}" \
-            --dispatch-app "${{ inputs.app || 'none' }}")
+            --dispatch-app "${DISPATCH_APP}")
           while IFS=$'\t' read -r job result; do
             case "${job}" in
               validate-dispatch|detect) scope="static" ;;
