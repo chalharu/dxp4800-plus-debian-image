@@ -60,42 +60,43 @@ jobs:
           DISPATCH_APP: ${{ inputs.app || '' }}
         run: |
           set -euo pipefail
+          {
           if [[ "${EVENT}" == "workflow_dispatch" ]]; then
             # A manual publish runs the app legs (verify + publish) but no
             # OS jobs: dispatch republishes image bytes, never the OS image.
-            echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-            echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-            echo "run_os=0" >> "${GITHUB_OUTPUT}"
-            echo "reason=workflow_dispatch app=${DISPATCH_APP}" >> "${GITHUB_OUTPUT}"
+            echo "run_app_verify=1"
+            echo "run_app_publish=1"
+            echo "run_os=0"
+            echo "reason=workflow_dispatch app=${DISPATCH_APP}"
           elif [[ "${EVENT}" == "pull_request" && -n "${BASE_SHA}" ]]; then
             git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt || {
-              echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-              echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-              echo "run_os=1" >> "${GITHUB_OUTPUT}"
-              echo "reason=detect-error: git diff failed (fail open)" >> "${GITHUB_OUTPUT}"
+              echo "run_app_verify=1"
+              echo "run_app_publish=1"
+              echo "run_os=1"
+              echo "reason=detect-error: git diff failed (fail open)"
               exit 0
             }
-            ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt >> "${GITHUB_OUTPUT}"
+            ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt
           else
             # push (or an event without a base): diff against the parent.
             # A fresh branch (all-zero $BEFORE_SHA) has no parent to diff:
             # fail open and run everything.
             if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
-              echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-              echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-              echo "run_os=1" >> "${GITHUB_OUTPUT}"
-              echo "reason=push without parent (fail open)" >> "${GITHUB_OUTPUT}"
+              echo "run_app_verify=1"
+              echo "run_app_publish=1"
+              echo "run_os=1"
+              echo "reason=push without parent (fail open)"
             else
               git diff --name-only "${BEFORE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt || {
-                echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-                echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-                echo "run_os=1" >> "${GITHUB_OUTPUT}"
-                echo "reason=detect-error: git diff failed (fail open)" >> "${GITHUB_OUTPUT}"
+                echo "run_app_verify=1"
+                echo "run_app_publish=1"
+                echo "run_os=1"
+                echo "reason=detect-error: git diff failed (fail open)"
                 exit 0
               }
-              ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt >> "${GITHUB_OUTPUT}"
+              ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt
             fi
-          fi
+          } >> "${GITHUB_OUTPUT}"
           cat "${GITHUB_OUTPUT}"
   validate-dispatch:
     name: validate dispatch input
@@ -263,7 +264,7 @@ jobs:
       - name: Week bucket for the Trivy DB cache
         if: env.SKIP_APP != '1'
         id: trivy-week
-        run: echo "week=$(date -u +%Y-W%V)" >> "${GITHUB_OUTPUT}"
+        run: echo "week=$(date -u +%Y-W%V)"
       - name: Restore Trivy DB cache
         # Weekly exact key (no prefix fallback): the scan step below
         # refreshes the DB incrementally from the cache on every run (no
@@ -601,7 +602,7 @@ jobs:
           retention-days: 7
       - name: Week bucket for the Trivy DB cache
         id: trivy-week
-        run: echo "week=$(date -u +%Y-W%V)" >> "${GITHUB_OUTPUT}"
+        run: echo "week=$(date -u +%Y-W%V)"
       - name: Restore Trivy DB cache
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache@v6.1.0

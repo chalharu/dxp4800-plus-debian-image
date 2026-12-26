@@ -73,40 +73,41 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          {
           if [[ "${EVENT}" == "workflow_dispatch" ]]; then
             # A manual re-run builds and tests like a PR run; classify
             # nothing and run everything (the tag-only publish-release
             # job stays gated on refs/tags/v*, so it can never publish).
-            echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-            echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-            echo "run_os=1" >> "${GITHUB_OUTPUT}"
-            echo "reason=workflow_dispatch (manual re-run: full pipeline)" >> "${GITHUB_OUTPUT}"
+            echo "run_app_verify=1"
+            echo "run_app_publish=1"
+            echo "run_os=1"
+            echo "reason=workflow_dispatch (manual re-run: full pipeline)"
           elif [[ "${EVENT}" == "pull_request" && -n "${BASE_SHA}" ]]; then
             git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt || {
-              echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-              echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-              echo "run_os=1" >> "${GITHUB_OUTPUT}"
-              echo "reason=detect-error: git diff failed (fail open)" >> "${GITHUB_OUTPUT}"
+              echo "run_app_verify=1"
+              echo "run_app_publish=1"
+              echo "run_os=1"
+              echo "reason=detect-error: git diff failed (fail open)"
               exit 0
             }
-            ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt >> "${GITHUB_OUTPUT}"
+            ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt
           else
             if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
-              echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-              echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-              echo "run_os=1" >> "${GITHUB_OUTPUT}"
-              echo "reason=push without parent (fail open)" >> "${GITHUB_OUTPUT}"
+              echo "run_app_verify=1"
+              echo "run_app_publish=1"
+              echo "run_os=1"
+              echo "reason=push without parent (fail open)"
             else
               git diff --name-only "${BEFORE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt || {
-                echo "run_app_verify=1" >> "${GITHUB_OUTPUT}"
-                echo "run_app_publish=1" >> "${GITHUB_OUTPUT}"
-                echo "run_os=1" >> "${GITHUB_OUTPUT}"
-                echo "reason=detect-error: git diff failed (fail open)" >> "${GITHUB_OUTPUT}"
+                echo "run_app_verify=1"
+                echo "run_app_publish=1"
+                echo "run_os=1"
+                echo "reason=detect-error: git diff failed (fail open)"
                 exit 0
               }
-              ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt >> "${GITHUB_OUTPUT}"
+              ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt
             fi
-          fi
+          } >> "${GITHUB_OUTPUT}"
           cat "${GITHUB_OUTPUT}"
   lint:
     name: lint and static checks
@@ -344,7 +345,7 @@ jobs:
         # change — skeleton, scripts, config — changes the key and rebuilds
         # from scratch. Shallow checkout still carries the HEAD tree.
         id: builder-hash
-        run: echo "hash=$(git rev-parse HEAD:builder)" >> "${GITHUB_OUTPUT}"
+        run: echo "hash=$(git rev-parse HEAD:builder)"
       - name: Restore mkosi build cache
         # Same release-safety rule as the apt cache above: skipped entirely
         # on tags at runtime (`if:`), and the `lookup-only` expression proves
@@ -2647,11 +2648,24 @@ jobs:
   # publish-release leg is expected only on tag refs with an OS verdict.
   gate:
     name: ci gate
-    needs: [detect, lint, build, verify-artifacts, qemu-boot-md,
-            qemu-deployed, qemu-degraded-root, qemu-hostid, qemu-rollback-gate,
-            qemu-rollback-panic, qemu-rollback-samever, qemu-gitops,
-            qemu-gitops-9a, qemu-gitops-9b, qemu-gitops-9c, qemu-forward-compat,
-            publish-release]
+    needs:
+      - detect
+      - lint
+      - build
+      - verify-artifacts
+      - qemu-boot-md
+      - qemu-deployed
+      - qemu-degraded-root
+      - qemu-hostid
+      - qemu-rollback-gate
+      - qemu-rollback-panic
+      - qemu-rollback-samever
+      - qemu-gitops
+      - qemu-gitops-9a
+      - qemu-gitops-9b
+      - qemu-gitops-9c
+      - qemu-forward-compat
+      - publish-release
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

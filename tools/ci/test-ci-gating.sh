@@ -71,14 +71,17 @@ detect_case "site-plus-os-no-publish" 1 0 1 rust/dxp4800-site/src/entry.rs build
 detect_case "docs-plus-app" 1 1 0 docs/guide.md tools/tool-images/dxp4800-samba.sh
 
 echo "== detect-changes: input modes =="
-if printf 'builder/build.sh\n' | "${DETECT}" | grep -q '^run_os=1$'; then
+# Capture-then-grep (never producer | grep -q: pipefail races).
+_stdin_out="$(printf 'builder/build.sh\n' | "${DETECT}")"
+if grep -q '^run_os=1$' <<<"${_stdin_out}"; then
     ok "stdin mode classifies"
 else
     bad "stdin mode misclassifies"
 fi
 _tmpf="$(mktemp)"
 printf 'rust/dxp4800-site/src/entry.rs\n' >"${_tmpf}"
-if "${DETECT}" --files-from "${_tmpf}" | grep -q '^run_app_publish=0$'; then
+_files_out="$("${DETECT}" --files-from "${_tmpf}")"
+if grep -q '^run_app_publish=0$' <<<"${_files_out}"; then
     ok "--files-from mode classifies (site: no publish)"
 else
     bad "--files-from mode misclassifies"
@@ -86,8 +89,10 @@ fi
 rm -f "${_tmpf}"
 if "${DETECT}" --files-from /nonexistent-ci-gating 2>/dev/null; then
     bad "--files-from missing file should exit 2"
+elif [[ "$?" == "2" ]]; then
+    ok "--files-from missing file exits 2"
 else
-    [[ "$?" == "2" ]] && ok "--files-from missing file exits 2" || bad "--files-from missing file wrong rc"
+    bad "--files-from missing file wrong rc"
 fi
 
 echo "== check-gate: verdict =="
@@ -142,8 +147,10 @@ gate_case "unknown-scope-fails" 1 \
 if "${GATE}" --expect verify=1 --expect publish=0 \
     --result static:lint=success 2>/dev/null; then
     bad "missing --expect os should exit 2"
+elif [[ "$?" == "2" ]]; then
+    ok "missing --expect exits 2"
 else
-    [[ "$?" == "2" ]] && ok "missing --expect exits 2" || bad "missing --expect wrong rc"
+    bad "missing --expect wrong rc"
 fi
 
 echo "PASS=${PASS} FAIL=${FAIL}"
