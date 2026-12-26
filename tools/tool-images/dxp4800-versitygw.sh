@@ -165,10 +165,12 @@ smoke() {
     fi
     log "smoke: missing bundle refused loud"
     # Serve on loopback high port (TLS + auth + posix path identical to
-    # :443 production; only the port differs). Throwaway root credential:
-    # never the production value, never logged.
+    # :443 production; only the port differs). Throwaway root credential
+    # generated fresh per run (never the production value, never logged,
+    # never committed: no literal secret exists anywhere in this file).
+    _smoke_secret="$(openssl rand -hex 16)"
     ROOT_ACCESS_KEY_ID="smoke-root-access" \
-    ROOT_SECRET_ACCESS_KEY="smoke-root-secret-0123456789" \
+    ROOT_SECRET_ACCESS_KEY="${_smoke_secret}" \
     versitygw \
         --port "127.0.0.1:${SMOKE_PORT}" \
         --cert "${tmp}/state/tls/combined.pem" \
@@ -210,8 +212,9 @@ smoke() {
     local _out="" _rc=0
     _out="$(python3 "${SMOKE_CLIENT}" --endpoint "https://${s_fqdn}:${SMOKE_PORT}" \
         --ca "${tmp}/tls/ca.pem" \
-        --access "smoke-root-access" --secret "smoke-root-secret-0123456789" \
+        --access "smoke-root-access" --secret "${_smoke_secret}" \
         --region "us-east-1" 2>&1)" || _rc=$?
+    unset _smoke_secret
     printf '%s\n' "${_out}"
     if [[ "${_rc}" -ne 0 ]]; then
         die "smoke: S3 round-trip failed (rc=${_rc})"

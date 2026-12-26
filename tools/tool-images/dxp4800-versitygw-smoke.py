@@ -17,20 +17,27 @@ import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 def sign(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode(), hashlib.sha256).digest()
 
 
-def sig_headers(access: str, secret: str, region: str, method: str, url: str,
-                payload_hash: str, content_type: str = "") -> dict:
+def sig_headers(
+    access: str,
+    secret: str,
+    region: str,
+    method: str,
+    url: str,
+    payload_hash: str,
+    content_type: str = "",
+) -> dict:
     parsed = urllib.parse.urlparse(url)
     host = parsed.netloc
     path = parsed.path or "/"
     query = parsed.query
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     amzdate = now.strftime("%Y%m%dT%H%M%SZ")
     datestamp = now.strftime("%Y%m%d")
     headers = {
@@ -48,12 +55,24 @@ def sig_headers(access: str, secret: str, region: str, method: str, url: str,
         for k, v in sorted(qparams)
     )
     canonical = "\n".join(
-        [method, urllib.parse.quote(path, safe="/~"), canonical_query,
-         canonical_headers, signed, payload_hash])
+        [
+            method,
+            urllib.parse.quote(path, safe="/~"),
+            canonical_query,
+            canonical_headers,
+            signed,
+            payload_hash,
+        ]
+    )
     scope = f"{datestamp}/{region}/s3/aws4_request"
     string_to_sign = "\n".join(
-        ["AWS4-HMAC-SHA256", amzdate, scope,
-         hashlib.sha256(canonical.encode()).hexdigest()])
+        [
+            "AWS4-HMAC-SHA256",
+            amzdate,
+            scope,
+            hashlib.sha256(canonical.encode()).hexdigest(),
+        ]
+    )
     k = sign(("AWS4" + secret).encode(), datestamp)
     k = sign(k, region)
     k = sign(k, "s3")
@@ -62,33 +81,47 @@ def sig_headers(access: str, secret: str, region: str, method: str, url: str,
     return {
         "Authorization": (
             f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
-            f"SignedHeaders={signed}, Signature={signature}"),
+            f"SignedHeaders={signed}, Signature={signature}"
+        ),
         "x-amz-date": amzdate,
         "x-amz-content-sha256": payload_hash,
     }
 
 
 class Gateway:
-    def __init__(self, endpoint: str, ca: str, access: str, secret: str,
-                 region: str):
+    def __init__(self, endpoint: str, ca: str, access: str, secret: str, region: str):
         ctx = ssl.create_default_context(cafile=ca)
         self.opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ctx))
+            urllib.request.HTTPSHandler(context=ctx)
+        )
         self.endpoint = endpoint.rstrip("/")
         self.access = access
         self.secret = secret
         self.region = region
 
-    def request(self, method: str, path: str, body: bytes = b"",
-                content_type: str = ""):
+    def request(
+        self, method: str, path: str, body: bytes = b"", content_type: str = ""
+    ):
         url = self.endpoint + path
         payload_hash = hashlib.sha256(body).hexdigest()
-        headers = sig_headers(self.access, self.secret, self.region,
-                              method, url, payload_hash, content_type)
-        req = urllib.request.Request(url, data=body or None, method=method,
-                                     headers={**headers,
-                                              **({"Content-Type": content_type}
-                                                 if content_type else {})})
+        headers = sig_headers(
+            self.access,
+            self.secret,
+            self.region,
+            method,
+            url,
+            payload_hash,
+            content_type,
+        )
+        req = urllib.request.Request(
+            url,
+            data=body or None,
+            method=method,
+            headers={
+                **headers,
+                **({"Content-Type": content_type} if content_type else {}),
+            },
+        )
         try:
             with self.opener.open(req, timeout=20) as resp:
                 return resp.status, resp.read()
@@ -99,8 +132,7 @@ class Gateway:
         return self.request("PUT", f"/{bucket}/")
 
     def put(self, bucket: str, key: str, body: bytes):
-        return self.request("PUT", f"/{bucket}/{key}", body,
-                            "application/octet-stream")
+        return self.request("PUT", f"/{bucket}/{key}", body, "application/octet-stream")
 
     def get(self, bucket: str, key: str):
         return self.request("GET", f"/{bucket}/{key}")
@@ -152,8 +184,7 @@ def main() -> int:
     if st != 200:
         print(f"FAIL list-objects status={st}")
         return 1
-    names = [n.text for n in ET.fromstring(body).iter()
-             if n.tag.endswith("Key")]
+    names = [n.text for n in ET.fromstring(body).iter() if n.tag.endswith("Key")]
     if key not in names:
         print(f"FAIL list-objects missing key (saw {names})")
         return 1
@@ -163,8 +194,7 @@ def main() -> int:
     if st != 200:
         print(f"FAIL list-buckets status={st}")
         return 1
-    buckets = [n.text for n in ET.fromstring(body).iter()
-               if n.tag.endswith("Name")]
+    buckets = [n.text for n in ET.fromstring(body).iter() if n.tag.endswith("Name")]
     if bucket not in buckets:
         print(f"FAIL list-buckets missing bucket (saw {buckets})")
         return 1

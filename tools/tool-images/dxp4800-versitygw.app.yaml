@@ -78,7 +78,9 @@ params:
     type: string
     default: /mnt/tank/s3
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host path of the existing mirror target (top-level subdirs are buckets; ZFS dataset mounted via Private datasets.yaml)"
+    description: >-
+      host path of the existing mirror target (top-level subdirs are
+      buckets; ZFS dataset mounted via Private datasets.yaml)
   - name: state_host_path
     type: string
     default: /mnt/tank/appdata/versitygw

@@ -92,9 +92,10 @@ implemented surfaces and the acceptance/rollout boundaries.
   `{host}` (direct new container IP or LAN entry IP) with openssl
   hostname/chain verification + TLS/expiry read-back, Heimdal `kinit`
   with `kdc = {host}:{port}` (direct target), Samba `kinit` +
-  Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, versitygw
-  TLS-verified S3 probe (leaf verified against `s3_fqdn`, then an
-  unsigned request must answer S3 401/403, never 200), iscsi LIO probe. Host-network apps (iscsi) direct-probe and
+  Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, iscsi
+  LIO probe, and the versitygw TLS-verified S3 read-back (leaf checked
+  against `s3_fqdn`, then an unsigned request must answer S3 401/403,
+  never 200). Host-network apps (iscsi) direct-probe and
   entry-probe the host listener target (declared IPv4 LAN address, or
   host loopback `127.0.0.1` when a DHCP declaration has no static LAN
   address), never an unreachable `10.89` bridge/VIP address. Template
