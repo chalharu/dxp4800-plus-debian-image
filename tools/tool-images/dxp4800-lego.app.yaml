@@ -2,19 +2,25 @@
 #
 # Server certificates are Let's Encrypt by principle (alpha.15.1
 # review): this app issues and renews one key+certificate per
-# application (LDAP now, VersityGW next, OIDC later) with DNS-01
+# application (ldap, versitygw; OIDC later) with DNS-01
 # through Cloudflare, ARI-driven renewal, and ECDSA P-384 keys.
 # The site-generated CA in the LDAP app stays only as the migration
 # fallback (tls_source=site-ca); flipping an app to
 # tls_source=letsencrypt consumes the material below and fails loud
 # when it is missing/invalid (never silent fallback).
 #
-# Certificate shape (per app, separate key):
+# Certificate shape (per service, separate key):
 #   SAN = <primary_fqdn>, <service>.<short-host>, <service>.<dns_zone>
 #   e.g. nas102.example.test, ldap.nas102.example.test,
 #   ldap.example.test (the failover ldaps name). The nas102 name is
 #   shared across services by design (accepted spoofing scope); the
 #   per-service names keep the blast radius explicit.
+# Service-to-hostname mapping: the service name is the bundle directory,
+# not necessarily the public endpoint. Service `versitygw` terminates
+# the public S3 endpoint s3.<dns_zone>, so its bundle carries that name
+# as one extra SAN (triple + s3.<dns_zone>, four total); ldap keeps its
+# exact triple. Failures are per-service (one bad service never removes
+# or blocks another's bundle).
 # Key type is ECDSA P-384 (lego v5.9+ defaults to EC384; the smoke
 # asserts it). Renewal runs daily: lego consults ARI (renewalInfo)
 # first, then its dynamic clock (~1/3 of lifetime left, i.e. ~2/3
@@ -94,8 +100,8 @@ params:
   - name: services
     type: string-list
     item_pattern: "^[a-z][a-z0-9-]{0,31}$"
-    default: ["ldap"]
-    description: "services to issue (one directory per name under output_host_dir; versitygw/oidc join later)"
+    default: ["ldap", "versitygw"]
+    description: "services to issue (one directory + separate key per name under output_host_dir; oidc joins later)"
   - name: acme_email
     type: string
     default: admin@home.arpa

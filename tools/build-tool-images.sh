@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery).
+# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery/versitygw).
 #
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
@@ -112,7 +112,7 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
-JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
+JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
 if [[ -n "${ONLY}" ]]; then
     # Comma-separated subset for the load-back tamper negatives (two tiny
     # apps so a tarball swap is possible in one invocation). Every element
@@ -122,8 +122,8 @@ if [[ -n "${ONLY}" ]]; then
     IFS=',' read -r -a ONLY_APPS <<< "${ONLY}"
     for only_app in "${ONLY_APPS[@]}"; do
         case "${only_app}" in
-            smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line) JOBS="${JOBS} ${only_app}" ;;
-            *) echo "error: --only must be a comma-separated subset of: smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line (got '${ONLY}')" >&2; exit 2 ;;
+            smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|versitygw|notify-gmail|notify-line) JOBS="${JOBS} ${only_app}" ;;
+            *) echo "error: --only must be a comma-separated subset of: smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line (got '${ONLY}')" >&2; exit 2 ;;
         esac
     done
     JOBS="${JOBS# }"
@@ -1050,6 +1050,8 @@ smoke_probe() {
     # lego: DNS-01 binds nothing (outbound HTTPS only).
     [[ "${job}" == "lego" ]] && cap_args=(--cap-drop ALL)
     [[ "${job}" == "discovery" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN)
+    # versitygw: the only privileged port is :443 (same proof shape as ldap).
+    [[ "${job}" == "versitygw" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     case "${job}" in notify-gmail|notify-line) cap_args=(--cap-drop ALL --network none --read-only --tmpfs /tmp) ;; esac
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
@@ -1078,6 +1080,16 @@ smoke_probe() {
             smoke_lego "${img}"
             return $?
             ;;
+        versitygw)
+            # TLS + S3 round-trip proof (throwaway CA/bundle, loopback
+            # high port, --add-host for the smoke FQDN): version pin +
+            # missing-bundle refusal + hostname-verified TLS + plaintext
+            # refusal + PUT/GET/LIST/DELETE + NoSuchKey/NoSuchBucket.
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" \
+                --add-host "smoke-s3.smoke.test:127.0.0.1" \
+                -e DXP4800_VGW_SMOKE=1 \
+                "${img}" --smoke 2>&1)" || rc=$?
+            ;;
         discovery)
             out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --smoke 2>&1)" || rc=$?
             ;;
@@ -1099,6 +1111,7 @@ smoke_probe() {
         heimdal:*SMOKE-OK*) : ;;
         lego:*SMOKE-OK*) : ;;
         discovery:*SMOKE-OK*) : ;;
+        versitygw:*SMOKE-OK*) : ;;
         notify-gmail:*"SMOKE-OK notify-gmail"*) : ;;
         notify-line:*"SMOKE-OK notify-line"*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
@@ -1161,7 +1174,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line)
+        smart|borg|samba|ldap|heimdal|lego|discovery|versitygw|notify-gmail|notify-line)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -1202,6 +1215,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             heimdal) echo "  [dry-run] pod smoke: throwaway ldap container, heimdal --smoke provisions + rotates + drifts + keytab (expect SMOKE-OK)" ;;
             lego) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL -e DXP4800_LEGO_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (offline version + SAN + P-384 + ARI + token shape; expect SMOKE-OK)" ;;
             discovery) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN localhost/dxp4800-${job}:1 --smoke (offline contract smoke; expect SMOKE-OK)" ;;
+            versitygw) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --add-host smoke-s3.smoke.test:127.0.0.1 -e DXP4800_VGW_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (TLS + S3 round-trip; expect SMOKE-OK)" ;;
             notify-gmail|notify-line) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --network none --read-only --tmpfs /tmp localhost/dxp4800-${job}:1 --version (expect SMOKE-OK ${job})" ;;
         esac
     done
@@ -1233,7 +1247,7 @@ source "${IMG_DIR}/base-forky.pin"
 : "${DEBIAN_FORKY_IMAGE:?DEBIAN_FORKY_IMAGE missing in tools/tool-images/base-forky.pin}"
 expected_base() {
     case "$1" in
-        samba|ldap|heimdal|lego|discovery) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
+        samba|ldap|heimdal|lego|discovery|versitygw) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
         *) printf '%s' "${DEBIAN_IMAGE}" ;;
     esac
 }

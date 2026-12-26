@@ -3,8 +3,11 @@
 #
 # Principle (alpha.15.1): server certificates are Let's Encrypt;
 # client certificates stay on the internal CA. This app issues one
-# key+certificate per service (LDAP now, VersityGW next) with
-# Cloudflare DNS-01, ARI-driven renewal and ECDSA P-384 keys.
+# key+certificate per service (ldap, versitygw) with Cloudflare DNS-01,
+# ARI-driven renewal and ECDSA P-384 keys. Each service fails
+# independently: one service's issuance/renewal failure never removes or
+# blocks another service's bundle (per-service loud failure, proven by
+# the Pebble E2E isolation cell).
 #
 # Per-service SAN triple (separate key each):
 #   <primary_fqdn>, <service>.<short_host>.<parent>, <service>.<dns_zone>
@@ -12,6 +15,13 @@
 # practice: primary=nas102.example.test, short_host=nas102,
 # dns_zone=example.test gives ldap.nas102.example.test and
 # ldap.example.test (the failover ldaps name).
+#
+# Service-to-hostname mapping: the lego service name is the bundle
+# directory under output_host_dir, NOT necessarily the public endpoint
+# name. Service `versitygw` terminates the public S3 endpoint
+# `s3.<dns_zone>`, so its bundle carries one extra SAN beyond the
+# triple: s3.<dns_zone> (e.g. s3.example.test). The ldap triple is
+# unchanged by this mapping (same three names as before).
 #
 # Token model: CLOUDFLARE_DNS_API_TOKEN from the decrypted lego.env.
 # Least privilege is a CNAME-delegated _acme-challenge token; a
@@ -118,9 +128,15 @@ load_secrets() {
     export CLOUDFLARE_DNS_API_TOKEN LEGO_EMAIL
 }
 
-service_sans() { # $1 = service -> prints 3 SANs, one per line
+service_sans() { # $1 = service -> prints the SAN set, one per line
     local svc="$1" parent="${dns_zone}"
     printf '%s\n' "${primary_fqdn}" "${svc}.${short_host}.${parent}" "${svc}.${parent}"
+    if [[ "${svc}" == "versitygw" ]]; then
+        # Service-to-hostname mapping (header): the versitygw bundle
+        # terminates the public S3 endpoint s3.<dns_zone>, so it carries
+        # that name as an additional SAN. ldap keeps its exact triple.
+        printf '%s\n' "s3.${parent}"
+    fi
 }
 
 account_dir_for_current() {
@@ -433,7 +449,19 @@ smoke() {
     grep -qF "nas.home.arpa" <<<"${_sans}" || die "smoke: SAN lacks primary"
     grep -qF "ldap.nas.home.arpa" <<<"${_sans}" || die "smoke: SAN lacks service.short"
     grep -qF "ldap.home.arpa" <<<"${_sans}" || die "smoke: SAN lacks failover"
+    [[ "$(wc -l <<<"${_sans}")" == "3" ]] \
+        || die "smoke: ldap SAN set is not exactly the triple"
     log "smoke: SAN triple proven"
+    # Service-to-hostname mapping: the versitygw bundle is the triple
+    # plus the public S3 endpoint name (s3.<dns_zone>), four SANs total.
+    _vsans="$(service_sans versitygw)"
+    grep -qF "nas.home.arpa" <<<"${_vsans}" || die "smoke: versitygw SAN lacks primary"
+    grep -qF "versitygw.nas.home.arpa" <<<"${_vsans}" || die "smoke: versitygw SAN lacks service.short"
+    grep -qF "versitygw.home.arpa" <<<"${_vsans}" || die "smoke: versitygw SAN lacks service zone"
+    grep -qF "s3.home.arpa" <<<"${_vsans}" || die "smoke: versitygw SAN lacks the S3 endpoint name"
+    [[ "$(wc -l <<<"${_vsans}")" == "4" ]] \
+        || die "smoke: versitygw SAN set is not exactly triple-plus-S3"
+    log "smoke: versitygw SAN set proven (triple + S3 endpoint name)"
     # P-384 default: generate an ephemeral key and read it back.
     _tmp="$(mktemp -d)"
     # shellcheck disable=SC2064

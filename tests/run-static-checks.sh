@@ -1582,7 +1582,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "notify-gmail", "notify-line"]:
+for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "versitygw", "notify-gmail", "notify-line"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1598,11 +1598,14 @@ for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "disco
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
         if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
             problems.append("samba smoke lacks the production drop-all set")
-    if app in ("ldap", "heimdal"):
+    if app in ("ldap", "heimdal", "versitygw"):
         if declared != ["NET_BIND_SERVICE"]:
             problems.append(f"{app} declaration drift (want [NET_BIND_SERVICE], got {declared})")
         if not has("tools/build-tool-images.sh", f"--cap-drop ALL --cap-add NET_BIND_SERVICE"):
             problems.append(f"{app} smoke caps != declaration")
+    if app == "versitygw":
+        if not has("tools/build-tool-images.sh", '"versitygw"'):
+            problems.append("versitygw has no smoke entry in the build script")
     if app == "smart":
         if declared != ["SYS_ADMIN", "SYS_RAWIO"]:
             problems.append(f"smart declaration drift: {declared}")
@@ -3080,14 +3083,14 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images publish builds the nine non-samba apps incl notify channel images"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line\]' "app-images verify/publish builds the ten non-samba apps incl versitygw"
 check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
 # Eighteenth-review item 1: dispatch validation is membership in the
-# actually-building set (publish matrix + publish-samba legs), executed by
-# tools/tool-images/validate-dispatch.sh — the workflow calls the script,
-# and this gate executes (not greps) the identical code.
+# actually-building set (verify/publish matrices + samba legs), executed
+# by tools/tool-images/validate-dispatch.sh — the workflow calls the
+# script, and this gate executes (not greps) the identical code.
 check_grep .github/workflows/app-images.yml "validate-dispatch.sh" "dispatch validation runs the shared script (executed, not inlined)"
-check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: null" "versitygw stays declaration-only (no image to publish)"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: dxp4800-versitygw.Containerfile" "versitygw names its real Containerfile (no stub)"
 echo "== eighteenth-review item 1 dispatch validation real-run =="
 _D18D="$(mktemp -d)"
 # A containerfile-having but unpublished declaration (the reviewer's repro
@@ -3100,18 +3103,19 @@ if ./tools/tool-images/validate-dispatch.sh --app zznew --images-dir "${_D18D}" 
 else
     ok "dispatch gate rejects a containerfile-having but unpublished declaration (zznew fails loud)"
 fi
-# Declaration-only stub against the real tree: versitygw must fail loud
-# and name the reason (read back, not just rc). Capture-then-grep: a live
-# `| grep -q` pipe dies with SIGPIPE 141 under pipefail (banned by the
-# SC2337 gate below).
-_VERS_OUT="$(./tools/tool-images/validate-dispatch.sh --app versitygw 2>&1 || true)"
-if grep -q "not publishable" <<< "${_VERS_OUT}"; then
-    ok "dispatch gate rejects the versitygw stub loud with the reason"
+# Versitygw against the real tree: it is a published app now, so the
+# dispatch gate must accept it (rc=0 naming the app). Capture-then-grep:
+# a live `| grep -q` pipe dies with SIGPIPE 141 under pipefail (banned
+# by the SC2337 gate below).
+_VERS_RC=0
+_VERS_OUT="$(./tools/tool-images/validate-dispatch.sh --app versitygw 2>&1)" || _VERS_RC=$?
+if [[ "${_VERS_RC}" == "0" ]] && grep -q "dispatch app: versitygw" <<< "${_VERS_OUT}"; then
+    ok "dispatch gate accepts the published versitygw app"
 else
-    bad "dispatch gate must reject the versitygw stub loud with the reason"
+    bad "dispatch gate must accept the published versitygw app"
 fi
 # Executable members keep passing (no overreach into the shipping flow).
-for _a in all samba smart ldap; do
+for _a in all samba smart ldap versitygw; do
     if ./tools/tool-images/validate-dispatch.sh --app "${_a}" >/dev/null 2>&1; then
         ok "dispatch gate passes executable target '${_a}'"
     else
@@ -3389,7 +3393,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3458,13 +3462,13 @@ for tool_job in ${BUILT_JOBS}; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: ten built images
-# (bijection) plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 10 \
+# Declaration <-> Containerfile relation: eleven built images, no
+# declared-only stubs (bijection).
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 11 \
     && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
-    ok "ten Containerfiles, eleven declarations (10 built + versitygw)"
+    ok "eleven Containerfiles, eleven declarations (bijection, no stubs)"
 else
-    bad "Containerfile/declaration count broke (want 10 Containerfiles + 11 declarations)"
+    bad "Containerfile/declaration count broke (want 11 Containerfiles + 11 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE
@@ -3520,28 +3524,24 @@ check_grep tools/tool-images/dxp4800-samba.sh 'GROUPS_' "entrypoint parses the G
 check_grep rust/dxp4800-outbox/src/lib.rs 'CORRUPT record' "outbox reports corrupt records loudly (minor)"
 check_grep rust/dxp4800-site/src/fetch/txn.rs '\.site-sha write failed' "fetch fails loud when the SHA marker cannot be written (minor)"
 check_grep updater/update.sh 'UKI read-back hash verified' "updater verifies installed UKI bytes by hash (minor)"
-# Declared-only apps carry the contract without a local build.
-DECLARED_ONLY_JOBS="versitygw"
-for tool_job in ${DECLARED_ONLY_JOBS}; do
-    decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
-    if [[ -f "${decl}" ]] \
-        && grep -qE "^app: ${tool_job}$" "${decl}" \
-        && grep -qE "^model: (job|service)$" "${decl}" \
-        && grep -qE "^capabilities_max: " "${decl}" \
-        && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:" "${decl}" \
-        && grep -qE "^network:$" "${decl}" \
-        && grep -qE "^params:" "${decl}"; then
-        ok "declared-only app has a contract: ${tool_job}"
-    else
-        bad "declared-only app lacks a contract: ${tool_job}"
-    fi
-done
-# The stub pins itself shut (validation rejects enabling it); the samba
-# healthcheck:none carries its reason in the declaration, not tribal lore.
-if grep -qE "^enableable: false$" tools/tool-images/dxp4800-versitygw.app.yaml; then
-    ok "versitygw stub is disable-fixed (enableable: false)"
+# No declared-only stubs remain: every declaration names a real
+# Containerfile present on disk (the bijection count above pins the
+# totals; the build script fails closed on a missing Containerfile).
+_STUBS="$(grep -rL '^containerfile: dxp4800-.*\.Containerfile$' tools/tool-images/dxp4800-*.app.yaml || true)"
+if [[ -z "${_STUBS}" ]]; then
+    ok "every declaration names a real Containerfile (no stubs)"
 else
-    bad "versitygw stub lacks the disable pin (enableable: false)"
+    bad "declaration without a real Containerfile: ${_STUBS}"
+fi
+# Versitygw is a real buildable app now (validation accepts enabling
+# it); the samba healthcheck:none carries its reason in the
+# declaration, not tribal lore.
+if grep -qE "^enableable: true$" tools/tool-images/dxp4800-versitygw.app.yaml \
+    && grep -qE "^containerfile: dxp4800-versitygw\.Containerfile$" tools/tool-images/dxp4800-versitygw.app.yaml \
+    && ! grep -qE "^version: 0\.0\.0-p0$" tools/tool-images/dxp4800-versitygw.app.yaml; then
+    ok "versitygw is enabled-buildable (enableable: true, real image)"
+else
+    bad "versitygw is not enabled-buildable (want enableable: true + real image)"
 fi
 if grep -qE "^healthcheck: none$" tools/tool-images/dxp4800-samba.app.yaml \
     && grep -qiE "no-container-probe|no in-container.*probe|deliberate" \

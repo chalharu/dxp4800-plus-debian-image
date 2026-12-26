@@ -212,11 +212,66 @@ fn image_repo_swap_rejected() {
     assert_rejected(apps, "repo must be");
 }
 
+const DIGEST_VGW: &str = "ghcr.io/chalharu/dxp4800-versitygw@sha256:aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9";
+
+fn versitygw_valid_params() -> Value {
+    json!({
+        "s3_fqdn": "s3.home.arpa",
+        "region": "us-east-1",
+        "data_host_path": "/mnt/tank/s3",
+        "state_host_path": "/mnt/tank/appdata/versitygw",
+        "le_host_dir": "/mnt/tank/appdata/tls-le",
+    })
+}
+
+fn versitygw_app(params: Value) -> Value {
+    json!({"name": "versitygw", "image": DIGEST_VGW, "enabled": true, "params": params})
+}
+
 #[test]
-fn stub_app_cannot_be_enabled() {
+fn versitygw_valid_contract_passes() {
     let mut apps = base_apps();
-    apps.push(json!({"name": "versitygw", "image": DIGEST_SMART.replace("smart", "versitygw"), "enabled": true}));
-    assert_rejected(apps, "cannot be enabled");
+    apps.push(versitygw_app(versitygw_valid_params()));
+    assert_eq!(schema::validate(&doc_with(apps)), Vec::<String>::new());
+}
+
+#[test]
+fn versitygw_endpoint_outside_zone_rejected() {
+    // s3_fqdn must be an FQDN; a bare label fails closed here instead of
+    // producing a bundle whose SAN no client will accept.
+    let mut params = versitygw_valid_params();
+    params["s3_fqdn"] = json!("not-a-fqdn");
+    let mut apps = base_apps();
+    apps.push(versitygw_app(params));
+    assert_rejected(apps, "outside");
+}
+
+#[test]
+fn versitygw_plaintext_credential_rejected() {
+    // Root credentials must arrive via the secrets file, never as
+    // declaration params: neither name is a declared param, so either
+    // fails closed as unknown (the generic secret-sounding rule is a
+    // second layer for declared names).
+    for evil in ["ROOT_ACCESS_KEY_ID", "ROOT_SECRET_ACCESS_KEY"] {
+        let mut params = versitygw_valid_params();
+        params[evil] = json!("0123456789abcdef-plaintext");
+        let mut apps = base_apps();
+        apps.push(versitygw_app(params));
+        assert_rejected(apps, "unknown param");
+    }
+}
+
+#[test]
+fn lego_multi_service_contract_passes() {
+    // NAS-19: the lego declaration issues one bundle per service; both
+    // the ldap-only and the ldap+versitygw shapes validate.
+    for services in [json!(["ldap"]), json!(["ldap", "versitygw"])] {
+        let mut params = lego_valid_params();
+        params["services"] = services;
+        let mut apps = base_apps();
+        apps.push(lego_app(params));
+        assert_eq!(schema::validate(&doc_with(apps)), Vec::<String>::new());
+    }
 }
 
 const DIGEST_LEGO: &str = "ghcr.io/chalharu/dxp4800-lego@sha256:aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9";

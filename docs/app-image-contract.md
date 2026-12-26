@@ -110,8 +110,9 @@ The image REPO is declaration-fixed: `apps[].image` must be
 `ghcr.io/chalharu/dxp4800-<name>` for all apps). The site changes
 ONLY the digest; a swapped repo — even another dxp4800 image — is
 rejected, so an arbitrary image can never ride the declaration-fixed
-caps/devices. `versitygw` additionally pins `enableable: false`: the
-validator refuses `enabled: true` for the stub.
+caps/devices. A declaration may additionally pin `enableable: false`
+(the validator refuses `enabled: true` for it); no such stub remains —
+every declaration names a built image.
 
 The digest pin guarantees only "these are the intended image bytes".
 Contract authenticity (that the image was built from the reviewed Public
@@ -279,8 +280,8 @@ The converger renders ONLY from declaration + validated site params:
   glob bypass (`"*"` alone, `/dev/../etc/passwd`), unknown param key,
   plaintext secret, `..` path traversal (borg `source_dirs`, samba
   host/guest paths), image repo swap (foreign repo under a fixed
-  declaration), stub enablement (`versitygw` refuses `enabled: true`)
-  — each MUST be rejected.
+  declaration), stub enablement (a declaration pinning
+  `enableable: false` refuses `enabled: true`) — each MUST be rejected.
 
 ## 7. Naming, distribution, logs, metadata
 
@@ -288,10 +289,9 @@ The converger renders ONLY from declaration + validated site params:
   app (built or stub); tags are `<upstream>-p<patch>` for
   built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`,
   `samba 4.25.4-p2`, `ldap 2.6.14-p0`,
-  `heimdal 7.8-p1`; each tracks its upstream release), and `0.0.0-p0`
-  for declared-only placeholders
-  (versitygw stub). A rename needs a declaration change (which the
-  schema gate pins), never a site edit.
+  `heimdal 7.8-p1`, `lego 5.10.3-p1`, `versitygw 1.12.0-p0`;
+  each tracks its upstream release). A rename needs a declaration
+  change (which the schema gate pins), never a site edit.
 - Distribution: built images publish to public GHCR via the
   app-images workflow (tag + digest; the site pins the digest). samba
   is a normal built image (Debian forky base, `base-forky.pin`); there

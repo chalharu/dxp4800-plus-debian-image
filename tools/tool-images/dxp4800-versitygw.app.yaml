@@ -1,59 +1,165 @@
-# App declaration stub for versitygw (alpha.13 contract).
+# App declaration for the site's S3 endpoint (Versity Gateway, posix backend).
 #
-# Versity Gateway has no image and no site consumer yet. This stub exists
-# so the validator treats it exactly like every other app: unknown params,
-# out-of-range values and plaintext secrets fail closed even though the
-# app is never enabled. When a real gateway image lands, expand this file
-# (model, user, network, volumes, params, smoke) — never site YAML.
+# The gateway translates S3 to the existing tank mirror target: top-level
+# subdirectories of the data dir are buckets (the 8 minio-mirrored bucket
+# names land there at cutover; this app moves no bytes). TLS terminates
+# here on :443 with the lego-published per-app bundle
+# (/tls-le/versitygw/{cert.pem,key.pem,chain.pem}, ECDSA P-384, SAN set
+# covering the S3 endpoint name, ARI + 2/3 renewal by the lego app).
+# Missing/invalid/expired material fails loud at startup (never a
+# plaintext fallback, never an old bundle): :443 serves TLS only (plain
+# HTTP gets a 400 TLS-only refusal, never S3) and 7070 is never bound.
 #
-# enableable: false pins the stub shut: enabling versitygw is rejected at
-# validation (the schema reads this flag), so the stub can never converge
-# onto a placeholder image. Flip to true only together with a real image,
-# model and params.
+# Credentials: the root access/secret arrive ONLY through the secrets
+# file (versitygw.env, rendered by Quadlet from the 0600 host file whose
+# sops-encrypted envelope lives in the Private repo). No credential ever
+# appears in params (the contract rejects secret-sounding plaintext), on
+# the command line (visible in ps), or in logs. Per-bucket users are
+# managed through the gateway admin API into --iam-dir on the state
+# dataset (operator action, persisted across restarts).
 contract_schema: 1
 app: versitygw
-version: 0.0.0-p0
-image: ghcr.io/chalharu/dxp4800-versitygw:0.0.0-p0
-enableable: false
-containerfile: null
-base_pin: null
+version: 1.12.0-p0
+image: ghcr.io/chalharu/dxp4800-versitygw:1.12.0-p0
+containerfile: dxp4800-versitygw.Containerfile
+base_pin: base-forky.pin
+enableable: true
+# Service: versitygw is the long-running S3 translator holding
+# dxp4800-app-versitygw. Single active writer by construction (the entry
+# switch is single-writer: the old generation serves until the new one
+# passes its TLS-verified S3 probe, then traffic flips in one commit).
 model: service
+# Dedicated non-root uid (LDAP/lego pattern): the gateway binds :443 via
+# NET_BIND_SERVICE, reads the lego bundle as supplementary group 1734,
+# and owns its state and data dirs, so nothing needs uid 0.
 user: 1732
-capabilities_max: []
+# Only the S3 port is privileged; no NET_ADMIN/SYS_ADMIN.
+capabilities_max: [NET_BIND_SERVICE]
 network:
-  allow: [host, bridge]
+  allow: [bridge]
   default: bridge
 devices:
   patterns: []
-volumes: []
+volumes:
+  # The existing mirror target (top-level subdirs are buckets). The
+  # dataset itself is site-specific (Private datasets.yaml mounts it);
+  # the ownership gate below plus the entrypoint's loud refusal cover a
+  # missing/wrong mount. Single writer: only this gateway writes here.
+  - "{{data_host_path}}:/data:z"
+  # Gateway state: --iam-dir user database + assembled TLS chain (0600).
+  # 0700 on the host OWNED BY uid 1732 (chown 1732:1732 the dataset),
+  # snapshotted like the other app states.
+  - "{{state_host_path}}:/var/lib/versitygw:z"
+  # LE material published by the lego app (read-only): per-app directory
+  # /tls-le/versitygw/{cert.pem,key.pem,chain.pem} (ECDSA P-384, SAN set
+  # covering s3_fqdn). Consumed always (there is no site-ca fallback for
+  # a public S3 endpoint); missing material fails loud at startup.
+  - "{{le_host_dir}}:/tls-le:ro"
+  # ROOT_ACCESS_KEY_ID + ROOT_SECRET_ACCESS_KEY (the S3 root credential).
+  # The same sops envelope pattern as the LDAP app; readable by uid 1732:
+  # keep the host file at 644 or chown it to 1732 (a root-only 600 would
+  # starve the gateway). No per-bucket keys here, ever.
+  - /run/dxp4800/secrets/versitygw.env:/run/secrets/versitygw.env:ro
+# Bridge networking: clients reach the gateway through the LAN DNAT on
+# :443 (entry scope lan). No host network, no second listener.
 ports: []
-params: []
+params:
+  - name: s3_fqdn
+    type: string
+    default: s3.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "public S3 endpoint name (TLS SAN + SNI + probe Host, e.g. s3.example.test)"
+  - name: region
+    type: string
+    default: us-east-1
+    pattern: "^[a-z0-9-]{2,32}$"
+    description: "S3 region string served by the gateway (clients must sign for it)"
+  - name: data_host_path
+    type: string
+    default: /mnt/tank/s3
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the existing mirror target (top-level subdirs are buckets; ZFS dataset mounted via Private datasets.yaml)"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/appdata/versitygw
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the gateway state (IAM users + assembled TLS chain; ZFS dataset with snapshots)"
+  - name: le_host_dir
+    type: string
+    default: /mnt/tank/appdata/tls-le
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host dir where lego publishes per-app LE bundles (versitygw reads the versitygw/ subdir)"
+# Build-time proof: version pin read-back + throwaway CA/bundle +
+# missing-bundle loud refusal + TLS handshake with hostname verification
+# + plaintext refusal + full S3 round-trip (PUT/GET match, LIST,
+# DELETE, NoSuchKey/NoSuchBucket negatives) + IAM persistence read-back.
+# Destructive (binds a loopback port), so the entrypoint requires
+# DXP4800_VGW_SMOKE=1 and the build passes --add-host for the smoke name.
 smoke:
-  run: null
-  expect: null
+  run: "--smoke"
+  expect: "SMOKE-OK"
+# Liveness is the Quadlet unit (Restart=always) + build-time smoke + the
+# entry TLS-verified S3 probe below; no unauthenticated HTTP observable.
 healthcheck: none
-privileges: []
+privileges:
+  - grant: host network S3 port 443 (lan DNAT onto the bridge container)
+    reason: bridge entry with nftables DNAT (443 lan only, no plaintext anywhere)
+  - grant: capability NET_BIND_SERVICE
+    reason: bind 443 below 1024 as non-root uid 1732
+  - grant: the mirror data volume (buckets)
+    reason: the served bytes; single writer, 0700 on the host
+  - grant: the gateway state volume (IAM users + TLS chain)
+    reason: the gateway identity; 0700 on the host, snapshotted, never rendered by converge
+  - grant: the lego bundle directory (read-only)
+    reason: per-app TLS bundle consumed at every start; renewed bundles need a consumer restart
+  - grant: the root credential env file (read-only)
+    reason: S3 root credential, rendered from the 0600 host file, never in params/logs
 scan_waivers: []
 secrets:
   file: versitygw.env
-environment_file: /run/dxp4800/secrets/versitygw.env
-host_paths: []
-required_datasets: []
+  uid: 1732
+  keys: [ROOT_ACCESS_KEY_ID, ROOT_SECRET_ACCESS_KEY]
+  require_keys: true
+  required: true
+requires_mounts_for: [data_host_path, state_host_path, le_host_dir]
+host_paths:
+  - {param: data_host_path, uid: 1732, gid: 1732, mode: "0700"}
+  - {param: state_host_path, uid: 1732, gid: 1732, mode: "0700"}
+  - {param: le_host_dir, uid: 1736, gid: 1734, mode: "0750"}
+required_datasets: [tank/appdata/versitygw, tank/appdata/tls-le]
+data_dependencies: []
 entry:
   vip: 10.89.0.42
   ip_octet: 42
-  switch: none
+  switch: single-writer
   drain:
-    grace_secs: 300
-    max_grace_secs: 900
+    grace_secs: 1800
+    max_grace_secs: 3600
     overrun: abort
     overrun_allowed: [abort]
   ports:
-    - {proto: tcp, port: 7070, scope: lan}
+    - {proto: tcp, port: 443, scope: lan}
   probe:
     kind: command
-    port: 7070
+    host_param: s3_fqdn
+    port: 443
+    # TLS-verified S3 read-back (no silent success): connect to the
+    # container IP, verify the leaf against s3_fqdn with the lego chain
+    # plus the system roots, then speak one unsigned S3 request and demand
+    # the S3 401/403 XML answer. A 200 would mean anonymous access (fail
+    # closed); no answer at all fails the probe and keeps the old
+    # generation serving (existing entry semantics: DNAT flips only after
+    # the new generation probes green).
     command: >-
-      timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port} &&
-      printf "HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n" >&3 &&
-      IFS= read -r line <&3 && [[ "$line" == HTTP/1.* ]]'
+      timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' &&
+      _ca=/tmp/dxp4800-probe-ca.pem &&
+      { cat /tls-le/versitygw/chain.pem /etc/ssl/certs/ca-certificates.crt > "$_ca"; } &&
+      printf 'GET / HTTP/1.1\r\nHost: {s3_fqdn}\r\nConnection: close\r\n\r\n'
+      | timeout 10 openssl s_client -connect {host}:{port}
+      -servername {s3_fqdn} -verify_hostname {s3_fqdn}
+      -verify_return_error -CAfile "$_ca" 2>/dev/null
+      | grep -Eq '^HTTP/1\.1 40[13] ' &&
+      openssl x509 -in /tls-le/versitygw/cert.pem -noout -checkend 0 >/dev/null
+# Certificate expiry monitoring: the served leaf is the lego bundle.
+cert_monitor:
+  - {id: versitygw-le, param: le_host_dir, rel: versitygw/cert.pem}

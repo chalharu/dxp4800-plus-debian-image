@@ -37,6 +37,13 @@
 #   P3  LDAP serves the leaf -> presented fingerprint == issued leaf,
 #       chain verifies, minica absent from the image store, restart
 #       keeps serving the same leaf.
+#   P2b versitygw service (same entrypoint, second service): bundle
+#       exists (0640 1736), SAN set is triple + s3.<zone> with the S3
+#       endpoint name present, P-384, valid, separate key from ldap,
+#       DNS history proves validation ran for the versitygw names.
+#   P2c per-service isolation: poisoning only the versitygw challenge
+#       names fails loud while the honest ldap bundle is still
+#       published and no versitygw bundle is distributed.
 #   P3b LDAP client trust anchor (tls_source=letsencrypt equivalent):
 #       published CA is the intermediate chain only (no root); with
 #       the Pebble root standing in for the system ca-certificates
@@ -360,6 +367,81 @@ grep -qF "ACME account marker absent; registering/checking" <<<"${P2_LOG}" \
     || die "A: empty state did not take the registration path"
 log "A proven: empty state registered and marker records server/email"
 "${BUILDER}" rm -f e2e-lego >/dev/null 2>&1 || true
+
+# --- P2b: versitygw service issuance (triple + S3 endpoint name) -----------------
+log "P2b: issuing the versitygw bundle via the same entrypoint (second service)"
+SVC2="versitygw"
+mkdir -p "${WORK}/vgwstate" "${WORK}/vgwout"
+chmod 777 "${WORK}/vgwstate" "${WORK}/vgwout"
+# A later -e wins over LEGO_BASE_ENV's services=ldap (same container env
+# mechanism the generator uses: one services string feeds the loop).
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-vgw" \
+    --cap-drop ALL \
+    -v "${WORK}/vgwstate:/var/lib/lego" \
+    -v "${WORK}/vgwout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" -e "services=${SVC2}" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P2b: versitygw container failed to start"
+if ! wait_file "${WORK}/vgwout/${SVC2}/cert.pem" 300; then
+    "${BUILDER}" logs e2e-lego-vgw 2>&1 | tail -20 >&2 || true
+    die "P2b: no versitygw bundle after 300s (entrypoint log above)"
+fi
+sleep 3
+for f in cert.pem key.pem chain.pem; do
+    [[ -s "${WORK}/vgwout/${SVC2}/${f}" ]] || die "P2b: vgwout/${SVC2}/${f} missing"
+done
+VGW_OWNER="$(stat -c '%u:%g:%a' "${WORK}/vgwout/${SVC2}/key.pem")"
+[[ "${VGW_OWNER}" == "1736:1734:640" ]] || die "P2b: versitygw key.pem is ${VGW_OWNER} (want production 1736:1734:640)"
+# Service-to-hostname mapping: the bundle directory is `versitygw` but
+# the public S3 endpoint is s3.<dns_zone>, carried as a fourth SAN.
+WANT2="$(printf 'DNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\nDNS:versitygw.nas102.example.test\n')"
+GOT2="$(leaf_dns "${WORK}/vgwout/${SVC2}/cert.pem")"
+[[ "${GOT2}" == "${WANT2}" ]] || die "P2b: versitygw SAN set differs (got [${GOT2}] want [${WANT2}])"
+PKEY2="$(openssl pkey -in "${WORK}/vgwout/${SVC2}/key.pem" -noout -text 2>/dev/null || true)"
+grep -q "384 bit" <<<"${PKEY2}" || die "P2b: versitygw key is not P-384"
+openssl x509 -in "${WORK}/vgwout/${SVC2}/cert.pem" -noout -checkend 0 2>/dev/null \
+    || die "P2b: versitygw leaf already expired"
+# The versitygw bundle is a separate key, not the ldap one.
+VGW_FP="$(fp_of "${WORK}/vgwout/${SVC2}/cert.pem")"
+LDAP_FP="$(fp_of "${WORK}/out/${SVC}/cert.pem")"
+[[ "${VGW_FP}" != "${LDAP_FP}" ]] || die "P2b: versitygw leaf is the ldap leaf (keys must be separate)"
+log "P2b proven: versitygw bundle 1736:1734:640, SAN triple + S3 name, P-384, separate key"
+for n in "_acme-challenge.versitygw.${PRIMARY_FQDN}" "_acme-challenge.versitygw.${DNS_ZONE}" "_acme-challenge.s3.${DNS_ZONE}"; do
+    HITS2="$(pod_curl --data "{\"host\":\"${n}\"}" "${CHALL_API}/dns-request-history" 2>/dev/null || true)"
+    [[ "${HITS2}" != "null" && -n "${HITS2}" ]] || die "P2b: no DNS query history for ${n} (validation skipped?)"
+done
+log "P2b proven: Pebble queried every versitygw challenge name"
+"${BUILDER}" rm -f e2e-lego-vgw >/dev/null 2>&1 || true
+
+# --- P2c: per-service failure isolation -------------------------------------------
+log "P2c: poisoning only versitygw names must keep the ldap bundle and fail loud"
+mkdir -p "${WORK}/isostate" "${WORK}/isoout"
+chmod 777 "${WORK}/isostate" "${WORK}/isoout"
+# The shared primary name stays honest (both services need it); only the
+# versitygw-specific challenge names get the wrong TXT.
+VGW_POISON="_acme-challenge.versitygw.${PRIMARY_FQDN} _acme-challenge.versitygw.${DNS_ZONE} _acme-challenge.s3.${DNS_ZONE}"
+if "${BUILDER}" run --rm --pod "${POD}" \
+    --cap-drop ALL \
+    -v "${WORK}/isostate:/var/lib/lego" \
+    -v "${WORK}/isoout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" -e "services=ldap versitygw" \
+    -e "E2E_CORRUPT_NAMES=${VGW_POISON}" -e "DXP4800_LEGO_INITIAL_BACKOFF=0" \
+    localhost/dxp4800-lego:1 >/dev/null 2>"${WORK}/iso-neg.log"; then
+    die "P2c: multi-service issuance with a poisoned versitygw SUCCEEDED (must fail loud)"
+fi
+# The honest sibling's bundle is published despite the loud failure.
+[[ -s "${WORK}/isoout/ldap/cert.pem" ]] \
+    || die "P2c: the honest ldap bundle is missing (failure leaked across services)"
+# The poisoned sibling distributes nothing.
+[[ ! -s "${WORK}/isoout/versitygw/cert.pem" ]] \
+    || die "P2c: a versitygw bundle was distributed despite validation failure"
+log "P2c proven: per-service loud failure (ldap published, versitygw refused)"
 
 # --- P3: LDAP serves the leaf + restart ------------------------------------------
 log "P3: OpenLDAP serves the issued leaf (tls_source=letsencrypt)"

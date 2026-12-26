@@ -105,11 +105,11 @@ jobs:
       contents: read
     # Eighteenth-review item 1: validate against the actually-building set
     # (verify/publish matrices + verify-samba/publish-samba), not declaration/containerfile
-    # existence. A declaration-only stub (versitygw) — or any
-    # containerfile-having but unpublished declaration — used to pass this
-    # gate while no leg built it, so the run went green with nothing
-    # published. The executable set is derived from this workflow file
-    # itself (matrix app list + inputs.app dispatch conditions), so a
+    # existence. Any containerfile-having but unpublished declaration
+    # used to pass this gate while no leg built it, so the run went
+    # green with nothing published. The executable set is derived from
+    # this workflow file itself (matrix app list + inputs.app dispatch
+    # conditions), so a
     # future unpublished declaration fails the same way without a list
     # update; the check lives in tools/tool-images/validate-dispatch.sh so
     # the static gate executes (not greps) the identical code.
@@ -153,7 +153,7 @@ jobs:
       # fail-fast only destroyed evidence.
       fail-fast: false
       matrix:
-        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
+        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -351,7 +351,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
+        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
