@@ -3072,6 +3072,22 @@ for tool_job in smart iscsi borg samba ldap heimdal lego discovery versitygw not
     fi
 done
 unset _decl _cf _pinfile _from _want
+# Negative control: a pin-only drift must break the same FROM == pin
+# comparison the build assert relies on (guards against a tautological
+# check that passes whatever the pin says). Uses a TMPDIR copy so the
+# repo pins stay untouched.
+_negdir="$(mktemp -d)"
+cp tools/tool-images/base-forky.pin "${_negdir}/"
+sed -i -E 's/@sha256:[0-9a-f]{64}/@sha256:0000000000000000000000000000000000000000000000000000000000000000/' "${_negdir}/base-forky.pin"
+_negwant="$(grep -E '^DEBIAN_FORKY_IMAGE=' "${_negdir}/base-forky.pin" | cut -d= -f2)"
+_negfrom="$(grep -E '^FROM ' tools/tool-images/dxp4800-samba.Containerfile | head -n 1 | cut -d' ' -f2)"
+if [[ "${_negfrom}" == "${_negwant}" ]]; then
+    bad "pin-drift negative control passed silently (comparison is tautological)"
+else
+    ok "pin-only drift breaks the FROM == pin comparison (negative control)"
+fi
+rm -rf "${_negdir}"
+unset _negdir _negwant _negfrom
 if grep -qE '^ENTRYPOINT \["smartctl"\]' tools/tool-images/dxp4800-smart.Containerfile \
     && grep -qE '^ENTRYPOINT \["borg"\]' tools/tool-images/dxp4800-borg.Containerfile; then
     ok "smart/borg keep their entrypoints (smoke contract)"
