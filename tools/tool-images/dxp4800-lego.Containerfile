@@ -53,11 +53,16 @@ FROM docker.io/library/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d523
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
+# gcc alone is not enough with --no-install-recommends (the crt
+# objects and libc dev symlinks come from libc6-dev, which gcc only
+# recommends): without it the host --test link fails with
+# "rust-lld: cannot open Scrt1.o". musl-tools covers the musl link.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         file \
         gcc \
+        libc6-dev \
         musl-tools \
     && rm -rf /var/lib/apt/lists/*
 # Pinned rustup + toolchain (immutable upstream archives, never a
