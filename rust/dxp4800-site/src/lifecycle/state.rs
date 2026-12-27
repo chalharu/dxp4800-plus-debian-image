@@ -318,7 +318,10 @@ pub fn start_enabled_apps(
         // dead aardvark-pointing resolv.conf.
         let bridge_gate: Result<(), String> = (|| {
             super::ensure_bridge_network(podman, systemctl)?;
-            match super::read_bridge_dns_enabled(podman)? {
+            // Fixture mode (podman stubbed) cannot answer the flag:
+            // skip the migration decision, exactly like the live
+            // interface-name fallback below.
+            match super::read_bridge_dns_enabled(podman, super::allow_env())? {
                 Some(false) | None => Ok(()),
                 Some(true) => {
                     let mut old_bridge_units: Vec<String> = plans

@@ -679,12 +679,17 @@ fn network_exists(podman: &str) -> bool {
 }
 
 /// Read back the live `DNSEnabled` flag of the shared bridge (NAS-38
-/// A案). Returns `None` when the value cannot be established AND the
-/// caller runs in fixture mode (`DXP4800_ALLOW_ENV=1`, where podman is
-/// a stub); production treats an unreadable flag as a loud error —
-/// starting bridge apps over an unverified network is a silent-success
-/// risk, not an optimization.
-pub(crate) fn read_bridge_dns_enabled(podman: &str) -> Result<Option<bool>, String> {
+/// A案). `fixture` selects the hermetic-stub behavior
+/// (`DXP4800_ALLOW_ENV=1`, where podman is a stub answering nothing
+/// parseable): an unestablishable value returns `None` and the caller
+/// skips the migration decision. Production (`fixture == false`) treats
+/// an unreadable flag as a loud error — starting bridge apps over an
+/// unverified network is a silent-success risk, not an optimization.
+///
+/// The mode is an explicit parameter (not ambient env) so unit tests
+/// stay parallel-safe: ambient `DXP4800_*` mutation races parallel
+/// test threads.
+pub(crate) fn read_bridge_dns_enabled(podman: &str, fixture: bool) -> Result<Option<bool>, String> {
     let out = std::process::Command::new(podman)
         .args([
             "network",
@@ -696,7 +701,7 @@ pub(crate) fn read_bridge_dns_enabled(podman: &str) -> Result<Option<bool>, Stri
         .output()
         .map_err(|e| format!("bridge network: cannot inspect dxp4800-net ({e})"))?;
     if !out.status.success() {
-        if allow_env() {
+        if fixture {
             return Ok(None);
         }
         return Err(format!(
@@ -712,7 +717,7 @@ pub(crate) fn read_bridge_dns_enabled(podman: &str) -> Result<Option<bool>, Stri
         "true" => Ok(Some(true)),
         "false" => Ok(Some(false)),
         other => {
-            if allow_env() {
+            if fixture {
                 return Ok(None);
             }
             Err(format!(
@@ -802,7 +807,9 @@ pub(crate) fn migrate_bridge_network_for_dns(
                 .collect::<String>()
         )));
     }
-    match read_bridge_dns_enabled(podman)? {
+    // Post-recreate verification is always strict: a stubbed answer
+    // here would mask a failed migration.
+    match read_bridge_dns_enabled(podman, false)? {
         Some(false) => {}
         other => {
             return Err(fail_restore(format!(
@@ -927,13 +934,18 @@ mod tests {
     }
 
     fn net_root(tag: &str) -> PathBuf {
+        // Atomic counter: parallel threads on coarse VM clocks can
+        // observe identical timestamps, and sharing a scratch dir then
+        // races file writes against exec (ETXTBSY).
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
-            "dxp4800-lifecycle-dns-{tag}-{}-{}",
+            "dxp4800-lifecycle-dns-{tag}-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -942,23 +954,36 @@ mod tests {
 
     #[test]
     fn bridge_dns_readback_parses_live_flag() {
-        // Production-path asserts need the fixture override absent.
-        let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
-        unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") };
+        // Parallel-safe: the mode is an explicit parameter, so this
+        // test never touches ambient DXP4800_* env (which races other
+        // test threads).
         let root = net_root("read");
         let pod_true = stub_bin(&root, "pod-true", "echo true");
-        assert_eq!(read_bridge_dns_enabled(&pod_true).unwrap(), Some(true));
+        assert_eq!(
+            read_bridge_dns_enabled(&pod_true, false).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            read_bridge_dns_enabled(&pod_true, true).unwrap(),
+            Some(true)
+        );
         let pod_false = stub_bin(&root, "pod-false", "echo false");
-        assert_eq!(read_bridge_dns_enabled(&pod_false).unwrap(), Some(false));
+        assert_eq!(
+            read_bridge_dns_enabled(&pod_false, false).unwrap(),
+            Some(false)
+        );
         // Failure to inspect is loud in production (no silent bridge).
         let pod_fail = stub_bin(&root, "pod-fail", "echo boom >&2\nexit 1");
-        let err = read_bridge_dns_enabled(&pod_fail)
+        let err = read_bridge_dns_enabled(&pod_fail, false)
             .expect_err("failed inspect must fail loud outside fixtures");
         assert!(err.contains("refusing bridge app startup"), "{err}");
-        match saved_allow {
-            Some(v) => unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) },
-            None => unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") },
-        }
+        // ...but skipped in fixture mode, where podman is a stub.
+        assert_eq!(read_bridge_dns_enabled(&pod_fail, true).unwrap(), None);
+        let pod_garbage = stub_bin(&root, "pod-garbage", "echo dxp4800br0");
+        assert_eq!(read_bridge_dns_enabled(&pod_garbage, true).unwrap(), None);
+        let err = read_bridge_dns_enabled(&pod_garbage, false)
+            .expect_err("unparseable flag must fail loud outside fixtures");
+        assert!(err.contains("cannot parse DNSEnabled"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -985,7 +1010,7 @@ mod tests {
             ),
         );
         let mut receipt = serde_json::Map::new();
-        let old_units = vec!["dxp4800-app-lego-aaaa1111.service".to_string()];
+        let old_units = vec!["dxp4800-app-dnsapp-aaaa1111.service".to_string()];
         migrate_bridge_network_for_dns(&podman, &systemctl, &old_units, &mut receipt)
             .expect("migration must succeed");
         let mig = receipt
@@ -1001,11 +1026,11 @@ mod tests {
         );
         assert_eq!(
             mig.pointer("/stopped_units"),
-            Some(&serde_json::json!(["dxp4800-app-lego-aaaa1111.service"]))
+            Some(&serde_json::json!(["dxp4800-app-dnsapp-aaaa1111.service"]))
         );
         let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
         assert!(
-            sys_calls.contains("stop dxp4800-app-lego-aaaa1111.service"),
+            sys_calls.contains("stop dxp4800-app-dnsapp-aaaa1111.service"),
             "{sys_calls}"
         );
         assert!(
@@ -1014,7 +1039,7 @@ mod tests {
         );
         // No restart of the old app: the new generation starts it.
         assert!(
-            !sys_calls.contains("start dxp4800-app-lego-"),
+            !sys_calls.contains("start dxp4800-app-dnsapp-"),
             "{sys_calls}"
         );
         assert_eq!(std::fs::read_to_string(&flag).unwrap().trim(), "false");
@@ -1041,7 +1066,7 @@ mod tests {
             ),
         );
         let mut receipt = serde_json::Map::new();
-        let old_units = vec!["dxp4800-app-lego-aaaa1111.service".to_string()];
+        let old_units = vec!["dxp4800-app-dnsapp-aaaa1111.service".to_string()];
         let err = migrate_bridge_network_for_dns(&podman, &systemctl, &old_units, &mut receipt)
             .expect_err("failed removal must degrade loud");
         assert!(
@@ -1051,11 +1076,11 @@ mod tests {
         assert!(!receipt.contains_key("bridge_dns_migration"));
         let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
         assert!(
-            sys_calls.contains("stop dxp4800-app-lego-aaaa1111.service"),
+            sys_calls.contains("stop dxp4800-app-dnsapp-aaaa1111.service"),
             "{sys_calls}"
         );
         assert!(
-            sys_calls.contains("start dxp4800-app-lego-aaaa1111.service"),
+            sys_calls.contains("start dxp4800-app-dnsapp-aaaa1111.service"),
             "{sys_calls}"
         );
         // A stop failure aborts before touching the network.
@@ -1064,7 +1089,7 @@ mod tests {
             &root,
             "systemctl-fail",
             &format!(
-                "echo \"systemctl $*\" >> \"{l}\"\nif [[ \"$2\" == dxp4800-app-lego-aaaa1111.service ]]; then exit 1; fi\nexit 0",
+                "echo \"systemctl $*\" >> \"{l}\"\nif [[ \"$2\" == dxp4800-app-dnsapp-aaaa1111.service ]]; then exit 1; fi\nexit 0",
                 l = sys_log2.display()
             ),
         );

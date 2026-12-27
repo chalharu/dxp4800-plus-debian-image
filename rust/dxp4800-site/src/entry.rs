@@ -64,7 +64,7 @@ pub fn container_dns_servers(data: &Value) -> Vec<String> {
         };
         for server in list {
             let Some(s) = server.as_str() else { continue };
-            if s.is_empty() || crate::schema::parse_ip_addr(s).is_none() {
+            if parse_container_ip(s).is_none() {
                 continue;
             }
             if !out.iter().any(|x| x == s) {
@@ -78,6 +78,24 @@ pub fn container_dns_servers(data: &Value) -> Vec<String> {
 /// True when the resolved contract attaches the app to the shared bridge.
 pub fn contract_is_bridge(contract: &Value) -> bool {
     contract.pointer("/network/default").and_then(Value::as_str) == Some("bridge")
+}
+
+/// Plain IP literal check for container DNS values. This mirrors the
+/// schema rule (no zones, no leading-zero IPv4 octets) locally so this
+/// module does not depend on `schema` — `schema` already calls into
+/// `entry`, and the reverse edge would be a circular dependency.
+fn parse_container_ip(s: &str) -> Option<std::net::IpAddr> {
+    if s.is_empty() || s.contains('%') {
+        return None;
+    }
+    if s.contains('.') && !s.contains(':') {
+        for part in s.split('.') {
+            if part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        }
+    }
+    s.parse::<std::net::IpAddr>().ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

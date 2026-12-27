@@ -1066,8 +1066,13 @@ EOF
 # ---- network + converge env ----------------------------------------------
 "${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
 "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
+# NAS-38 A案: the harness models the declared definition byte-for-byte
+# (DisableDNS=true, same as quadlets/dxp4800-net.network). A legacy
+# dns_enabled network here would trip the converge migration, whose
+# recreate step runs through the quadlet network unit this harness
+# stubs out — so the legacy shape cannot converge in this harness.
 "${REAL_PODMAN}" network create --subnet 10.89.0.0/16 --gateway 10.89.0.1 \
-    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
+    --disable-dns --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
 # Diagnose the live backend (netavark creates the bridge device lazily on
 # first container attach and may ignore the docker-compat bridge-name opt).
 # This must stay diagnostic-only: the real acceptance is the converge

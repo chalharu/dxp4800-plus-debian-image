@@ -2751,15 +2751,16 @@ mod tests {
             "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n",
         )
         .unwrap();
-        let old_quad = "ContainerName=dxp4800-app-lego-oldinst\nNetwork=dxp4800-net:ip=10.89.9.9\n";
+        let old_quad =
+            "ContainerName=dxp4800-app-dnsapp-oldinst\nNetwork=dxp4800-net:ip=10.89.9.9\n";
         std::fs::write(
-            old_gen.join("quadlets/dxp4800-app-lego-oldinst.container"),
+            old_gen.join("quadlets/dxp4800-app-dnsapp-oldinst.container"),
             old_quad,
         )
         .unwrap();
         let old_spec = serde_json::json!({
-            "lego": {
-                "app": "lego", "switch": "none", "vip": "10.89.0.50",
+            "dnsapp": {
+                "app": "dnsapp", "switch": "none", "vip": "10.89.0.50",
                 "container_ip": "10.89.9.9", "ports": [],
                 "probe": Value::Null, "drain": Value::Null,
                 "instance_id": "oldinst", "host_network": false,
@@ -2773,7 +2774,7 @@ mod tests {
         std::fs::write(
             old_gen.join("apps-manifest.json"),
             dxp4800_core::json_sorted_string(&serde_json::json!({
-                "lego": ["quadlets/dxp4800-app-lego-oldinst.container"],
+                "dnsapp": ["quadlets/dxp4800-app-dnsapp-oldinst.container"],
             })),
         )
         .unwrap();
@@ -2791,15 +2792,18 @@ mod tests {
             "apps-manifest.json".to_string(),
             (
                 dxp4800_core::json_sorted_string(&serde_json::json!({
-                    "lego": ["quadlets/dxp4800-app-lego-newinst.container"],
+                    "dnsapp": ["quadlets/dxp4800-app-dnsapp-newinst.container"],
                 }))
                 .into_bytes(),
                 0o644,
             ),
         );
         files.insert(
-            "quadlets/dxp4800-app-lego-newinst.container".to_string(),
-            (b"ContainerName=dxp4800-app-lego-newinst\n".to_vec(), 0o644),
+            "quadlets/dxp4800-app-dnsapp-newinst.container".to_string(),
+            (
+                b"ContainerName=dxp4800-app-dnsapp-newinst\n".to_vec(),
+                0o644,
+            ),
         );
         files.insert("entry/plan.json".to_string(), (b"{}".to_vec(), 0o644));
         let data = serde_json::json!({
@@ -2808,7 +2812,7 @@ mod tests {
             }}},
         });
         let mut preserve: BTreeSet<String> = BTreeSet::new();
-        preserve.insert("lego".to_string());
+        preserve.insert("dnsapp".to_string());
         preserve_failed_app_artifacts(&paths, &preserve, &BTreeSet::new(), &mut files, &data)
             .expect("preserve must succeed");
         let (net, _) = files
@@ -2827,7 +2831,7 @@ mod tests {
         // The preserved app's old entry spec still merges back.
         let plan: Value = serde_json::from_slice(&files["entry/plan.json"].0).unwrap();
         assert!(
-            plan.get("lego").is_some(),
+            plan.get("dnsapp").is_some(),
             "old entry spec must be preserved"
         );
         let _ = std::fs::remove_dir_all(&root);
