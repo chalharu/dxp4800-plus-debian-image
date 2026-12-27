@@ -411,6 +411,47 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
             }
         }
     }
+    // Required credentials must have a container delivery path: either an
+    // EnvironmentFile (systemd injects the 0600 host file as env vars) or
+    // a volume bind-mounting the rendered secrets file (for consumers
+    // that read the file directly, e.g. dashed names that cannot ride
+    // EnvironmentFile). Without either, the container would start with no
+    // credentials and die at runtime — fail loud here at contract load
+    // instead (a gateway app once shipped a secrets block with neither).
+    // Plugin models are exempt (the queue core owns channel delivery).
+    if map.get("model").and_then(Value::as_str) != Some("plugin")
+        && let Some(sec) = map.get("secrets").and_then(Value::as_object)
+    {
+        let needs_delivery = sec.get("required") == Some(&Value::Bool(true))
+            || sec.get("require_keys") == Some(&Value::Bool(true))
+            || sec
+                .get("keys")
+                .and_then(Value::as_array)
+                .is_some_and(|l| !l.is_empty());
+        if needs_delivery {
+            let file = sec.get("file").and_then(Value::as_str).unwrap_or("");
+            let want = format!("/run/dxp4800/secrets/{file}");
+            let via_env = !file.is_empty()
+                && map
+                    .get("environment_file")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p == want);
+            let via_volume = !file.is_empty()
+                && map
+                    .get("volumes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vols| {
+                        vols.iter()
+                            .filter_map(Value::as_str)
+                            .any(|v| v.contains(&want))
+                    });
+            if !via_env && !via_volume {
+                return Err(format!(
+                    "app {app:?}: contract declares secrets {file:?} but no container delivery (neither environment_file nor a {want} volume); the container would start without credentials"
+                ));
+            }
+        }
+    }
     // Entry drain declaration schema (defaults are applied by resolver).
     if let Some(d) = decl.pointer("/entry/drain") {
         let obj = d
@@ -987,5 +1028,62 @@ mod tests {
         assert!(err.contains("control"), "{err}");
         let err = validate_param_value("demo", &entry, &json!("good\u{1b}value")).unwrap();
         assert!(err.contains("control"), "{err}");
+    }
+
+    #[test]
+    fn required_secrets_without_delivery_are_rejected() {
+        // NAS-38: a service declaring required secrets but neither an
+        // EnvironmentFile nor a secrets volume must fail loud at contract
+        // load, not as a container crash at runtime.
+        let decl = minimal_decl(json!({
+            "secrets": {
+                "file": "demo.env",
+                "uid": 1000,
+                "keys": ["DEMO_TOKEN"],
+                "require_keys": true,
+                "required": true
+            }
+        }));
+        let err = validate_contract_decl("demo", &decl).unwrap_err();
+        assert!(err.contains("no container delivery"), "{err}");
+    }
+
+    #[test]
+    fn required_secrets_with_environment_file_pass() {
+        let decl = minimal_decl(json!({
+            "secrets": {
+                "file": "demo.env",
+                "uid": 1000,
+                "keys": ["DEMO_TOKEN"],
+                "require_keys": true,
+                "required": true
+            },
+            "environment_file": "/run/dxp4800/secrets/demo.env"
+        }));
+        validate_contract_decl("demo", &decl).unwrap();
+    }
+
+    #[test]
+    fn required_secrets_with_volume_pass() {
+        let decl = minimal_decl(json!({
+            "secrets": {
+                "file": "demo.env",
+                "uid": 1000,
+                "keys": ["DEMO_TOKEN"],
+                "require_keys": true,
+                "required": true
+            },
+            "volumes": ["/run/dxp4800/secrets/demo.env:/run/secrets/demo.env:ro"]
+        }));
+        validate_contract_decl("demo", &decl).unwrap();
+    }
+
+    #[test]
+    fn secrets_without_keys_need_no_delivery() {
+        // Keyless secrets blocks (e.g. unfiltered envelopes) stay exempt.
+        let decl = minimal_decl(json!({
+            "secrets": {"file": "demo.env"}
+        }));
+        validate_contract_decl("demo", &decl).unwrap();
     }
 }

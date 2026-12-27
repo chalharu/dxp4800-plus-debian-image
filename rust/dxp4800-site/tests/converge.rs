@@ -4846,6 +4846,142 @@ fn long_running_app_renders_quadlet() {
 }
 
 #[test]
+fn versitygw_renders_environment_file_without_secrets_volume() {
+    // NAS-38: the gateway consumes its root credential through
+    // EnvironmentFile only (the wrapper reads env vars, never a mounted
+    // file), so the quadlet must carry
+    // `EnvironmentFile=/run/dxp4800/secrets/versitygw.env` and no
+    // `/run/dxp4800/secrets` volume. Pure render assert: deterministic on
+    // any uid, no fixture needed.
+    let app = json!({
+        "name": "versitygw",
+        "image": format!("ghcr.io/chalharu/dxp4800-versitygw@sha256:{DIGEST_B}"),
+        "enabled": true,
+        "secrets_ref": "secrets/versitygw.sops.yaml",
+    });
+    let quad = dxp4800_site::generate::render_app_quadlet(&app).unwrap();
+    assert!(
+        quad.contains("EnvironmentFile=/run/dxp4800/secrets/versitygw.env"),
+        "EnvironmentFile missing in:\\n{quad}"
+    );
+    assert!(
+        !quad.contains("/run/dxp4800/secrets/versitygw.env:"),
+        "secrets volume must be gone (env-only delivery):\\n{quad}"
+    );
+}
+
+#[test]
+fn versitygw_secrets_stage_loud_without_bundle() {
+    // NAS-38 staging: a newly enabled versitygw generation must stage
+    // secrets/versitygw.env with both required keys (owner/mode-correct
+    // for the pre-switch candidate). Without the lego bundle on the host,
+    // converge must then fail LOUD at the versitygw-le cert monitor —
+    // never a silent success the entrypoint would crash on (the missing
+    // bundle keeps the gateway stopped by design).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    // The default sops stub emits no gateway keys; append the two required
+    // keys to the full stub dotenv (notify keys included) the way the
+    // samba cells extend the stub.
+    std::fs::write(
+        fx.bin.join("sops"),
+        format!(
+            "#!/usr/bin/env bash\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}ROOT_ACCESS_KEY_ID=root-user-9\nROOT_SECRET_ACCESS_KEY=root-pass-9\nDOTENV_EOF\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "versitygw",
+        "image": format!("ghcr.io/chalharu/dxp4800-versitygw@sha256:{DIGEST_B}"),
+        "enabled": true,
+        "secrets_ref": "secrets/versitygw.sops.yaml",
+    }));
+    std::fs::write(fx.user.join("secrets/versitygw.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    let combined = format!("{stdout}{stderr}");
+    if euid_root {
+        // The staged generation exists whether or not the host carries the
+        // lego bundle: on a host with the bundle converge succeeds and
+        // `current` flips; without it converge fails loud at the cert
+        // monitor and the candidate generation is kept unflipped. Either
+        // way the secret must be staged correctly — and a failure must
+        // name the missing bundle, never pass silent.
+        let gen_name: String = match std::fs::read_link(fx.system.join("current")) {
+            Ok(p) => p.file_name().unwrap().to_string_lossy().into_owned(),
+            Err(_) => std::fs::read_dir(&fx.system)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|n| fx.system.join(n).join("secrets/versitygw.env").is_file())
+                .expect("failed converge must keep the staged candidate generation"),
+        };
+        let secret = fx.system.join(&gen_name).join("secrets/versitygw.env");
+        let body = std::fs::read_to_string(&secret).unwrap();
+        assert!(
+            body.contains("ROOT_ACCESS_KEY_ID=") && body.contains("ROOT_SECRET_ACCESS_KEY="),
+            "staged secret must carry both required keys: {body:?}"
+        );
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(&secret).unwrap();
+        assert_eq!(
+            m.uid(),
+            1732,
+            "real versitygw secret owner is the service uid"
+        );
+        assert_eq!(
+            m.mode() & 0o777,
+            0o600,
+            "real versitygw secret mode stays 0600"
+        );
+        if code != 0 {
+            assert!(
+                combined.contains("cert monitor") && combined.contains("versitygw-le"),
+                "missing-bundle failure must name the cert monitor loud: {combined}"
+            );
+        }
+    } else {
+        assert_ne!(
+            code, 0,
+            "non-root staging without chown privilege must fail loud, never stage a wrong-owned secret: {combined}"
+        );
+        assert!(
+            combined.contains("chown") && combined.contains("1732"),
+            "refusal must name the failed chown and the wanted uid: {combined}"
+        );
+    }
+}
+
+#[test]
+fn versitygw_without_secrets_fails_closed() {
+    // No root credential, no gateway: enabling versitygw without a
+    // secrets_ref must fail loud naming secrets/versitygw.env, never a
+    // silent success the entrypoint would crash on.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "versitygw",
+        "image": format!("ghcr.io/chalharu/dxp4800-versitygw@sha256:{DIGEST_B}"),
+        "enabled": true,
+    }));
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "versitygw without secrets must fail");
+    assert!(
+        stderr.contains("secrets/versitygw.env"),
+        "want the missing-material error: {stderr}"
+    );
+}
+
+#[test]
 fn fast_path_probes_instance_suffixed_service_unit() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();

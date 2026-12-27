@@ -3429,7 +3429,8 @@ else
 fi
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'CLOUDFLARE_PROPAGATION_TIMEOUT", "300"' "Cloudflare ANS propagation window defaults to 300s (exec CI unaffected)"
 # VersityGW distroless contract (mirrors the lego half above).
-check_grep tools/tool-images/dxp4800-versitygw.app.yaml 'version: 1\.12\.0-p1' "versitygw pins the upstream release (1.12.0) with the p1 static-entrypoint patch"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml 'version: 1\.12\.0-p2' "versitygw pins the upstream release (1.12.0) with the p2 EnvironmentFile patch"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml 'environment_file: /run/dxp4800/secrets/versitygw.env' "versitygw delivers the root credential via EnvironmentFile (no secrets volume)"
 check_grep tools/tool-images/dxp4800-versitygw.app.yaml 'base_pin: base-distroless\.pin' "versitygw tracks the distroless base pin (no forky, no shadow)"
 check_grep tools/tool-images/dxp4800-versitygw.Containerfile 'gcr\.io/distroless/static-debian13@sha256:' "versitygw final stage is the pinned distroless base"
 check_grep tools/tool-images/dxp4800-versitygw.Containerfile '^USER 1732$' "versitygw final stage runs as numeric uid 1732"
