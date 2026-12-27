@@ -5,7 +5,7 @@ set -euo pipefail
 CONF_DIR="${DXP4800_DISCOVERY_DIR:-/run/dxp4800/advertise}"
 APPLIED="${DXP4800_DISCOVERY_APPLIED:-/run/dxp4800/discovery-applied}"
 if [[ "${1:-}" == "--smoke" ]]; then
-    echo "SMOKE-OK discovery 0.1.0-p0"
+    echo "SMOKE-OK discovery 0.1.0-p1"
     exit 0
 fi
 command -v avahi-daemon >/dev/null 2>&1 || { echo "error: avahi-daemon missing" >&2; exit 1; }

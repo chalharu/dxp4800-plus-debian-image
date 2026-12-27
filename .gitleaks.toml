@@ -9,8 +9,11 @@
 useDefault = true
 
 [allowlist]
-description = "dummy placeholders used by *.example templates (exact values only)"
-paths = ['''config/.*\.example$''']
+description = "dummy placeholders in *.example templates (exact values only) plus throwaway EC keys for the distroless wrapper parser unit tests (self-generated fixtures, never deployed, no cert chains to anything trusted)"
+paths = [
+  '''config/.*\.example$''',
+  '''tools/tool-images/wrappers/testdata/(p256-sec1|p384-sec1|p384-pkcs8)\.pem$''',
+]
 regexes = [
   '''placeholder@example\.invalid''',
   '''AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMtaXMtYS1kdW1teS1rZXktZG8tbm90LXVzZS1pdA==''',

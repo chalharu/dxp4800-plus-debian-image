@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Throwaway SigV4 client for the versitygw --smoke S3 round-trip.
+"""Throwaway SigV4 client for the versitygw smoke S3 round-trip.
 
-Standard library only (hmac/hashlib/urllib/ssl): proves the gateway
-serves real S3 over the presented TLS identity — PUT/GET byte match,
-LIST visibility, DELETE removal, and AWS-shaped errors for a missing
-key and a missing bucket. Any failure exits nonzero with the failing
-step named; secrets never appear in output (only their presence and
-the request/response shapes are reported).
+Runs on the CI host (build-tool-images.sh drives it against the serving
+container): the distroless image carries no python. Standard library
+only (hmac/hashlib/urllib/ssl): proves the gateway serves real S3 over
+the presented TLS identity — PUT/GET byte match, LIST visibility,
+DELETE removal, and AWS-shaped errors for a missing key and a missing
+bucket. Any failure exits nonzero with the failing step named; secrets
+never appear in output (only their presence and the request/response
+shapes are reported).
 """
 
 import argparse

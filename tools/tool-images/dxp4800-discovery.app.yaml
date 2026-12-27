@@ -1,7 +1,7 @@
 contract_schema: 1
 app: discovery
-version: 0.1.0-p0
-image: ghcr.io/chalharu/dxp4800-discovery:0.1.0-p0
+version: 0.1.0-p1
+image: ghcr.io/chalharu/dxp4800-discovery:0.1.0-p1
 containerfile: dxp4800-discovery.Containerfile
 base_pin: base-forky.pin
 # Host-network discovery-only app: avahi (mDNS) + wsdd2 (WS-Discovery).

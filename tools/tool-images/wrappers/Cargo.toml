@@ -1,0 +1,21 @@
+[package]
+name = "dxp4800-wrappers"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+# No dependencies, ever: the image builder compiles this crate with no
+# registry access (--offline), and the linters address it as a Cargo
+# package. Each binary is one static entrypoint plus the shared
+# pure-std DER parser (cert.rs, module-only, no bin target of its own).
+
+[[bin]]
+name = "dxp4800-lego"
+path = "dxp4800-lego.rs"
+
+[[bin]]
+name = "dxp4800-versitygw"
+path = "dxp4800-versitygw.rs"
+
+[[bin]]
+name = "dxp4800-exec-dns"
+path = "dxp4800-exec-dns.rs"
