@@ -1479,17 +1479,21 @@ expected_base() {
 for job in ${JOBS}; do
     cf="${IMG_DIR}/dxp4800-${job}.Containerfile"
     [[ -f "${cf}" ]] || { echo "error: missing Containerfile: ${cf}" >&2; exit 1; }
-    final_from="$(grep -E '^FROM ' "${cf}" | tail -n 1)"
+    # Multi-stage files name their builder stages (FROM <pin> AS <name>):
+    # compare the image reference (field 2) only, never the whole line,
+    # or every named stage fails the comparison it is meant to pass.
+    final_from="$(grep -E '^FROM ' "${cf}" | tail -n 1 | awk '{print $2}')"
     want="$(expected_base "${job}")"
-    [[ "${final_from}" == "FROM ${want}" ]] \
+    [[ "${final_from}" == "${want}" ]] \
         || { echo "error: ${cf} final FROM does not match the ${job} base pin (${want})" >&2; exit 1; }
     while IFS= read -r from_line; do
-        [[ "${from_line}" == "FROM ${DEBIAN_IMAGE}" \
-            || "${from_line}" == "FROM ${DEBIAN_FORKY_IMAGE}" \
-            || "${from_line}" == "FROM ${DISTROLESS_STATIC_IMAGE}" ]] \
+        from_ref="$(awk '{print $2}' <<<"${from_line}")"
+        [[ "${from_ref}" == "${DEBIAN_IMAGE}" \
+            || "${from_ref}" == "${DEBIAN_FORKY_IMAGE}" \
+            || "${from_ref}" == "${DISTROLESS_STATIC_IMAGE}" ]] \
             || { echo "error: ${cf} has a FROM outside the pinned bases: ${from_line}" >&2; exit 1; }
     done < <(grep -E '^FROM ' "${cf}")
-    echo "base pin OK: ${job} (final ${final_from#FROM })"
+    echo "base pin OK: ${job} (final ${final_from})"
 done
 
 mkdir -p "${OUTPUT_DIR}"

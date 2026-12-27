@@ -3118,6 +3118,18 @@ else
 fi
 rm -rf "${_negdir2}"
 unset _negdir2 _negwant2 _negfrom2
+# The build-time pin assert must compare the FROM image reference, not
+# the whole line: multi-stage files name their builders
+# (FROM <pin> AS <name>) and a whole-line comparison fails every named
+# stage it is meant to pass (caught live: all six multi-stage legs
+# failed the assert in seconds). Fixed-string presence check (an ERE
+# cannot spell the literal $2); the app-images legs are the behavioral
+# proof on every build.
+if grep -qF "awk '{print \$2}'" tools/build-tool-images.sh; then
+    ok "build-time pin assert compares the FROM reference (named AS stages pass)"
+else
+    bad "build-time pin assert regressed to whole-line FROM matching (named AS stages fail)"
+fi
 if grep -qE '^ENTRYPOINT \["smartctl"\]' tools/tool-images/dxp4800-smart.Containerfile \
     && grep -qE '^ENTRYPOINT \["borg"\]' tools/tool-images/dxp4800-borg.Containerfile; then
     ok "smart/borg keep their entrypoints (smoke contract)"
