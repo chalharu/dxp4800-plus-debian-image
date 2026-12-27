@@ -1,0 +1,8 @@
+# Scoped policy for the dependency-free dxp4800-wrappers crate. The
+# shared linter-service resolves deny.toml by walking up from the
+# manifest (rust/ has its own for the workspace); with no file in
+# scope the default config rejects the declared license. Zero
+# dependencies, so only the license declaration is checked:
+# Apache-2.0, matching the workspace crates.
+[licenses]
+allow = ["Apache-2.0"]
