@@ -15,8 +15,9 @@
 # Network note: pod containers share one netns, so pod-localhost
 # (127.0.0.1) reaches every service from inside the pod — but NOT
 # from the host. All HTTP readiness/API calls therefore go through
-# the e2e-tools sidecar (lego image, known to carry curl) via
-# `podman exec`, never from the host.
+# the e2e-tools sidecar (discovery image: forky shell + curl; the
+# lego image is distroless now and carries neither) via `podman exec`,
+# never from the host.
 #
 # Test-only surface (never reachable from site.yaml — generate renders
 # Environment= lines only from declared params; the preflight asserts
@@ -219,6 +220,11 @@ log "building localhost/dxp4800-{lego,ldap,heimdal,samba}:1"
 "${BUILDER}" build --format docker -t localhost/dxp4800-samba:1 \
     -f "${IMG_DIR}/dxp4800-samba.Containerfile" "${IMG_DIR}" >/dev/null \
     || die "samba image build failed"
+# The e2e-tools curl sidecar (sleep + curl; the distroless lego image
+# no longer provides either).
+"${BUILDER}" build --format docker -t localhost/dxp4800-discovery:1 \
+    -f "${IMG_DIR}/dxp4800-discovery.Containerfile" "${IMG_DIR}" >/dev/null \
+    || die "discovery image build failed"
 # Declaration linkage: the built image proves the pinned version.
 LEGO_VER="$("${BUILDER}" run --rm --entrypoint lego localhost/dxp4800-lego:1 --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 DECL_VER="$(grep -E '^version: ' "${DECL}" | head -n 1 | sed 's/^version: //; s/-p[0-9]*$//')"
@@ -249,10 +255,11 @@ POD="$("${BUILDER}" pod create \
     || die "pod create failed (${POD})"
 log "pod created: ${POD} (no published ports: isolated)"
 # In-pod curl sidecar: the host cannot reach pod-localhost, so every
-# HTTP readiness/API call goes through this container (lego image is
-# known to carry curl). Started before any service.
+# HTTP readiness/API call goes through this container (discovery image
+# carries curl + sleep; the lego image is distroless and carries
+# neither). Started before any service.
 "${BUILDER}" run -d --pod "${POD}" --name "e2e-tools" --entrypoint sleep \
-    localhost/dxp4800-lego:1 infinity >/dev/null \
+    localhost/dxp4800-discovery:1 infinity >/dev/null \
     || die "tools sidecar failed to start"
 pod_exec true || die "tools sidecar not exec-able"
 log "tools sidecar up (in-pod curl)"

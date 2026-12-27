@@ -36,6 +36,18 @@
 #   smbd exits 1 when started as a non-root uid even with
 #   SETUID/SETGID (measured); the DS-0002 waiver is path-scoped to this
 #   file in .trivyignore.yaml.
+# Shadow is KEPT here (not multi-staged away): the samba package
+# itself Depends on passwd, and the entrypoint reconciles Unix
+# accounts from the LDAP ledger at runtime (groupadd/useradd/usermod/
+# userdel in ensure_unix_accounts_from_ldap, measured against the
+# standalone configuration — not build-time only). Removing the
+# binaries would break share-user provisioning, so the waiver path is
+# a version pin instead: passwd 1:4.20.5-1 carries the DSA-6714-1 fix
+# (CVE-2026-150246), installable on this base with no other upgrades
+# (all of its dependencies are satisfied by the pinned base layer).
+# The trivy scan proves the waiver removal; if the archive supersedes
+# this pin the build fails loud and the pin is reviewed, exactly like
+# the samba suite pin above it.
 FROM docker.io/library/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d5238d01301ff307429a3f0ca9f3fbd0015c
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
@@ -53,7 +65,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         acl \
         attr \
         ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+        passwd=1:4.20.5-1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && test "$(dpkg-query -W -f='${Version}' passwd)" = "1:4.20.5-1"
 COPY dxp4800-samba.sh /usr/local/sbin/dxp4800-samba
 RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
     && mkdir -p /var/lib/samba /etc/samba/keytab \

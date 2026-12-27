@@ -1,0 +1,20 @@
+# Distroless base-image pin for lego / versitygw (WAN-facing attack surface).
+#
+# The two upstream binaries are statically linked (Go, no libc), and their
+# entrypoints are reimplemented as static Rust binaries (pure std, no
+# shell/openssl/python/curl/procps), so the runtime needs nothing but the
+# two binaries plus the CA bundle. gcr.io/distroless/static-debian13
+# carries exactly that: /etc/ssl/certs/ca-certificates.crt, /tmp (1777),
+# tzdata, and no shell, package manager, or crypto CLI.
+#
+# Why static-debian13 (and not base/cc): the wrappers exec the upstream
+# binaries directly (no dynamic loader needed), and every TLS/X.509
+# read-back the old shell entrypoints did via openssl(1) is reimplemented
+# in the wrapper (pure-DER parser in wrappers/cert.rs). A glibc-carrying
+# distroless would widen the layer without any runtime consumer.
+#
+# CA freshness follows this pin: rotating the digest refreshes the
+# bundle. Renovate tracks this file together with the Containerfile FROM
+# lines (see renovate.json): the build asserts FROM == pin, so both must
+# update in one PR. Do not bump one without the other.
+DISTROLESS_STATIC_IMAGE=gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a

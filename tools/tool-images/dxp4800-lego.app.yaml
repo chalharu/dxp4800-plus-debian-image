@@ -50,10 +50,12 @@
 # app receives it.
 contract_schema: 1
 app: lego
-version: 5.10.3-p1
-image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p1
+version: 5.10.3-p2
+image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p2
 containerfile: dxp4800-lego.Containerfile
-base_pin: base-forky.pin
+# Distroless runtime (no shell, no shadow): the base pin tracks the
+# distroless static image (CA bundle source), not Debian forky.
+base_pin: base-distroless.pin
 # Service: the entrypoint issues missing certificates at start, then
 # sleeps 24h and renews (ARI + 2/3). No listener: DNS-01 needs only
 # outbound HTTPS, so no ports are bound.
@@ -139,16 +141,9 @@ privileges:
     reason: per-app cert/key/chain published there; consumers mount the same path read-only
   - grant: the Cloudflare token env file (read-only)
     reason: least-privilege DNS-01 credential, mounted only into this container
-scan_waivers:
-  # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246
-  # (DSA-6714-1) is a shadow-utils LPE needing AccountsService plus a local
-  # attacker steering a privileged account-tool call plus a symlink race.
-  # This image runs no AccountsService, has no local users, and its
-  # privileged account-tool calls (if any) consume operator secrets only.
-  # REMOVE when forky carries shadow >= 1:4.20.5 (new forky pin still
-  # 1:4.20.4-1, verified in the base layer 2026-12-27; fix in sid only).
-  - rule: CVE-2026-150246
-    reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+# No CVE-2026-150246 waiver: the distroless runtime carries no shadow
+# (no passwd/login binaries, no dpkg database at all) and no shell.
+scan_waivers: []
 secrets:
   file: lego.env
   uid: 1736

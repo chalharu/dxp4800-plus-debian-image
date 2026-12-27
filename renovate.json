@@ -32,13 +32,23 @@
 			],
 			"depNameTemplate": "debian",
 			"datasourceTemplate": "docker"
+		},
+		{
+			"customType": "regex",
+			"description": "Track base-distroless.pin digests with the Containerfile FROM lines (lego/versitygw). The distroless channel (static-debian13) tracks the bundled CA set.",
+			"managerFilePatterns": ["/(^|/)tools\\/tool-images\\/base-distroless\\.pin$/"],
+			"matchStrings": [
+				"gcr\\.io/distroless/static-(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+			],
+			"depNameTemplate": "distroless/static",
+			"datasourceTemplate": "docker"
 		}
 	],
 	"packageRules": [
 		{
-			"description": "Bundle Debian base digest updates (FROM plus base.pin/base-forky.pin) into one PR.",
+			"description": "Bundle Debian and distroless base digest updates (FROM plus base.pin/base-forky.pin/base-distroless.pin) into one PR.",
 			"matchDatasources": ["docker"],
-			"matchPackageNames": ["debian", "library/debian"],
+			"matchPackageNames": ["debian", "library/debian", "distroless/static", "*/distroless/static-debian13"],
 			"groupName": "debian base images"
 		}
 	]

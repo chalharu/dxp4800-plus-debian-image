@@ -1025,6 +1025,227 @@ smoke_lego() {
     echo "smoke OK: ${lego_img}"
 }
 
+# smoke_distroless_shell_absence <job> <img>: the distroless runtime
+# must carry no shell (the old entrypoints were shell scripts; the new
+# ones are static binaries). A /bin/sh exec must fail loud — if it ever
+# succeeds, the attack surface is back.
+smoke_distroless_shell_absence() {
+    local job="$1" img="$2" out="" rc=0
+    out="$("${BUILDER}" run --rm --entrypoint /bin/sh "${img}" -c 'echo SHELL-PRESENT' 2>&1)" || rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
+        echo "error: ${job} runs /bin/sh (distroless must carry no shell; output above)" >&2
+        printf '%s\n' "${out}" >&2
+        return 1
+    fi
+    echo "shell absence OK: ${job} (/bin/sh refuses to execute)"
+}
+
+# smoke_versitygw_hostside <vgw-img>: the serving half of the
+# versitygw proof. The image --smoke covers the offline half (version
+# pin + bundle SAN/expiry/key-match asserts + missing-bundle refusal +
+# chain assembly); this function covers the serving half from the host
+# (the container has no shell/openssl/python anymore):
+#   1. offline --smoke on the image with a staged throwaway bundle,
+#   2. serve the same bundle on a loopback high port (production serve
+#      path, same env contract as :443),
+#   3. hostname-verified TLS handshake, plaintext refusal, full S3
+#      round-trip (PUT/GET/LIST/DELETE + NoSuchKey/NoSuchBucket) via
+#      the stdlib SigV4 client, IAM persistence read-back,
+#   4. the loud-failure negatives on the serve path: missing bundle,
+#      SAN mismatch, expired leaf, key mismatch (never a plaintext
+#      fallback, never an old bundle).
+smoke_versitygw_hostside() {
+    local img="$1" out="" rc=0
+    local work
+    work="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${work}'" RETURN
+    mkdir -p "${work}/tls" "${work}/data" "${work}/state"
+    # The gateway runs as uid 1732 (an unmapped host uid under rootless
+    # runtimes), so the throwaway mounts stay world-writable; the trap
+    # removes the whole tree, and no real secret ever lands here (the
+    # root credential travels via env only).
+    chmod 777 "${work}/tls" "${work}/data" "${work}/state"
+    local s_fqdn="smoke-s3.smoke.test" sport="18443"
+    # Throwaway CA + server cert (P-384 like production, SAN = smoke
+    # name). The CA carries basicConstraints/keyUsage: modern TLS stacks
+    # (Python 3.14) refuse to verify against an extension-less CA.
+    printf '[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign,digitalSignature\n' \
+        >"${work}/tls/ca.cnf"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 \
+        -keyout "${work}/tls/ca-key.pem" -out "${work}/tls/ca-req.pem" -nodes \
+        -subj "/CN=smoke-ca" 2>/dev/null \
+        || { echo "error: smoke CA key generation failed" >&2; rm -rf "${work}"; trap - RETURN; return 1; }
+    openssl x509 -req -in "${work}/tls/ca-req.pem" \
+        -signkey "${work}/tls/ca-key.pem" \
+        -days 2 -extensions v3_ca -extfile "${work}/tls/ca.cnf" \
+        -out "${work}/tls/ca.pem" 2>/dev/null \
+        || { echo "error: smoke CA self-signing failed" >&2; rm -rf "${work}"; trap - RETURN; return 1; }
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 \
+        -keyout "${work}/tls/key.pem" -out "${work}/tls/req.pem" -nodes \
+        -subj "/CN=${s_fqdn}" 2>/dev/null \
+        || { echo "error: smoke server key generation failed" >&2; rm -rf "${work}"; trap - RETURN; return 1; }
+    # The serving proof runs host-side, so the smoke name never needs
+    # to resolve: the loopback IP rides as a second SAN and the S3
+    # client targets https://127.0.0.1 (hostname verification still
+    # checks the DNS name on the TLS handshake below).
+    printf '[v3_req]\nsubjectAltName=DNS:%s,IP:127.0.0.1\n' "${s_fqdn}" >"${work}/tls/san.cnf"
+    openssl x509 -req -in "${work}/tls/req.pem" \
+        -CA "${work}/tls/ca.pem" -CAkey "${work}/tls/ca-key.pem" -CAcreateserial \
+        -days 2 -extensions v3_req -extfile "${work}/tls/san.cnf" \
+        -out "${work}/tls/cert.pem" 2>/dev/null \
+        || { echo "error: smoke server certificate signing failed" >&2; rm -rf "${work}"; trap - RETURN; return 1; }
+    cp "${work}/tls/ca.pem" "${work}/tls/chain.pem"
+    # 1. Offline half in the image (version + bundle asserts).
+    out="$("${BUILDER}" run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        -v "${work}/tls:/tls-le/versitygw:ro" \
+        -v "${work}/state:/var/lib/versitygw" \
+        -e "s3_fqdn=${s_fqdn}" -e "region=us-east-1" \
+        -e DXP4800_VGW_SMOKE=1 \
+        "${img}" --smoke 2>&1)" || rc=$?
+    printf '%s\n' "${out}"
+    if [[ "${rc}" -ne 0 || "${out}" != *"SMOKE-OK"* ]]; then
+        echo "error: versitygw offline --smoke failed (rc=${rc}, output above)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "smoke OK: ${img} (offline version + bundle asserts)"
+    # 2. Serve the bundle on a loopback high port (production serve
+    # path; only the port differs from :443 production).
+    local secret
+    secret="$(openssl rand -hex 16)"
+    local gw_name="dxp4800-vgw-smoke-$$"
+    "${BUILDER}" run -d --name "${gw_name}" --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        -v "${work}/tls:/tls-le/versitygw:ro" \
+        -v "${work}/data:/data" \
+        -v "${work}/state:/var/lib/versitygw" \
+        -e "s3_fqdn=${s_fqdn}" -e "region=us-east-1" \
+        -e "DXP4800_VGW_PORT=${sport}" \
+        -e "ROOT_ACCESS_KEY_ID=smoke-root-access" \
+        -e "ROOT_SECRET_ACCESS_KEY=${secret}" \
+        -p "127.0.0.1:${sport}:${sport}" \
+        "${img}" >/dev/null \
+        || { echo "error: versitygw smoke server failed to start" >&2; rm -rf "${work}"; trap - RETURN; return 1; }
+    # shellcheck disable=SC2064
+    trap "'${BUILDER}' rm -f '${gw_name}' >/dev/null 2>&1; rm -rf '${work}'" RETURN
+    local i=0
+    while ! timeout 2 openssl s_client -connect "127.0.0.1:${sport}" \
+            -servername "${s_fqdn}" -verify_hostname "${s_fqdn}" \
+            -CAfile "${work}/tls/ca.pem" </dev/null >/dev/null 2>&1; do
+        i=$((i + 1))
+        if (( i > 60 )); then
+            echo "error: smoke: gateway did not answer TLS in 60s" >&2
+            "${BUILDER}" logs "${gw_name}" 2>&1 | tail -n 20 >&2 || true
+            return 1
+        fi
+        sleep 1
+    done
+    echo "smoke: TLS handshake with hostname verification OK"
+    # 3a. No plaintext S3: the TLS socket answers plain HTTP with a 400
+    # TLS-only refusal ("Client sent an HTTP request to an HTTPS
+    # server"), never S3.
+    local plain=""
+    plain="$(curl -sS --max-time 5 "http://127.0.0.1:${sport}/" 2>&1 || true)"
+    if ! grep -q "HTTPS server" <<<"${plain}"; then
+        echo "error: smoke: plaintext did not get the TLS-only refusal" >&2
+        return 1
+    fi
+    if grep -q "<Code>" <<<"${plain}"; then
+        echo "error: smoke: plaintext HTTP answered S3 (must be TLS-only)" >&2
+        return 1
+    fi
+    echo "smoke: plaintext refused (TLS-only)"
+    # 3b. Full S3 round-trip with hostname-verified TLS (host python3,
+    # stdlib only — no dependency enters the image for this).
+    local py_out="" py_rc=0
+    py_out="$(python3 "${IMG_DIR}/dxp4800-versitygw-smoke.py" --endpoint "https://127.0.0.1:${sport}" \
+        --ca "${work}/tls/ca.pem" \
+        --access "smoke-root-access" --secret "${secret}" \
+        --region "us-east-1" 2>&1)" || py_rc=$?
+    secret=""
+    printf '%s\n' "${py_out}"
+    if [[ "${py_rc}" -ne 0 ]]; then
+        echo "error: smoke: S3 round-trip failed (rc=${py_rc})" >&2
+        return 1
+    fi
+    if ! grep -q "SMOKE-S3-OK" <<<"${py_out}"; then
+        echo "error: smoke: S3 round-trip did not report success" >&2
+        return 1
+    fi
+    # Host!=guest mount readback: the serve path received the IAM
+    # database in the state dir (persistence works).
+    if [[ -z "$(ls -A "${work}/state/iam" 2>/dev/null || true)" ]]; then
+        echo "error: smoke: IAM dir is empty (persistence broken?)" >&2
+        return 1
+    fi
+    echo "smoke: IAM persisted in state dir"
+    "${BUILDER}" rm -f "${gw_name}" >/dev/null 2>&1 || true
+    # shellcheck disable=SC2064
+    trap "rm -rf '${work}'" RETURN
+    # 4. Loud-failure negatives on the serve path (each must die loud,
+    # never serve plaintext or an old bundle).
+    neg_case() { # $1 = name, $2 = tls content dir, $3 = expected log needle
+        local name="$1" tdir="$2" needle="$3" nout="" nrc=0
+        nout="$("${BUILDER}" run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            -v "${tdir}:/tls-le/versitygw:ro" \
+            -v "${work}/data:/data" \
+            -v "${work}/state:/var/lib/versitygw" \
+            -e "s3_fqdn=${s_fqdn}" -e "region=us-east-1" \
+            -e "DXP4800_VGW_PORT=${sport}" \
+            -e "ROOT_ACCESS_KEY_ID=smoke-root-access" \
+            -e "ROOT_SECRET_ACCESS_KEY=smoke-secret-neg" \
+            "${img}" 2>&1)" || nrc=$?
+        if [[ "${nrc}" -eq 0 ]]; then
+            echo "error: smoke negative ${name} SUCCEEDED (must fail loud)" >&2
+            printf '%s\n' "${nout}" >&2
+            return 1
+        fi
+        if ! grep -qF "${needle}" <<<"${nout}"; then
+            echo "error: smoke negative ${name} lacked the loud diagnostic (${needle})" >&2
+            printf '%s\n' "${nout}" >&2
+            return 1
+        fi
+        echo "smoke: negative ${name} refused loud"
+    }
+    mkdir -p "${work}/empty"
+    neg_case "missing-bundle" "${work}/empty" "is missing (lego has not published versitygw yet?)" || return 1
+    # SAN mismatch: a valid bundle for another name.
+    mkdir -p "${work}/wrongname"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 \
+        -keyout "${work}/wrongname/key.pem" -out "${work}/wrongname/req.pem" -nodes \
+        -subj "/CN=wrong.smoke.test" 2>/dev/null || return 1
+    printf '[v3_req]\nsubjectAltName=DNS:wrong.smoke.test\n' >"${work}/wrongname/san.cnf"
+    openssl x509 -req -in "${work}/wrongname/req.pem" \
+        -CA "${work}/tls/ca.pem" -CAkey "${work}/tls/ca-key.pem" -CAcreateserial \
+        -days 2 -extensions v3_req -extfile "${work}/wrongname/san.cnf" \
+        -out "${work}/wrongname/cert.pem" 2>/dev/null || return 1
+    cp "${work}/tls/ca.pem" "${work}/wrongname/chain.pem"
+    neg_case "san-mismatch" "${work}/wrongname" "leaf lacks SAN" || return 1
+    # Expired leaf: zero-day validity is already past at first use.
+    mkdir -p "${work}/expired"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 \
+        -keyout "${work}/expired/key.pem" -out "${work}/expired/req.pem" -nodes \
+        -subj "/CN=${s_fqdn}" 2>/dev/null || return 1
+    openssl x509 -req -in "${work}/expired/req.pem" \
+        -CA "${work}/tls/ca.pem" -CAkey "${work}/tls/ca-key.pem" -CAcreateserial \
+        -days 0 -extensions v3_req -extfile "${work}/tls/san.cnf" \
+        -out "${work}/expired/cert.pem" 2>/dev/null || return 1
+    cp "${work}/tls/ca.pem" "${work}/expired/chain.pem"
+    neg_case "expired-leaf" "${work}/expired" "leaf is expired (renew first)" || return 1
+    # Key mismatch: the leaf's key replaced with another keypair's.
+    mkdir -p "${work}/mismatch"
+    cp "${work}/tls/cert.pem" "${work}/mismatch/cert.pem"
+    cp "${work}/wrongname/key.pem" "${work}/mismatch/key.pem"
+    cp "${work}/tls/ca.pem" "${work}/mismatch/chain.pem"
+    neg_case "key-mismatch" "${work}/mismatch" "key does not match the leaf" || return 1
+    echo "versitygw offline proof complete (version + TLS + S3 round-trip + negatives)"
+    printf 'SMOKE-OK versitygw %s\n' "$("${BUILDER}" run --rm --entrypoint versitygw "${img}" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+    rm -rf "${work}"
+    trap - RETURN
+    echo "smoke OK: ${img} (TLS + S3 round-trip + negatives)"
+}
+
 smoke_probe() {
     local job="$1" img="$2" out="" rc=0
     local -a cap_args=()
@@ -1081,14 +1302,12 @@ smoke_probe() {
             return $?
             ;;
         versitygw)
-            # TLS + S3 round-trip proof (throwaway CA/bundle, loopback
-            # high port, --add-host for the smoke FQDN): version pin +
-            # missing-bundle refusal + hostname-verified TLS + plaintext
-            # refusal + PUT/GET/LIST/DELETE + NoSuchKey/NoSuchBucket.
-            out="$("${BUILDER}" run --rm "${cap_args[@]}" \
-                --add-host "smoke-s3.smoke.test:127.0.0.1" \
-                -e DXP4800_VGW_SMOKE=1 \
-                "${img}" --smoke 2>&1)" || rc=$?
+            # Offline half in the image (--smoke) plus the serving half
+            # host-side (throwaway CA/bundle, loopback high port):
+            # version pin + bundle asserts + TLS + S3 round-trip +
+            # negatives. See smoke_versitygw_hostside.
+            smoke_versitygw_hostside "${img}"
+            return $?
             ;;
         discovery)
             out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --smoke 2>&1)" || rc=$?
@@ -1215,7 +1434,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             heimdal) echo "  [dry-run] pod smoke: throwaway ldap container, heimdal --smoke provisions + rotates + drifts + keytab (expect SMOKE-OK)" ;;
             lego) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL -e DXP4800_LEGO_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (offline version + SAN + P-384 + ARI + token shape; expect SMOKE-OK)" ;;
             discovery) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN localhost/dxp4800-${job}:1 --smoke (offline contract smoke; expect SMOKE-OK)" ;;
-            versitygw) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --add-host smoke-s3.smoke.test:127.0.0.1 -e DXP4800_VGW_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (TLS + S3 round-trip; expect SMOKE-OK)" ;;
+            versitygw) echo "  [dry-run] host-side TLS + S3 round-trip for localhost/dxp4800-${job}:1 (offline --smoke in-image, serving proof + negatives from host; expect SMOKE-OK)" ;;
             notify-gmail|notify-line) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --network none --read-only --tmpfs /tmp localhost/dxp4800-${job}:1 --version (expect SMOKE-OK ${job})" ;;
         esac
     done
@@ -1237,28 +1456,40 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-# The FROM pins must agree with the shared base pin before anything builds
-# (one digest in base.pin, every Containerfile carries exactly it).
+# The FROM pins must agree with the shared base pins before anything
+# builds (one digest per pin file; every Containerfile's FINAL stage
+# carries exactly its declared base_pin, and every builder stage must
+# still be a known pin — no floating FROM anywhere).
 # shellcheck disable=SC1091
 source "${IMG_DIR}/base.pin"
 # shellcheck disable=SC1091
 source "${IMG_DIR}/base-forky.pin"
+# shellcheck disable=SC1091
+source "${IMG_DIR}/base-distroless.pin"
 : "${DEBIAN_IMAGE:?DEBIAN_IMAGE missing in tools/tool-images/base.pin}"
 : "${DEBIAN_FORKY_IMAGE:?DEBIAN_FORKY_IMAGE missing in tools/tool-images/base-forky.pin}"
+: "${DISTROLESS_STATIC_IMAGE:?DISTROLESS_STATIC_IMAGE missing in tools/tool-images/base-distroless.pin}"
 expected_base() {
     case "$1" in
-        samba|ldap|heimdal|lego|discovery|versitygw) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
+        lego|versitygw) printf '%s' "${DISTROLESS_STATIC_IMAGE}" ;;
+        samba|ldap|heimdal|discovery) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
         *) printf '%s' "${DEBIAN_IMAGE}" ;;
     esac
 }
 for job in ${JOBS}; do
     cf="${IMG_DIR}/dxp4800-${job}.Containerfile"
     [[ -f "${cf}" ]] || { echo "error: missing Containerfile: ${cf}" >&2; exit 1; }
-    from_line="$(grep -E '^FROM ' "${cf}" | head -n 1)"
+    final_from="$(grep -E '^FROM ' "${cf}" | tail -n 1)"
     want="$(expected_base "${job}")"
-    [[ "${from_line}" == "FROM ${want}" ]] \
-        || { echo "error: ${cf} FROM does not match the ${job} base pin (${want})" >&2; exit 1; }
-    echo "base pin OK: ${job} (${from_line#FROM })"
+    [[ "${final_from}" == "FROM ${want}" ]] \
+        || { echo "error: ${cf} final FROM does not match the ${job} base pin (${want})" >&2; exit 1; }
+    while IFS= read -r from_line; do
+        [[ "${from_line}" == "FROM ${DEBIAN_IMAGE}" \
+            || "${from_line}" == "FROM ${DEBIAN_FORKY_IMAGE}" \
+            || "${from_line}" == "FROM ${DISTROLESS_STATIC_IMAGE}" ]] \
+            || { echo "error: ${cf} has a FROM outside the pinned bases: ${from_line}" >&2; exit 1; }
+    done < <(grep -E '^FROM ' "${cf}")
+    echo "base pin OK: ${job} (final ${final_from#FROM })"
 done
 
 mkdir -p "${OUTPUT_DIR}"

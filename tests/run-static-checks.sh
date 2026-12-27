@@ -29,7 +29,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
             tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
-            tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
+            tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
             tools/tool-images/dxp4800-samba.sh \
             tools/tool-images/samba-converge-switch.sh \
@@ -2891,6 +2891,8 @@ fi
 check_grep renovate.json 'gitleaks/gitleaks' "renovate tracks gitleaks"
 check_grep renovate.json 'systemd/mkosi' "renovate tracks mkosi"
 check_grep renovate.json 'base-forky' "renovate tracks base.pin/base-forky.pin digests"
+check_grep renovate.json 'base-distroless' "renovate tracks base-distroless.pin digests"
+check_grep renovate.json 'distroless/static' "renovate tracks the distroless image with the debian group"
 check_grep renovate.json 'debian base images' "renovate groups debian base updates in one PR"
 if grep -q '"enabledManagers"' renovate.json; then
     bad "renovate must not restrict managers (github-actions needed for lockfile)"
@@ -3046,6 +3048,8 @@ done
 source tools/tool-images/base.pin
 # shellcheck disable=SC1091
 source tools/tool-images/base-forky.pin
+# shellcheck disable=SC1091
+source tools/tool-images/base-distroless.pin
 PIN_FROM="$(grep -E '^FROM ' tools/tool-images/dxp4800-smart.Containerfile | head -n 1 | cut -d' ' -f2)"
 PIN_ISCSI="$(grep -E '^FROM ' tools/tool-images/dxp4800-iscsi.Containerfile | head -n 1 | cut -d' ' -f2)"
 PIN_BORG="$(grep -E '^FROM ' tools/tool-images/dxp4800-borg.Containerfile | head -n 1 | cut -d' ' -f2)"
@@ -3055,23 +3059,34 @@ if [[ -n "${DEBIAN_IMAGE:-}" && "${PIN_FROM}" == "${DEBIAN_IMAGE}" \
 else
     bad "tool FROM lines diverge from base.pin (single digest anchor broken)"
 fi
-# Every Containerfile FROM must equal its declared base_pin file (the same
-# invariant build-tool-images.sh asserts before building): trixie jobs
-# track base.pin, forky jobs track base-forky.pin. A FROM-only or pin-only
-# drift fails here, mirroring the loud build-time assert.
+# Every Containerfile's FINAL-stage FROM must equal its declared base_pin
+# file (the same invariant build-tool-images.sh asserts before building):
+# trixie jobs track base.pin, forky jobs track base-forky.pin, and the
+# distroless lego/versitygw jobs track base-distroless.pin. Every builder
+# FROM must still be a known tracked pin (no floating FROM anywhere).
+# A FROM-only or pin-only drift fails here, mirroring the loud
+# build-time assert.
+KNOWN_BASES="$(grep -hE '^(DEBIAN_IMAGE|DEBIAN_FORKY_IMAGE|DISTROLESS_STATIC_IMAGE)=' tools/tool-images/base.pin tools/tool-images/base-forky.pin tools/tool-images/base-distroless.pin | cut -d= -f2)"
 for tool_job in smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line; do
     _decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     _cf="tools/tool-images/dxp4800-${tool_job}.Containerfile"
     _pinfile="tools/tool-images/$(grep -E '^base_pin: ' "${_decl}" | head -n 1 | sed 's/^base_pin: //')"
-    _from="$(grep -E '^FROM ' "${_cf}" | head -n 1 | cut -d' ' -f2)"
-    _want="$(grep -E '^(DEBIAN_IMAGE|DEBIAN_FORKY_IMAGE)=' "${_pinfile}" | cut -d= -f2)"
+    _from="$(grep -E '^FROM ' "${_cf}" | tail -n 1 | cut -d' ' -f2)"
+    _want="$(grep -E '^(DEBIAN_IMAGE|DEBIAN_FORKY_IMAGE|DISTROLESS_STATIC_IMAGE)=' "${_pinfile}" | cut -d= -f2)"
     if [[ -n "${_want}" && "${_from}" == "${_want}" ]]; then
-        ok "FROM matches declared base_pin: ${tool_job}"
+        ok "final FROM matches declared base_pin: ${tool_job}"
     else
-        bad "FROM diverges from declared base_pin: ${tool_job}"
+        bad "final FROM diverges from declared base_pin: ${tool_job}"
     fi
+    while IFS= read -r _stage; do
+        if grep -qxF -- "${_stage}" <<<"${KNOWN_BASES}"; then
+            ok "stage FROM is a tracked pin: ${tool_job} (${_stage})"
+        else
+            bad "stage FROM is untracked: ${tool_job} (${_stage})"
+        fi
+    done < <(grep -E '^FROM ' "${_cf}" | cut -d' ' -f2)
 done
-unset _decl _cf _pinfile _from _want
+unset _decl _cf _pinfile _from _want _stage KNOWN_BASES
 # Negative control: a pin-only drift must break the same FROM == pin
 # comparison the build assert relies on (guards against a tautological
 # check that passes whatever the pin says). Uses a TMPDIR copy so the
@@ -3088,6 +3103,21 @@ else
 fi
 rm -rf "${_negdir}"
 unset _negdir _negwant _negfrom
+# Negative control: a distroless FROM-only drift must break the same
+# final-FROM == pin comparison (TMPDIR copy; the repo files stay
+# untouched).
+_negdir2="$(mktemp -d)"
+cp tools/tool-images/dxp4800-versitygw.Containerfile "${_negdir2}/"
+sed -i -E 's|gcr\.io/distroless/static-debian13@sha256:[0-9a-f]{64}|gcr.io/distroless/static-debian13@sha256:0000000000000000000000000000000000000000000000000000000000000000|' "${_negdir2}/dxp4800-versitygw.Containerfile"
+_negwant2="$(grep -E '^DISTROLESS_STATIC_IMAGE=' tools/tool-images/base-distroless.pin | cut -d= -f2)"
+_negfrom2="$(grep -E '^FROM ' "${_negdir2}/dxp4800-versitygw.Containerfile" | tail -n 1 | cut -d' ' -f2)"
+if [[ "${_negfrom2}" == "${_negwant2}" ]]; then
+    bad "distroless FROM-drift negative control passed silently (comparison is tautological)"
+else
+    ok "distroless FROM-only drift breaks the final-FROM == pin comparison (negative control)"
+fi
+rm -rf "${_negdir2}"
+unset _negdir2 _negwant2 _negfrom2
 if grep -qE '^ENTRYPOINT \["smartctl"\]' tools/tool-images/dxp4800-smart.Containerfile \
     && grep -qE '^ENTRYPOINT \["borg"\]' tools/tool-images/dxp4800-borg.Containerfile; then
     ok "smart/borg keep their entrypoints (smoke contract)"
@@ -3202,13 +3232,25 @@ if grep -q 'permissions:' .github/workflows/app-images.yml; then
 fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'passwd=1:4\.20\.5-1' "samba pins the fixed shadow passwd (DSA-6714-1) instead of a waiver"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
+check_grep tools/tool-images/base-distroless.pin 'static-debian13@sha256:[0-9a-f]{64}' "distroless base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
 check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a standalone member (no AD DC)"
 check_grep tools/tool-images/dxp4800-samba.sh 'kerberos method = dedicated keytab' "samba trusts the KDC keytab (dedicated keytab method)"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
 # LDAP directory gates (identity台帳 + password source of truth).
-check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.16-p0' "ldap pins the forky OpenLDAP suite (2.6.16)"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.16-p1' "ldap pins the forky OpenLDAP suite (2.6.16, multi-stage p1)"
+# Shadow-removal contract for the forky-kept apps: builder mints the
+# identities, the runtime drops passwd/login and proves it (the CI
+# trivy scan then needs no waiver).
+for _shadow_job in heimdal ldap discovery; do
+    _shadow_cf="tools/tool-images/dxp4800-${_shadow_job}.Containerfile"
+    check_grep "${_shadow_cf}" 'AS builder' "${_shadow_job} builds identities in a builder stage"
+    check_grep "${_shadow_cf}" 'dpkg --remove' "${_shadow_job} removes passwd/login from the runtime stage"
+    check_grep "${_shadow_cf}" 'command -v' "${_shadow_job} proves no shadow binary survives"
+done
+unset _shadow_job _shadow_cf
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'user: 1734' "ldap runs as the dedicated non-root uid 1734"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'capabilities_max: \[NET_BIND_SERVICE\]' "ldap grants only NET_BIND_SERVICE"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'expect: "SMOKE-OK"' "ldap declares the sync/ldaps/backup smoke"
@@ -3223,7 +3265,7 @@ check_grep tools/tool-images/dxp4800-ldap.sh 'disallow bind_anon' "ldap refuses 
 check_grep tools/tool-images/dxp4800-ldap.sh 'slapcat' "ldap keeps slapcat backups (keep N, fail closed on empty)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'TLSCACertificateFile' "ldap serves ldaps with a site-generated CA"
 # Heimdal KDC gates (hdb-ldap backend; no kadmind/kpasswdd ever).
-check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p1' "heimdal pins the forky Heimdal suite (7.8)"
+check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p2' "heimdal pins the forky Heimdal suite (7.8, multi-stage p2)"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'user: 1735' "heimdal runs as the dedicated non-root uid 1735"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'capabilities_max: \[NET_BIND_SERVICE\]' "heimdal grants only NET_BIND_SERVICE"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'expect: "SMOKE-OK"' "heimdal declares the realm/sync/keytab smoke"
@@ -3251,20 +3293,36 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'STATE_DIR}/ldap-trust-bundle.pe
 check_grep tools/tool-images/dxp4800-samba.sh 'STATE_DIR}/ldap-trust-bundle.pem' "samba trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
 check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
-check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p1' "lego pins the upstream release (5.10.3) with the p1 entrypoint patch"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p2' "lego pins the upstream release (5.10.3) with the p2 static-entrypoint patch"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'base_pin: base-distroless\.pin' "lego tracks the distroless base pin (no forky, no shadow)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as the dedicated non-root uid 1736"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'expect: "SMOKE-OK"' "lego declares the offline SAN/P-384/ARI smoke"
-check_grep tools/tool-images/dxp4800-lego.sh 'service_sans' "lego renders the per-service SAN triple from the declaration"
-check_grep tools/tool-images/dxp4800-lego.sh 'accounts register --accept-tos' "lego registers the account explicitly (v5 run carries no TOS flag)"
-# The TOS flag must never ride on a run call (v5.10 rejects it loud).
-RUN_TOS_HITS="$(grep -En '^[[:space:]]*lego[^#]* run [^#]*accept-tos' tools/tool-images/dxp4800-lego.sh || true)"
-if [[ -n "${RUN_TOS_HITS}" ]]; then
-    bad "lego passes --accept-tos to run (v5: register carries it, run does not)"
-else
+check_grep tools/tool-images/dxp4800-lego.Containerfile 'gcr\.io/distroless/static-debian13@sha256:' "lego final stage is the pinned distroless base"
+check_grep tools/tool-images/dxp4800-lego.Containerfile '^USER 1736$' "lego final stage runs as numeric uid 1736"
+check_grep tools/tool-images/dxp4800-lego.Containerfile '^ENTRYPOINT \["/usr/local/sbin/dxp4800-lego"\]$' "lego final stage keeps the static entrypoint path"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn service_sans' "lego renders the per-service SAN triple from the declaration"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'accounts register --accept-tos' "lego registers the account explicitly (v5 run carries no TOS flag)"
+# The TOS flag must never ride on a run call (v5.10 rejects it loud):
+# exactly one code occurrence in the wrapper, on the register call only.
+TOS_CODE_LINE="$(grep -Fn -- '--accept-tos' tools/tool-images/wrappers/dxp4800-lego.rs | grep -vE ':[[:space:]]*//' | cut -d: -f1 | head -n 1)"
+TOS_FN_LINE="$(grep -Fn 'fn run_account_register' tools/tool-images/wrappers/dxp4800-lego.rs | cut -d: -f1 | head -n 1)"
+if [[ -n "${TOS_CODE_LINE}" && -n "${TOS_FN_LINE}" && "${TOS_CODE_LINE}" -gt "${TOS_FN_LINE}" ]] \
+    && [[ "$(grep -F -- '--accept-tos' tools/tool-images/wrappers/dxp4800-lego.rs | grep -vcE '^[[:space:]]*//' || true)" == "1" ]]; then
     ok "lego passes --accept-tos only to accounts register"
+else
+    bad "lego passes --accept-tos to run or lost it (v5: register carries it, run does not)"
 fi
-check_grep tools/tool-images/dxp4800-lego.sh '^    lego run' "lego puts app flags after the run subcommand (v5 takes subcommand-first)"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs '\.arg\("run"\)' "lego puts app flags after the run subcommand (v5 takes subcommand-first)"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs '"--key-type"' "lego passes an explicit key-type flag"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs '"ec384"' "lego defaults to P-384 keys (no RSA fallback)"
+# The ARI-disable flag must appear nowhere in the wrapper (the runtime
+# smoke asserts the same; absence here is the static half).
+if grep -qF -- '--ari-disable' tools/tool-images/wrappers/dxp4800-lego.rs; then
+    bad "lego wrapper carries an ARI-disable flag (ARI must stay default-on)"
+else
+    ok "lego wrapper carries no ARI-disable flag (ARI stays default-on)"
+fi
 check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts the exact declaration SAN triple (fail loud on mismatch)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plaintext 389 on loopback (ldaps-only LAN)"
 # Pebble E2E gates (review-3, CI-only issuance proof).
@@ -3285,40 +3343,90 @@ check_grep .github/workflows/pebble-e2e.yml 'dxp4800-samba\.\*' "pebble E2E CI t
 # The v5 CLI has no `renew` subcommand (`run` obtains or renews) and no
 # `--ari-wait` flag (it is `--ari-wait-to-renew-duration`); the old
 # broken call shape must never return.
-if grep -E '"\$\{sans\[@\]\}" renew' tools/tool-images/dxp4800-lego.sh; then
+if grep -q '"renew"' tools/tool-images/wrappers/dxp4800-lego.rs; then
     bad "lego entrypoint uses the nonexistent renew subcommand (v5: run obtains or renews)"
 else
     ok "lego entrypoint uses run for obtain-or-renew (no dead renew subcommand)"
 fi
-if grep -qF -- '--ari-wait ' tools/tool-images/dxp4800-lego.sh; then
+if grep -qF -- '--ari-wait ' tools/tool-images/wrappers/dxp4800-lego.rs; then
     bad "lego entrypoint uses the nonexistent --ari-wait flag"
 else
     ok "lego entrypoint uses no dead --ari-wait flag"
 fi
-check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_DNS_SKIP_PROPAGATION' "propagation skip switch is CI-only env-gated, never a declared param"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'DXP4800_LEGO_DNS_SKIP_PROPAGATION' "propagation skip switch is CI-only env-gated, never a declared param"
 # Production disables ONLY the recursive-NS propagation pre-check
 # (system/site DNS can split-horizon, negative-cache or lag); the
 # authoritative-NS pre-check stays on with a 300s Cloudflare window.
 # --dns.propagation.disable-ans appears only on the CI mock-DNS branch
 # (which carries both flags).
-check_grep tools/tool-images/dxp4800-lego.sh '^[[:space:]]*lego_extra\+=\(--dns\.propagation\.disable-rns\)$' "production lego call always disables only the recursive-NS propagation pre-check"
-check_grep tools/tool-images/dxp4800-lego.sh '^[[:space:]]*lego_extra\+=\(--dns\.propagation\.disable-ans --dns\.propagation\.disable-rns\)$' "CI mock-DNS branch passes both propagation skip flags"
-DISABLE_ANS_CODE_HITS="$(grep -En '^[[:space:]]*[^#].*--dns\.propagation\.disable-ans' tools/tool-images/dxp4800-lego.sh || true)"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs '"--dns.propagation.disable-rns"' "lego passes the recursive-NS propagation skip flag"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs '"--dns.propagation.disable-ans"' "CI mock-DNS branch passes both propagation skip flags"
+# Production disables ONLY the recursive-NS pre-check: the ans push must
+# sit alone on the SKIP-gated CI branch, and an `} else {` must separate
+# it from the production rns push (two rns pushes total: CI + production).
+_ANS_LN="$(grep -nF -- '--dns.propagation.disable-ans' tools/tool-images/wrappers/dxp4800-lego.rs | cut -d: -f1 | head -n 1)"
+_RNS_LNS="$(grep -nF -- '--dns.propagation.disable-rns' tools/tool-images/wrappers/dxp4800-lego.rs | cut -d: -f1)"
+_RNS_SECOND="$(printf '%s\n' "${_RNS_LNS}" | sed -n '2p')"
+_ELSE_BLOCK="$(sed -n "${_ANS_LN},${_RNS_SECOND}p" tools/tool-images/wrappers/dxp4800-lego.rs)"
+if [[ "$(printf '%s\n' "${_RNS_LNS}" | grep -c . || true)" == "2" ]] \
+    && [[ -n "${_ANS_LN}" && -n "${_RNS_SECOND}" ]] \
+    && grep -q '} else {' <<<"${_ELSE_BLOCK}"; then
+    ok "production lego call always disables only the recursive-NS propagation pre-check"
+else
+    bad "production lego call lost the rns-only shape (ans: ${_ANS_LN}, rns: ${_RNS_LNS})"
+fi
+unset _ANS_LN _RNS_LNS _RNS_SECOND _ELSE_BLOCK
+DISABLE_ANS_CODE_HITS="$(grep -En '^[[:space:]]*[^#].*--dns\.propagation\.disable-ans' tools/tool-images/wrappers/dxp4800-lego.rs || true)"
 DISABLE_ANS_LINE="$(printf '%s\n' "${DISABLE_ANS_CODE_HITS}" | cut -d: -f1 | head -n 1)"
 DISABLE_ANS_WINDOW_START=$((DISABLE_ANS_LINE - 8))
 (( DISABLE_ANS_WINDOW_START < 1 )) && DISABLE_ANS_WINDOW_START=1
 DISABLE_ANS_CONTEXT=""
 if [[ -n "${DISABLE_ANS_LINE}" ]]; then
-    DISABLE_ANS_CONTEXT="$(sed -n "${DISABLE_ANS_WINDOW_START},$((DISABLE_ANS_LINE - 1))p" tools/tool-images/dxp4800-lego.sh)"
+    DISABLE_ANS_CONTEXT="$(sed -n "${DISABLE_ANS_WINDOW_START},$((DISABLE_ANS_LINE - 1))p" tools/tool-images/wrappers/dxp4800-lego.rs)"
 fi
 if [[ "$(printf '%s\n' "${DISABLE_ANS_CODE_HITS}" | grep -c . || true)" -eq 1 ]] \
     && [[ -n "${DISABLE_ANS_LINE}" ]] \
-    && grep -qF 'DXP4800_LEGO_DNS_SKIP_PROPAGATION:-0' <<<"${DISABLE_ANS_CONTEXT}"; then
+    && grep -qF 'DXP4800_LEGO_DNS_SKIP_PROPAGATION' <<<"${DISABLE_ANS_CONTEXT}"; then
     ok "disable-ans is never in the production branch (CI-only mock DNS)"
 else
     bad "disable-ans escaped the CI-only propagation branch (${DISABLE_ANS_CODE_HITS})"
 fi
-check_grep tools/tool-images/dxp4800-lego.sh 'CLOUDFLARE_PROPAGATION_TIMEOUT:-300' "Cloudflare ANS propagation window defaults to 300s (exec CI unaffected)"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'CLOUDFLARE_PROPAGATION_TIMEOUT", "300"' "Cloudflare ANS propagation window defaults to 300s (exec CI unaffected)"
+# VersityGW distroless contract (mirrors the lego half above).
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml 'version: 1\.12\.0-p1' "versitygw pins the upstream release (1.12.0) with the p1 static-entrypoint patch"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml 'base_pin: base-distroless\.pin' "versitygw tracks the distroless base pin (no forky, no shadow)"
+check_grep tools/tool-images/dxp4800-versitygw.Containerfile 'gcr\.io/distroless/static-debian13@sha256:' "versitygw final stage is the pinned distroless base"
+check_grep tools/tool-images/dxp4800-versitygw.Containerfile '^USER 1732$' "versitygw final stage runs as numeric uid 1732"
+check_grep tools/tool-images/dxp4800-versitygw.Containerfile '^ENTRYPOINT \["/usr/local/sbin/dxp4800-versitygw"\]$' "versitygw final stage keeps the static entrypoint path"
+# The python smoke client is CI host-side now (stdlib only): it stays in
+# the tree but must never be baked into the distroless image.
+check_grep tools/tool-images/dxp4800-versitygw-smoke.py 'SMOKE-S3-OK' "versitygw host-side smoke client still reports its receipt"
+if grep -q 'smoke.py' tools/tool-images/dxp4800-versitygw.Containerfile; then
+    bad "versitygw bakes the smoke client into the distroless image (host-side only)"
+else
+    ok "versitygw keeps the smoke client out of the distroless image"
+fi
+check_grep tools/build-tool-images.sh 'smoke_versitygw_hostside' "versitygw serving proof runs host-side (TLS + S3 round-trip + negatives)"
+check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs 'fn assert_bundle' "versitygw wrapper keeps the loud-fail TLS bundle assertion"
+check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs '"--iam-dir"' "versitygw gateway call keeps the IAM dir (no admin port, no webui)"
+check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs '"posix"' "versitygw gateway call keeps the posix backend"
+echo "== distroless wrapper unit tests (rustc --test, same as the image builder stage) =="
+if command -v rustc >/dev/null 2>&1; then
+    _wrapdir="tools/tool-images/wrappers"
+    for _wrap in dxp4800-lego dxp4800-versitygw; do
+        if rustc --edition 2021 --test -O -o "/tmp/static-check-${_wrap}-test" "${_wrapdir}/${_wrap}.rs" >/tmp/static-check-wrap-build.log 2>&1 \
+            && "/tmp/static-check-${_wrap}-test" >/tmp/static-check-wrap-test.log 2>&1; then
+            ok "wrapper unit tests pass: ${_wrap}"
+        else
+            bad "wrapper unit tests fail: ${_wrap} (see /tmp/static-check-wrap-test.log)"
+            tail -n 15 /tmp/static-check-wrap-test.log
+        fi
+        rm -f "/tmp/static-check-${_wrap}-test"
+    done
+    unset _wrapdir _wrap
+else
+    bad "rustc not installed (wrapper unit tests cannot run)"
+fi
 # PEBBLE_VA_ALWAYS_VALID skips validation entirely and is forbidden
 # everywhere (the E2E must prove real validation, never skip it).
 # The E2E documents the prohibition; no activation may exist.
@@ -3442,7 +3550,8 @@ for tool_job in ${BUILT_JOBS}; do
         && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:${decl_version}$" "${decl}" \
         && grep -qE "^containerfile: dxp4800-${tool_job}.Containerfile$" "${decl}" \
         && { grep -qE "^base_pin: base.pin$" "${decl}" \
-             || grep -qE "^base_pin: base-forky.pin$" "${decl}"; } \
+             || grep -qE "^base_pin: base-forky.pin$" "${decl}" \
+             || grep -qE "^base_pin: base-distroless.pin$" "${decl}"; } \
         && grep -qE "^smoke:$" "${decl}" && grep -qE "^  run: .+$" "${decl}" \
         && grep -qE "^  expect: .+$" "${decl}" \
         && grep -qE "^user: .+$" "${decl}" \
@@ -4189,9 +4298,15 @@ check_grep rust/dxp4800-site/src/converge.rs 'quarantine_declaration' "converge 
 check_grep docs/alpha16.md 'P1.*fsync' "premises table documents P1 fallback"
 check_grep docs/alpha16.md 'GHCR/CI compromise' "digest pin trust boundary documented"
 check_grep docs/alpha16.md 'Lean models referenced by appendices' "Lean model positioning documented"
-check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failures retry loudly with exponential backoff"
-check_grep tools/tool-images/dxp4800-lego.sh 'initial_delay=.*\* 2' "lego initial backoff doubles"
-check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-only lego negative cell preserves terminal exit contract"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'initial issuance/renewal pass failed' "lego initial issuance failures retry loudly with exponential backoff"
+# Both loops double the delay with the same cap (initial 300s->24h cap,
+# renewal backoff reset + doubling).
+if [[ "$(grep -cF -- '(delay * 2).min(max_delay)' tools/tool-images/wrappers/dxp4800-lego.rs || true)" == "2" ]]; then
+    ok "lego backs off exponentially (doubling, capped)"
+else
+    bad "lego lost the doubling backoff in one of its loops"
+fi
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-only lego negative cell preserves terminal exit contract"
 
 echo "== alpha.16 second review (2026-12-19) =="
 check_grep rust/dxp4800-site/src/generate/render.rs 'let container_name = format!\("dxp4800-app-\{name\}-\{instance\}"\)' "unit/container names are instance-suffixed"
