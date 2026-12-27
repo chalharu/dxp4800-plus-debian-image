@@ -397,6 +397,10 @@ system:
     interfaces:
       en*:
         dhcp: true
+        # NAS-38 A案: bridge containers (qswitch in scenario 2b) require
+        # site-declared DNS; dhcp still configures the host uplink while
+        # this declaration feeds container resolv.conf + instance ids.
+        dns: [203.0.113.1]
   zfs_arc_max: 8589934592
   zram_size_mb: 4096
 storage:
