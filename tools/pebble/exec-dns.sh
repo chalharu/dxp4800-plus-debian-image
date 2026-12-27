@@ -44,9 +44,23 @@ fi
 case "${action}" in
     present)
         [[ -n "${value}" ]] || { echo "present needs a value" >&2; exit 2; }
+        # CI-only wrong-TXT negatives: E2E_CORRUPT=1 poisons every name
+        # (the PN cell); E2E_CORRUPT_NAMES (space-separated bare names,
+        # no trailing dot) poisons only the listed names so a sibling
+        # service with honest names still issues (the isolation cell).
+        _corrupt=0
         if [[ "${E2E_CORRUPT:-0}" == "1" ]]; then
-            # CI-only wrong-TXT negative: post a value Pebble will
-            # reject, proving loud issuance failure (never silent).
+            _corrupt=1
+        elif [[ -n "${E2E_CORRUPT_NAMES:-}" ]]; then
+            _bare="${fqdn%.}"
+            # shellcheck disable=SC2086
+            for _n in ${E2E_CORRUPT_NAMES}; do
+                if [[ "${_bare}" == "${_n}" ]]; then _corrupt=1; fi
+            done
+        fi
+        if (( _corrupt == 1 )); then
+            # Post a value Pebble will reject, proving loud issuance
+            # failure (never silent).
             value="${value}-corrupt"
         fi
         curl -sS -m 15 -X POST --data "{\"host\":\"${target}\", \"value\":\"${value}\"}" \

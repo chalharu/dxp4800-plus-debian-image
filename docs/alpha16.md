@@ -29,7 +29,9 @@ implemented surfaces and the acceptance/rollout boundaries.
   failure is loud for that app while other apps converge; the run ends
   degraded and never reports a silent success.
 - MIT `kdc` contract, image, scripts and workflow entries are removed.
-  `versitygw` remains a contract-separated stub (`enableable: false`).
+  `versitygw` is a built, contract-separated app (`enableable: true`):
+  VersityGW v1.12.0 posix gateway serving S3 on :443 with the
+  lego-published per-service bundle.
 - The new `discovery` app is the host-network mDNS/WS-Discovery owner;
   Samba no longer ships avahi/wsdd2 or requests `NET_ADMIN`.
 
@@ -90,8 +92,10 @@ implemented surfaces and the acceptance/rollout boundaries.
   `{host}` (direct new container IP or LAN entry IP) with openssl
   hostname/chain verification + TLS/expiry read-back, Heimdal `kinit`
   with `kdc = {host}:{port}` (direct target), Samba `kinit` +
-  Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, versitygw HTTP
-  HEAD, iscsi LIO probe. Host-network apps (iscsi) direct-probe and
+  Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, iscsi
+  LIO probe, and the versitygw TLS-verified S3 read-back (leaf checked
+  against `s3_fqdn`, then an unsigned request must answer S3 401/403,
+  never 200). Host-network apps (iscsi) direct-probe and
   entry-probe the host listener target (declared IPv4 LAN address, or
   host loopback `127.0.0.1` when a DHCP declaration has no static LAN
   address), never an unreachable `10.89` bridge/VIP address. Template

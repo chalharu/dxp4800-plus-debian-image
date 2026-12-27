@@ -27,6 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
+            tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
@@ -159,6 +160,12 @@ if ./tests/gate-watch-fixture.sh >/tmp/gate-watch-fixture.log 2>&1; then
     ok "gate-watch fixtures pass (degraded rescue + hold + uncounted mount mail)"
 else
     bad "gate-watch fixtures fail (see /tmp/gate-watch-fixture.log)"
+fi
+if ./tools/ci/test-ci-gating.sh >/tmp/ci-gating.log 2>&1; then
+    ok "ci gating unit tests pass (detect-changes classification + check-gate verdicts)"
+else
+    bad "ci gating unit tests fail (see /tmp/ci-gating.log)"
+    tail -n 10 /tmp/ci-gating.log || true
 fi
 if ./tests/dataset-gate-fixture.sh >/tmp/dataset-gate-fixture.log 2>&1; then
     ok "declared-dataset gate fixtures pass (child-only unmounted, source mismatch, no-pool)"
@@ -1575,7 +1582,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "notify-gmail", "notify-line"]:
+for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "versitygw", "notify-gmail", "notify-line"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1591,11 +1598,14 @@ for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "disco
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
         if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
             problems.append("samba smoke lacks the production drop-all set")
-    if app in ("ldap", "heimdal"):
+    if app in ("ldap", "heimdal", "versitygw"):
         if declared != ["NET_BIND_SERVICE"]:
             problems.append(f"{app} declaration drift (want [NET_BIND_SERVICE], got {declared})")
         if not has("tools/build-tool-images.sh", f"--cap-drop ALL --cap-add NET_BIND_SERVICE"):
             problems.append(f"{app} smoke caps != declaration")
+    if app == "versitygw":
+        if not has("tools/build-tool-images.sh", '"versitygw"'):
+            problems.append("versitygw has no smoke entry in the build script")
     if app == "smart":
         if declared != ["SYS_ADMIN", "SYS_RAWIO"]:
             problems.append(f"smart declaration drift: {declared}")
@@ -2229,7 +2239,7 @@ check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollba
 check_grep tests/qemu-gitops-test.sh 'REAL converge/generate/early-boot code' "gitops test drives production code paths (no stubs in the boot path)"
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all nine scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop test"
-check_grep .github/workflows/ci.yml 'needs: \[build\]' "gitops test job gates on the OS build"
+check_grep .github/workflows/ci.yml 'needs: \[build, detect\]' "gitops test job gates on the OS build plus detect (NAS-8)"
 check_grep .github/workflows/ci.yml 'qemu-degraded-root-test' "ci runs the single-lung root QEMU test (alpha.15 item-1)"
 check_grep tests/qemu-degraded-root-test.sh 'Some devices missing' "degraded-root test reads the limping mirror in either row format (MISSING row or banner)"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
@@ -2564,7 +2574,7 @@ check_apt_file_in_sync() { # $1 = package file, $2 = workflow, $3 = job name
         bad "apt key input $1 drifted from the $3 install set (want '${want}', have '${got}')"
     fi
 }
-check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml publish
+check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml verify
 # Thirteenth-review finding 6: the gate covers every install line that
 # reads an apt cache, not just the per-job equality pairs above. Jobs
 # that install a subset through a shared key (loadback-negatives
@@ -2596,6 +2606,10 @@ check_apt_file_covers() { # $1 = package file, $2 = workflow, $3 = job name
 }
 check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml loadback-negatives
 check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml samba-cells
+# NAS-8: the publish legs install only podman through the same cache key
+# (subset containment, not equality with the full install set).
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml publish
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml publish-samba
 check_apt_file_in_sync .github/apt/ci-build.txt .github/workflows/ci.yml build
 check_apt_file_in_sync .github/apt/ci-qemu-boot-md.txt .github/workflows/ci.yml qemu-boot-md
 check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-deployed
@@ -2783,7 +2797,7 @@ check_grep tests/qemu-rollback-test.sh 'objcopy --dump-section' "rollback test r
 check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
-check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
+check_grep .github/workflows/ci.yml 'needs: \[build, detect\]' "QEMU jobs run after the build plus detect (artifacts first, guests in parallel, NAS-8)"
 check_grep .github/workflows/ci.yml 'qemu-rollback-gate' "ci runs the gate-failure rollback as its own job"
 check_grep .github/workflows/ci.yml 'qemu-rollback-panic' "ci runs the panic rollback as its own job"
 check_grep .github/workflows/ci.yml 'qemu-rollback-samever' "ci runs the same-version redeploy as its own job (publish needs it too)"
@@ -2876,6 +2890,8 @@ else
 fi
 check_grep renovate.json 'gitleaks/gitleaks' "renovate tracks gitleaks"
 check_grep renovate.json 'systemd/mkosi' "renovate tracks mkosi"
+check_grep renovate.json 'base-forky' "renovate tracks base.pin/base-forky.pin digests"
+check_grep renovate.json 'debian base images' "renovate groups debian base updates in one PR"
 if grep -q '"enabledManagers"' renovate.json; then
     bad "renovate must not restrict managers (github-actions needed for lockfile)"
 else
@@ -3028,6 +3044,8 @@ for tool_job in smart iscsi borg; do
 done
 # shellcheck disable=SC1091
 source tools/tool-images/base.pin
+# shellcheck disable=SC1091
+source tools/tool-images/base-forky.pin
 PIN_FROM="$(grep -E '^FROM ' tools/tool-images/dxp4800-smart.Containerfile | head -n 1 | cut -d' ' -f2)"
 PIN_ISCSI="$(grep -E '^FROM ' tools/tool-images/dxp4800-iscsi.Containerfile | head -n 1 | cut -d' ' -f2)"
 PIN_BORG="$(grep -E '^FROM ' tools/tool-images/dxp4800-borg.Containerfile | head -n 1 | cut -d' ' -f2)"
@@ -3037,6 +3055,39 @@ if [[ -n "${DEBIAN_IMAGE:-}" && "${PIN_FROM}" == "${DEBIAN_IMAGE}" \
 else
     bad "tool FROM lines diverge from base.pin (single digest anchor broken)"
 fi
+# Every Containerfile FROM must equal its declared base_pin file (the same
+# invariant build-tool-images.sh asserts before building): trixie jobs
+# track base.pin, forky jobs track base-forky.pin. A FROM-only or pin-only
+# drift fails here, mirroring the loud build-time assert.
+for tool_job in smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line; do
+    _decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
+    _cf="tools/tool-images/dxp4800-${tool_job}.Containerfile"
+    _pinfile="tools/tool-images/$(grep -E '^base_pin: ' "${_decl}" | head -n 1 | sed 's/^base_pin: //')"
+    _from="$(grep -E '^FROM ' "${_cf}" | head -n 1 | cut -d' ' -f2)"
+    _want="$(grep -E '^(DEBIAN_IMAGE|DEBIAN_FORKY_IMAGE)=' "${_pinfile}" | cut -d= -f2)"
+    if [[ -n "${_want}" && "${_from}" == "${_want}" ]]; then
+        ok "FROM matches declared base_pin: ${tool_job}"
+    else
+        bad "FROM diverges from declared base_pin: ${tool_job}"
+    fi
+done
+unset _decl _cf _pinfile _from _want
+# Negative control: a pin-only drift must break the same FROM == pin
+# comparison the build assert relies on (guards against a tautological
+# check that passes whatever the pin says). Uses a TMPDIR copy so the
+# repo pins stay untouched.
+_negdir="$(mktemp -d)"
+cp tools/tool-images/base-forky.pin "${_negdir}/"
+sed -i -E 's/@sha256:[0-9a-f]{64}/@sha256:0000000000000000000000000000000000000000000000000000000000000000/' "${_negdir}/base-forky.pin"
+_negwant="$(grep -E '^DEBIAN_FORKY_IMAGE=' "${_negdir}/base-forky.pin" | cut -d= -f2)"
+_negfrom="$(grep -E '^FROM ' tools/tool-images/dxp4800-samba.Containerfile | head -n 1 | cut -d' ' -f2)"
+if [[ "${_negfrom}" == "${_negwant}" ]]; then
+    bad "pin-drift negative control passed silently (comparison is tautological)"
+else
+    ok "pin-only drift breaks the FROM == pin comparison (negative control)"
+fi
+rm -rf "${_negdir}"
+unset _negdir _negwant _negfrom
 if grep -qE '^ENTRYPOINT \["smartctl"\]' tools/tool-images/dxp4800-smart.Containerfile \
     && grep -qE '^ENTRYPOINT \["borg"\]' tools/tool-images/dxp4800-borg.Containerfile; then
     ok "smart/borg keep their entrypoints (smoke contract)"
@@ -3069,14 +3120,14 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images publish builds the nine non-samba apps incl notify channel images"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line\]' "app-images verify/publish builds the ten non-samba apps incl versitygw"
 check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
 # Eighteenth-review item 1: dispatch validation is membership in the
-# actually-building set (publish matrix + publish-samba legs), executed by
-# tools/tool-images/validate-dispatch.sh — the workflow calls the script,
-# and this gate executes (not greps) the identical code.
+# actually-building set (verify/publish matrices + samba legs), executed
+# by tools/tool-images/validate-dispatch.sh — the workflow calls the
+# script, and this gate executes (not greps) the identical code.
 check_grep .github/workflows/app-images.yml "validate-dispatch.sh" "dispatch validation runs the shared script (executed, not inlined)"
-check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: null" "versitygw stays declaration-only (no image to publish)"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: dxp4800-versitygw.Containerfile" "versitygw names its real Containerfile (no stub)"
 echo "== eighteenth-review item 1 dispatch validation real-run =="
 _D18D="$(mktemp -d)"
 # A containerfile-having but unpublished declaration (the reviewer's repro
@@ -3089,18 +3140,19 @@ if ./tools/tool-images/validate-dispatch.sh --app zznew --images-dir "${_D18D}" 
 else
     ok "dispatch gate rejects a containerfile-having but unpublished declaration (zznew fails loud)"
 fi
-# Declaration-only stub against the real tree: versitygw must fail loud
-# and name the reason (read back, not just rc). Capture-then-grep: a live
-# `| grep -q` pipe dies with SIGPIPE 141 under pipefail (banned by the
-# SC2337 gate below).
-_VERS_OUT="$(./tools/tool-images/validate-dispatch.sh --app versitygw 2>&1 || true)"
-if grep -q "not publishable" <<< "${_VERS_OUT}"; then
-    ok "dispatch gate rejects the versitygw stub loud with the reason"
+# Versitygw against the real tree: it is a published app now, so the
+# dispatch gate must accept it (rc=0 naming the app). Capture-then-grep:
+# a live `| grep -q` pipe dies with SIGPIPE 141 under pipefail (banned
+# by the SC2337 gate below).
+_VERS_RC=0
+_VERS_OUT="$(./tools/tool-images/validate-dispatch.sh --app versitygw 2>&1)" || _VERS_RC=$?
+if [[ "${_VERS_RC}" == "0" ]] && grep -q "dispatch app: versitygw" <<< "${_VERS_OUT}"; then
+    ok "dispatch gate accepts the published versitygw app"
 else
-    bad "dispatch gate must reject the versitygw stub loud with the reason"
+    bad "dispatch gate must accept the published versitygw app"
 fi
 # Executable members keep passing (no overreach into the shipping flow).
-for _a in all samba smart ldap; do
+for _a in all samba smart ldap versitygw; do
     if ./tools/tool-images/validate-dispatch.sh --app "${_a}" >/dev/null 2>&1; then
         ok "dispatch gate passes executable target '${_a}'"
     else
@@ -3113,11 +3165,40 @@ else
     ok "dispatch gate rejects unknown app bogus00"
 fi
 rm -rf "${_D18D}"
-check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch\]" "publishing jobs gate on validate-dispatch (invalid input fails before any leg runs)"
-if grep -q "needs: \[validate-dispatch, publish-samba\]" .github/workflows/app-images.yml; then
-    ok "samba cells gate on validate-dispatch plus publish-samba"
+check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch, detect" "verify/publish legs gate on validate-dispatch plus detect (invalid input fails before any leg runs)"
+if grep -q "needs: \[validate-dispatch, detect, verify-samba\]" .github/workflows/app-images.yml; then
+    ok "samba cells gate on validate-dispatch plus detect plus verify-samba"
 else
-    bad "samba cells must gate on validate-dispatch plus publish-samba"
+    bad "samba cells must gate on validate-dispatch plus detect plus verify-samba"
+fi
+# NAS-8: workflows start unconditionally (no trigger paths filters, so
+# required checks are never absent), detection is scripted and tested,
+# and one gate job aggregates each workflow.
+if grep -qE '^[[:space:]]*paths(-ignore)?:' .github/workflows/app-images.yml .github/workflows/ci.yml; then
+    bad "workflows must start unconditionally (NAS-8: trigger paths filters forbid required checks)"
+else
+    ok "workflows start unconditionally (NAS-8: no trigger paths filters)"
+fi
+check_grep .github/workflows/app-images.yml 'name: detect changed scopes' "app-images classifies changes in a detect job (NAS-8)"
+check_grep .github/workflows/ci.yml 'name: detect changed scopes' "ci classifies changes in a detect job (NAS-8)"
+check_grep .github/workflows/app-images.yml 'name: app-images gate' "app-images aggregates in one gate job (NAS-8 required check)"
+check_grep .github/workflows/ci.yml 'name: ci gate' "ci aggregates in one gate job (NAS-8 required check)"
+check_grep .github/workflows/app-images.yml 'check-gate.sh' "app-images gate executes the shared verdict script (NAS-8)"
+check_grep .github/workflows/ci.yml 'check-gate.sh' "ci gate executes the shared verdict script (NAS-8)"
+check_grep .github/workflows/app-images.yml 'gate-expects.sh' "app-images gate computes expectations from the tested script (NAS-8)"
+check_grep .github/workflows/ci.yml 'gate-expects.sh' "ci gate computes expectations from the tested script (NAS-8)"
+check_grep .github/workflows/app-images.yml 'needs: \[validate-dispatch, detect, verify\]' "publish legs need the verify leg (NAS-8: never publish unverified bytes)"
+check_grep .github/workflows/app-images.yml 'needs: \[validate-dispatch, detect, verify-samba\]' "samba publish needs the verify-samba leg (NAS-8)"
+if grep -q 'permissions:' .github/workflows/app-images.yml; then
+    # The verify legs must not hold publish permission (a PR run cannot
+    # push even if a step condition drifts); only publish legs may.
+    _verify_perm="$(awk '/^  verify:/,/^  publish:/' .github/workflows/app-images.yml | grep -c 'packages: write' || true)"
+    _verify_samba_perm="$(awk '/^  verify-samba:/,/^  publish-samba:/' .github/workflows/app-images.yml | grep -c 'packages: write' || true)"
+    if [[ "${_verify_perm}" == "0" && "${_verify_samba_perm}" == "0" ]]; then
+        ok "verify legs hold no publish permission (NAS-8: PRs cannot push by token)"
+    else
+        bad "verify legs must not hold packages:write (NAS-8 verify/publish split)"
+    fi
 fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
@@ -3127,12 +3208,12 @@ check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a stan
 check_grep tools/tool-images/dxp4800-samba.sh 'kerberos method = dedicated keytab' "samba trusts the KDC keytab (dedicated keytab method)"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
 # LDAP directory gates (identity台帳 + password source of truth).
-check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.14-p0' "ldap pins the forky OpenLDAP suite (2.6.14)"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.16-p0' "ldap pins the forky OpenLDAP suite (2.6.16)"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'user: 1734' "ldap runs as the dedicated non-root uid 1734"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'capabilities_max: \[NET_BIND_SERVICE\]' "ldap grants only NET_BIND_SERVICE"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'expect: "SMOKE-OK"' "ldap declares the sync/ldaps/backup smoke"
-check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd=2\.6\.14\+dfsg-2\+b1' "ldap Containerfile pins slapd exactly"
-check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd-contrib=2\.6\.14\+dfsg-2\+b1' "ldap Containerfile pins slapd-contrib (smbk5pwd) exactly"
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd=2\.6\.16\+dfsg-1' "ldap Containerfile pins slapd exactly"
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd-contrib=2\.6\.16\+dfsg-1' "ldap Containerfile pins slapd-contrib (smbk5pwd) exactly"
 check_grep tools/tool-images/dxp4800-ldap.Containerfile 'USER 1734' "ldap image runs as USER 1734 (non-root)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'smbk5pwd-enable krb5' "ldap enables the smbk5pwd krb5 sync (Heimdal-only by construction)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'constraint_attribute krb5Key' "ldap refuses password changes loud without the KDC master key (constraint overlay)"
@@ -3351,7 +3432,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3420,13 +3501,13 @@ for tool_job in ${BUILT_JOBS}; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: ten built images
-# (bijection) plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 10 \
+# Declaration <-> Containerfile relation: eleven built images, no
+# declared-only stubs (bijection).
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 11 \
     && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
-    ok "ten Containerfiles, eleven declarations (10 built + versitygw)"
+    ok "eleven Containerfiles, eleven declarations (bijection, no stubs)"
 else
-    bad "Containerfile/declaration count broke (want 10 Containerfiles + 11 declarations)"
+    bad "Containerfile/declaration count broke (want 11 Containerfiles + 11 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE
@@ -3482,28 +3563,24 @@ check_grep tools/tool-images/dxp4800-samba.sh 'GROUPS_' "entrypoint parses the G
 check_grep rust/dxp4800-outbox/src/lib.rs 'CORRUPT record' "outbox reports corrupt records loudly (minor)"
 check_grep rust/dxp4800-site/src/fetch/txn.rs '\.site-sha write failed' "fetch fails loud when the SHA marker cannot be written (minor)"
 check_grep updater/update.sh 'UKI read-back hash verified' "updater verifies installed UKI bytes by hash (minor)"
-# Declared-only apps carry the contract without a local build.
-DECLARED_ONLY_JOBS="versitygw"
-for tool_job in ${DECLARED_ONLY_JOBS}; do
-    decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
-    if [[ -f "${decl}" ]] \
-        && grep -qE "^app: ${tool_job}$" "${decl}" \
-        && grep -qE "^model: (job|service)$" "${decl}" \
-        && grep -qE "^capabilities_max: " "${decl}" \
-        && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:" "${decl}" \
-        && grep -qE "^network:$" "${decl}" \
-        && grep -qE "^params:" "${decl}"; then
-        ok "declared-only app has a contract: ${tool_job}"
-    else
-        bad "declared-only app lacks a contract: ${tool_job}"
-    fi
-done
-# The stub pins itself shut (validation rejects enabling it); the samba
-# healthcheck:none carries its reason in the declaration, not tribal lore.
-if grep -qE "^enableable: false$" tools/tool-images/dxp4800-versitygw.app.yaml; then
-    ok "versitygw stub is disable-fixed (enableable: false)"
+# No declared-only stubs remain: every declaration names a real
+# Containerfile present on disk (the bijection count above pins the
+# totals; the build script fails closed on a missing Containerfile).
+_STUBS="$(grep -rL '^containerfile: dxp4800-.*\.Containerfile$' tools/tool-images/dxp4800-*.app.yaml || true)"
+if [[ -z "${_STUBS}" ]]; then
+    ok "every declaration names a real Containerfile (no stubs)"
 else
-    bad "versitygw stub lacks the disable pin (enableable: false)"
+    bad "declaration without a real Containerfile: ${_STUBS}"
+fi
+# Versitygw is a real buildable app now (validation accepts enabling
+# it); the samba healthcheck:none carries its reason in the
+# declaration, not tribal lore.
+if grep -qE "^enableable: true$" tools/tool-images/dxp4800-versitygw.app.yaml \
+    && grep -qE "^containerfile: dxp4800-versitygw\.Containerfile$" tools/tool-images/dxp4800-versitygw.app.yaml \
+    && ! grep -qE "^version: 0\.0\.0-p0$" tools/tool-images/dxp4800-versitygw.app.yaml; then
+    ok "versitygw is enabled-buildable (enableable: true, real image)"
+else
+    bad "versitygw is not enabled-buildable (want enableable: true + real image)"
 fi
 if grep -qE "^healthcheck: none$" tools/tool-images/dxp4800-samba.app.yaml \
     && grep -qiE "no-container-probe|no in-container.*probe|deliberate" \

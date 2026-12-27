@@ -2,19 +2,25 @@
 #
 # Server certificates are Let's Encrypt by principle (alpha.15.1
 # review): this app issues and renews one key+certificate per
-# application (LDAP now, VersityGW next, OIDC later) with DNS-01
+# application (ldap, versitygw; OIDC later) with DNS-01
 # through Cloudflare, ARI-driven renewal, and ECDSA P-384 keys.
 # The site-generated CA in the LDAP app stays only as the migration
 # fallback (tls_source=site-ca); flipping an app to
 # tls_source=letsencrypt consumes the material below and fails loud
 # when it is missing/invalid (never silent fallback).
 #
-# Certificate shape (per app, separate key):
+# Certificate shape (per service, separate key):
 #   SAN = <primary_fqdn>, <service>.<short-host>, <service>.<dns_zone>
 #   e.g. nas102.example.test, ldap.nas102.example.test,
 #   ldap.example.test (the failover ldaps name). The nas102 name is
 #   shared across services by design (accepted spoofing scope); the
 #   per-service names keep the blast radius explicit.
+# Service-to-hostname mapping: the service name is the bundle directory,
+# not necessarily the public endpoint. Service `versitygw` terminates
+# the public S3 endpoint s3.<dns_zone>, so its bundle carries that name
+# as one extra SAN (triple + s3.<dns_zone>, four total); ldap keeps its
+# exact triple. Failures are per-service (one bad service never removes
+# or blocks another's bundle).
 # Key type is ECDSA P-384 (lego v5.9+ defaults to EC384; the smoke
 # asserts it). Renewal runs daily: lego consults ARI (renewalInfo)
 # first, then its dynamic clock (~1/3 of lifetime left, i.e. ~2/3
@@ -94,8 +100,8 @@ params:
   - name: services
     type: string-list
     item_pattern: "^[a-z][a-z0-9-]{0,31}$"
-    default: ["ldap"]
-    description: "services to issue (one directory per name under output_host_dir; versitygw/oidc join later)"
+    default: ["ldap", "versitygw"]
+    description: "services to issue (one directory + separate key per name under output_host_dir; oidc joins later)"
   - name: acme_email
     type: string
     default: admin@home.arpa
@@ -139,8 +145,8 @@ scan_waivers:
   # attacker steering a privileged account-tool call plus a symlink race.
   # This image runs no AccountsService, has no local users, and its
   # privileged account-tool calls (if any) consume operator secrets only.
-  # REMOVE when the base carries the fix (trixie 1:4.17.5-0+deb13u1 at the
-  # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
+  # REMOVE when forky carries shadow >= 1:4.20.5 (new forky pin still
+  # 1:4.20.4-1, verified in the base layer 2026-12-27; fix in sid only).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
 secrets:

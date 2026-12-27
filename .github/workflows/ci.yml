@@ -6,25 +6,15 @@ on:
     # The Release is the supported distribution channel; CI artifacts are
     # debug-only (90-day retention, no stable URL).
     tags: ['v*']
-    # Docs-only changes skip the whole pipeline (no code, image or test
-    # input changed). Merge-gate note: branch protection "required checks"
-    # stay absent on such runs — either exempt docs-only PRs from the
-    # requirement or merge them with an explicit bypass. Tag releases are
-    # always cut from code-change commits, so the filter never skips a
-    # publish.
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-      - 'LICENSE'
-      - 'NOTICE'
+    # NAS-8: no paths-ignore here. This workflow always starts; the
+    # detect job classifies the changed files and every heavy job takes
+    # its run/skip verdict from a job-side `if`. Docs-only runs execute
+    # only lint + gate to green. Tag releases always cut from code-change
+    # commits, so detection never skips a publish.
   pull_request:
     branches: [main]
-    # Same docs-only skip as push above (same merge-gate caveat).
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-      - 'LICENSE'
-      - 'NOTICE'
+    # Same always-start rule as push above: detection (not the trigger)
+    # decides what runs.
   # Manual re-runs for transient infra flakes (runner startup failures,
   # snapshot CDN hiccups): the Actions "Run workflow" button. A dispatched
   # run builds and tests like a PR run; the tag-only publish-release job
@@ -55,6 +45,73 @@ env:
   QUADLET_VERSION: "5.4.2+ds1-2+b3"
   QUADLET_DEB_SHA256: "c135b9a6e9dac8c159369abde0d7ae16b8565af02bf9438019e54c36797d28c7"
 jobs:
+  # NAS-8 change detection: exactly one place decides what runs. The
+  # classification lives in tools/ci/detect-changes.sh (locally
+  # unit-tested, including negative cells); this job only feeds it the
+  # changed-file list and publishes the verdict as outputs. Detector
+  # errors yield run_*=1 (fail open: the script exits 0), so a broken
+  # detector runs everything instead of silently skipping.
+  detect:
+    name: detect changed scopes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_os: ${{ steps.detect.outputs.run_os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed files
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          {
+          if [[ "${EVENT}" == "workflow_dispatch" ]]; then
+            # A manual re-run builds and tests like a PR run; classify
+            # nothing and run everything (the tag-only publish-release
+            # job stays gated on refs/tags/v*, so it can never publish).
+            echo "run_app_verify=1"
+            echo "run_app_publish=1"
+            echo "run_os=1"
+            echo "reason=workflow_dispatch (manual re-run: full pipeline)"
+          elif [[ "${EVENT}" == "pull_request" && -n "${BASE_SHA}" ]]; then
+            if git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt; then
+              ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt
+            else
+              # Fail open, never silent: a broken detector runs everything.
+              echo "run_app_verify=1"
+              echo "run_app_publish=1"
+              echo "run_os=1"
+              echo "reason=detect-error: git diff failed (fail open)"
+            fi
+          else
+            if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
+              echo "run_app_verify=1"
+              echo "run_app_publish=1"
+              echo "run_os=1"
+              echo "reason=push without parent (fail open)"
+            else
+              if git diff --name-only "${BEFORE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt; then
+                ./tools/ci/detect-changes.sh --files-from /tmp/changed.txt
+              else
+                # Fail open, never silent: a broken detector runs everything.
+                echo "run_app_verify=1"
+                echo "run_app_publish=1"
+                echo "run_os=1"
+                echo "reason=detect-error: git diff failed (fail open)"
+              fi
+            fi
+          fi
+          } >> "${GITHUB_OUTPUT}"
+          cat "${GITHUB_OUTPUT}"
   lint:
     name: lint and static checks
     runs-on: ubuntu-24.04
@@ -100,7 +157,14 @@ jobs:
         run: |
           set -euo pipefail
           cd /tmp
-          curl -fsSL -o elan-init.sh \
+          # NAS-21 point fix: transient raw.githubusercontent 503s (like
+          # the 15:37Z one on this PR) fail the required lint gate with
+          # no retry. Finite retries, loud on exhaustion; the sha256 pin
+          # below still fails closed, and a checksum mismatch is never
+          # retried (curl only retries the transfer). The systematic
+          # sweep of every external download stays NAS-21 work.
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 30 -o elan-init.sh \
             "https://raw.githubusercontent.com/leanprover/elan/${ELAN_TAG}/elan-init.sh"
           printf '%s  elan-init.sh\n' "${ELAN_INIT_SHA256}" | sha256sum -c -
           sh ./elan-init.sh -y --default-toolchain none
@@ -205,6 +269,12 @@ jobs:
   # release can never ship unlinted code.
   build:
     name: build artifacts (image + tarball + UKIs)
+    # NAS-8: runs only when the detector sees OS-side changes; fails open
+    # (runs) when detection itself broke.
+    needs: [detect]
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -278,7 +348,7 @@ jobs:
         # change — skeleton, scripts, config — changes the key and rebuilds
         # from scratch. Shallow checkout still carries the HEAD tree.
         id: builder-hash
-        run: echo "hash=$(git rev-parse HEAD:builder)" >> "${GITHUB_OUTPUT}"
+        run: echo "hash=$(git rev-parse HEAD:builder)"
       - name: Restore mkosi build cache
         # Same release-safety rule as the apt cache above: skipped entirely
         # on tags at runtime (`if:`), and the `lookup-only` expression proves
@@ -504,7 +574,14 @@ jobs:
     name: verify tarball contents + updater proofs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1079,7 +1156,14 @@ jobs:
     name: QEMU boot and md-ESP bless tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1187,7 +1271,14 @@ jobs:
     name: QEMU deployed-slot acceptance test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1287,7 +1378,14 @@ jobs:
     name: QEMU single-lung root boot (T2/T3)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1395,7 +1493,14 @@ jobs:
     name: QEMU host identity (A/B) test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1498,7 +1603,14 @@ jobs:
     name: QEMU rollback on gate failure (scenario A)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1599,7 +1711,14 @@ jobs:
     name: QEMU rollback on kernel panic (scenario B)
     runs-on: ubuntu-24.04
     timeout-minutes: 12
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1682,7 +1801,14 @@ jobs:
     name: QEMU same-version redeploy (scenario C)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1772,7 +1898,14 @@ jobs:
     # Tightening further risks timeout-rerun cycles (scenario C hit the
     # 20-min ceiling once under TCG) which cost more than the timeout.
     timeout-minutes: 30
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -1892,7 +2025,14 @@ jobs:
     # ~8 min expected; 20 min stays as headroom (same KVM
     # fail-fast rule as the sibling QEMU jobs).
     timeout-minutes: 20
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -2004,7 +2144,14 @@ jobs:
     # 17th-round "prefix≈9m + scenario≈7m" partition is retracted as
     # unmeasured; the phase-marker breakdown above replaces it.
     timeout-minutes: 25
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -2099,7 +2246,14 @@ jobs:
     # ~15 min expected; 25 min stays as headroom (same KVM fail-fast rule
     # as the sibling QEMU jobs).
     timeout-minutes: 25
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -2194,7 +2348,14 @@ jobs:
     # min expected; 30 min stays as headroom (same KVM fail-fast rule as
     # the sibling QEMU jobs).
     timeout-minutes: 30
-    needs: [build]
+    needs: [build, detect]
+    # NAS-8: same detector verdict as build, plus the build must
+    # have succeeded (artifacts to consume); fails open when
+    # detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && needs.build.result == 'success'
     permissions:
       contents: read
     steps:
@@ -2287,11 +2448,21 @@ jobs:
   # This is the ONLY job with write access; everything else stays read-only.
   publish-release:
     name: publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # NAS-8: tag-only release stays tag-gated, and needs the detector's OS
+    # verdict (a docs-only tag still publishes: tags are always cut from
+    # code-change commits, so run_os is 1 there in practice). Fails open
+    # when detection broke, but never without built+verified artifacts.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.build.result == 'success'
+      && needs.verify-artifacts.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs:
       - lint
+      - detect
       - build
       - qemu-boot-md
       - qemu-deployed
@@ -2472,3 +2643,79 @@ jobs:
           else
             gh release create "${TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi
+  # NAS-8 aggregate gate: the single stable required check for this
+  # workflow (branch protection needs only `lint` + `ci-gate`, never the
+  # QEMU cells, so job renames stop forcing protection updates). Runs
+  # always and verifies that every job the detector asked for succeeded
+  # while every skipped job was legitimately skipped. The tag-only
+  # publish-release leg is expected only on tag refs with an OS verdict.
+  gate:
+    name: ci gate
+    needs:
+      - detect
+      - lint
+      - build
+      - verify-artifacts
+      - qemu-boot-md
+      - qemu-deployed
+      - qemu-degraded-root
+      - qemu-hostid
+      - qemu-rollback-gate
+      - qemu-rollback-panic
+      - qemu-rollback-samever
+      - qemu-gitops
+      - qemu-gitops-9a
+      - qemu-gitops-9b
+      - qemu-gitops-9c
+      - qemu-forward-compat
+      - publish-release
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Aggregate job results (fail closed on unjustified skip)
+        # All ${{ }} expansions stay in env (data), never inline in the
+        # script: zizmor template-injection forbids expanding
+        # needs/outputs/ref values into executable code.
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DETECT_OS: ${{ needs.detect.outputs.run_os }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "${DETECT_RESULT}" == "success" ]]; then
+            DET_FAILED=0
+          else
+            # A broken detector fails open: expect everything, so skipped
+            # jobs fail this gate instead of silently passing.
+            echo "gate: detect did not succeed (result=${DETECT_RESULT}); expecting everything"
+            DET_FAILED=1
+          fi
+          ARGS=()
+          while IFS='=' read -r scope want; do
+            [[ -n "${scope}" ]] || continue
+            ARGS+=(--expect "${scope}=${want}")
+          done < <(./tools/ci/gate-expects.sh \
+            --workflow ci --event "${EVENT_NAME}" \
+            --ref "${REF_NAME}" \
+            --detect-os "${DETECT_OS}" \
+            --detect-failed "${DET_FAILED}")
+          while IFS=$'\t' read -r job result; do
+            case "${job}" in
+              detect|lint) scope="static" ;;
+              build|verify-artifacts|qemu-*) scope="os" ;;
+              publish-release) scope="publish" ;;
+              gate) continue ;;
+              *) echo "gate: FAIL (unknown job '${job}' in needs graph)" >&2; exit 1 ;;
+            esac
+            ARGS+=(--result "${scope}:${job}=${result}")
+          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.result)"' <<<"${NEEDS_JSON}")
+          ./tools/ci/check-gate.sh "${ARGS[@]}"

@@ -12,14 +12,14 @@
 # supported). kdc/kadmind/kpasswdd come from heimdal-kdc; kadmin/kinit/
 # ktutil/klist from heimdal-clients; ldap-utils gives the ldappasswd/
 # ldapadd read-backs. The suite is pinned exactly.
-FROM docker.io/library/debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05
+FROM docker.io/library/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d5238d01301ff307429a3f0ca9f3fbd0015c
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
         heimdal-kdc=7.8.git20240113.1b4565a+dfsg-2 \
         heimdal-clients=7.8.git20240113.1b4565a+dfsg-2 \
-        ldap-utils=2.6.14+dfsg-2+b1 \
+        ldap-utils=2.6.16+dfsg-1 \
         openssl \
         procps \
         ca-certificates \
