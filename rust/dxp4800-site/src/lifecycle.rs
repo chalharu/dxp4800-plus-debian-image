@@ -690,7 +690,7 @@ fn network_exists(podman: &str) -> bool {
 /// stay parallel-safe: ambient `DXP4800_*` mutation races parallel
 /// test threads.
 pub(crate) fn read_bridge_dns_enabled(podman: &str, fixture: bool) -> Result<Option<bool>, String> {
-    let out = std::process::Command::new(podman)
+    let out = match std::process::Command::new(podman)
         .args([
             "network",
             "inspect",
@@ -699,7 +699,17 @@ pub(crate) fn read_bridge_dns_enabled(podman: &str, fixture: bool) -> Result<Opt
             "{{.DNSEnabled}}",
         ])
         .output()
-        .map_err(|e| format!("bridge network: cannot inspect dxp4800-net ({e})"))?;
+    {
+        Ok(out) => out,
+        Err(e) => {
+            if fixture {
+                return Ok(None);
+            }
+            return Err(format!(
+                "bridge network: cannot inspect dxp4800-net ({e})"
+            ));
+        }
+    };
     if !out.status.success() {
         if fixture {
             return Ok(None);
@@ -713,17 +723,31 @@ pub(crate) fn read_bridge_dns_enabled(podman: &str, fixture: bool) -> Result<Opt
                 .collect::<String>()
         ));
     }
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "true" => Ok(Some(true)),
-        "false" => Ok(Some(false)),
-        other => {
+    match parse_dns_enabled_output(&String::from_utf8_lossy(&out.stdout)) {
+        Some(v) => Ok(Some(v)),
+        None => {
             if fixture {
                 return Ok(None);
             }
             Err(format!(
-                "bridge network: cannot parse DNSEnabled value {other:?} for dxp4800-net; refusing bridge app startup over an unverified network"
+                "bridge network: cannot parse DNSEnabled value {:?} for dxp4800-net; refusing bridge app startup over an unverified network",
+                String::from_utf8_lossy(&out.stdout).trim()
             ))
         }
+    }
+}
+
+/// Pure parse of the `podman network inspect --format {{.DNSEnabled}}`
+/// output. Kept separate so the full value matrix is unit-testable
+/// without spawning processes: exec of a freshly-written stub script
+/// fails nondeterministically with ETXTBSY under contention (see
+/// proofs/alpha16/ExecCoherence.lean), so unit tests only exec
+/// pre-existing binaries and cover canned outputs purely here.
+pub(crate) fn parse_dns_enabled_output(out: &str) -> Option<bool> {
+    match out.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 
@@ -954,37 +978,37 @@ mod tests {
 
     #[test]
     fn bridge_dns_readback_parses_live_flag() {
-        // Parallel-safe: the mode is an explicit parameter, so this
-        // test never touches ambient DXP4800_* env (which races other
-        // test threads).
-        let root = net_root("read");
-        let pod_true = stub_bin(&root, "pod-true", "echo true");
-        assert_eq!(
-            read_bridge_dns_enabled(&pod_true, false).unwrap(),
-            Some(true)
-        );
-        assert_eq!(
-            read_bridge_dns_enabled(&pod_true, true).unwrap(),
-            Some(true)
-        );
-        let pod_false = stub_bin(&root, "pod-false", "echo false");
-        assert_eq!(
-            read_bridge_dns_enabled(&pod_false, false).unwrap(),
-            Some(false)
-        );
-        // Failure to inspect is loud in production (no silent bridge).
-        let pod_fail = stub_bin(&root, "pod-fail", "echo boom >&2\nexit 1");
-        let err = read_bridge_dns_enabled(&pod_fail, false)
+        // Pure value matrix: no processes spawned.
+        assert_eq!(parse_dns_enabled_output("true"), Some(true));
+        assert_eq!(parse_dns_enabled_output("true\n"), Some(true));
+        assert_eq!(parse_dns_enabled_output("  false  \n"), Some(false));
+        for unparseable in ["", "\n", "dxp4800br0", "True", "1", "null", "[]"] {
+            assert_eq!(
+                parse_dns_enabled_output(unparseable),
+                None,
+                "must not parse {unparseable:?}"
+            );
+        }
+        // Spawn behavior uses pre-existing binaries only: exec of a
+        // freshly-written stub script fails nondeterministically with
+        // ETXTBSY under contention (see
+        // proofs/alpha16/ExecCoherence.lean), so unit tests never do it.
+        // /bin/true exits 0 with empty output: unparseable.
+        assert_eq!(read_bridge_dns_enabled("/bin/true", true).unwrap(), None);
+        let err = read_bridge_dns_enabled("/bin/true", false)
+            .expect_err("empty inspect output must fail loud outside fixtures");
+        assert!(err.contains("cannot parse DNSEnabled"), "{err}");
+        // /bin/false exits nonzero.
+        assert_eq!(read_bridge_dns_enabled("/bin/false", true).unwrap(), None);
+        let err = read_bridge_dns_enabled("/bin/false", false)
             .expect_err("failed inspect must fail loud outside fixtures");
         assert!(err.contains("refusing bridge app startup"), "{err}");
-        // ...but skipped in fixture mode, where podman is a stub.
-        assert_eq!(read_bridge_dns_enabled(&pod_fail, true).unwrap(), None);
-        let pod_garbage = stub_bin(&root, "pod-garbage", "echo dxp4800br0");
-        assert_eq!(read_bridge_dns_enabled(&pod_garbage, true).unwrap(), None);
-        let err = read_bridge_dns_enabled(&pod_garbage, false)
-            .expect_err("unparseable flag must fail loud outside fixtures");
-        assert!(err.contains("cannot parse DNSEnabled"), "{err}");
-        let _ = std::fs::remove_dir_all(&root);
+        // A missing binary fails to spawn: loud outside fixtures.
+        let missing = "/nonexistent-dxp4800-podman-binary";
+        assert_eq!(read_bridge_dns_enabled(missing, true).unwrap(), None);
+        let err = read_bridge_dns_enabled(missing, false)
+            .expect_err("spawn failure must fail loud outside fixtures");
+        assert!(err.contains("cannot inspect"), "{err}");
     }
 
     #[test]
