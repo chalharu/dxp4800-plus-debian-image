@@ -32,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
     && curl -fsSL -o /tmp/wsdd2.deb "https://deb.debian.org/debian/pool/main/w/wsdd2/wsdd2_1.8.7+dfsg-1.2_amd64.deb" \
-    && echo "409bb6849587b4aac4fe3ad7873e6bebb79472f4d0a90cca451d115adfd0dbaa6  /tmp/wsdd2.deb" | sha256sum -c - \
+    && echo "409bb6849587b4aac4fe3ad7873ebebb79472f4d0a90cca451d115adfd0dbaa6  /tmp/wsdd2.deb" | sha256sum -c - \
     && apt-get install -y --no-install-recommends /tmp/wsdd2.deb \
     && rm -f /tmp/wsdd2.deb \
     && rm -rf /var/lib/apt/lists/*
@@ -50,7 +50,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
     && curl -fsSL -o /tmp/wsdd2.deb "https://deb.debian.org/debian/pool/main/w/wsdd2/wsdd2_1.8.7+dfsg-1.2_amd64.deb" \
-    && echo "409bb6849587b4aac4fe3ad7873e6bebb79472f4d0a90cca451d115adfd0dbaa6  /tmp/wsdd2.deb" | sha256sum -c - \
+    && echo "409bb6849587b4aac4fe3ad7873ebebb79472f4d0a90cca451d115adfd0dbaa6  /tmp/wsdd2.deb" | sha256sum -c - \
     && apt-get install -y --no-install-recommends /tmp/wsdd2.deb \
     && rm -f /tmp/wsdd2.deb \
     && rm -rf /var/lib/apt/lists/*

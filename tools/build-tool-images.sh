@@ -1096,6 +1096,11 @@ smoke_versitygw_hostside() {
         -out "${work}/tls/cert.pem" 2>/dev/null \
         || { echo "error: smoke server certificate signing failed" >&2; rm -rf "${work}"; trap - RETURN; return 1; }
     cp "${work}/tls/ca.pem" "${work}/tls/chain.pem"
+    # Throwaway fixture only (never a real secret): openssl writes
+    # private keys 0600 root-owned, but the smoke container reads the
+    # bundle as uid 1732. World-readable here keeps the loud-fail
+    # semantics under test; production bundles stay 0640 group 1734.
+    chmod 644 "${work}/tls/key.pem"
     # 1. Offline half in the image (version + bundle asserts).
     out="$("${BUILDER}" run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE \
         -v "${work}/tls:/tls-le/versitygw:ro" \
@@ -1221,6 +1226,7 @@ smoke_versitygw_hostside() {
         -days 2 -extensions v3_req -extfile "${work}/wrongname/san.cnf" \
         -out "${work}/wrongname/cert.pem" 2>/dev/null || return 1
     cp "${work}/tls/ca.pem" "${work}/wrongname/chain.pem"
+    chmod 644 "${work}/wrongname/key.pem" # throwaway fixture (see above)
     neg_case "san-mismatch" "${work}/wrongname" "leaf lacks SAN" || return 1
     # Expired leaf: zero-day validity is already past at first use.
     mkdir -p "${work}/expired"
@@ -1232,6 +1238,7 @@ smoke_versitygw_hostside() {
         -days 0 -extensions v3_req -extfile "${work}/tls/san.cnf" \
         -out "${work}/expired/cert.pem" 2>/dev/null || return 1
     cp "${work}/tls/ca.pem" "${work}/expired/chain.pem"
+    chmod 644 "${work}/expired/key.pem" # throwaway fixture (see above)
     neg_case "expired-leaf" "${work}/expired" "leaf is expired (renew first)" || return 1
     # Key mismatch: the leaf's key replaced with another keypair's.
     mkdir -p "${work}/mismatch"
