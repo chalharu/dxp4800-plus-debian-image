@@ -4,6 +4,7 @@ output/
 build/
 dist/
 rust/target/
+tools/tool-images/wrappers/target/
 # rust/Cargo.lock IS committed: every dependency is pinned `=X.Y.Z` and
 # the lock makes CI builds resolve byte-identically (cargo --locked is
 # used by the static gate and the release build).

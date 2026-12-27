@@ -83,17 +83,18 @@ RUN RUSTUP_VERSION="1.28.2" \
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN rustup target add x86_64-unknown-linux-musl
 WORKDIR /tmp/wrappers
-COPY wrappers/dxp4800-versitygw.rs wrappers/cert.rs ./
+COPY wrappers/Cargo.toml wrappers/Cargo.lock ./
+COPY wrappers/dxp4800-lego.rs wrappers/dxp4800-versitygw.rs wrappers/dxp4800-exec-dns.rs wrappers/cert.rs ./
 COPY wrappers/testdata ./testdata/
-# Unit tests run at build time (DER fixtures, pin shape): green here or
-# no image.
-RUN rustc --edition 2021 --test -O -o /tmp/vgw-unit-test dxp4800-versitygw.rs \
-    && /tmp/vgw-unit-test \
-    && rustc --edition 2021 -O --target x86_64-unknown-linux-musl \
-        -C linker=musl-gcc \
-        -o /tmp/fetched-wrapper dxp4800-versitygw.rs \
-    && if file /tmp/fetched-wrapper | grep -q 'dynamically linked'; then echo "wrapper is dynamically linked" >&2; exit 1; fi \
-    && rm -f /tmp/vgw-unit-test
+# The wrappers are a real Cargo crate with no dependencies, so the
+# whole build works with no registry access (--offline): unit tests
+# (DER fixtures, pin shape) and the static binary come from cargo —
+# green here or no image.
+RUN cargo test --offline --locked \
+    && RUSTFLAGS="-C linker=musl-gcc" cargo build --offline --locked --release \
+        --target x86_64-unknown-linux-musl \
+    && cp target/x86_64-unknown-linux-musl/release/dxp4800-versitygw /tmp/fetched-wrapper \
+    && if file /tmp/fetched-wrapper | grep -q 'dynamically linked'; then echo "wrapper is dynamically linked" >&2; exit 1; fi
 
 # Stage 3 (runtime): distroless + versitygw + wrapper + CA bundle only.
 # No shell, no python3, no openssl/curl, and no shadow (passwd) at all,

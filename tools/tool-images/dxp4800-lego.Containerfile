@@ -80,24 +80,21 @@ RUN RUSTUP_VERSION="1.28.2" \
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN rustup target add x86_64-unknown-linux-musl
 WORKDIR /tmp/wrappers
-COPY wrappers/dxp4800-lego.rs wrappers/dxp4800-exec-dns.rs wrappers/cert.rs ./
+COPY wrappers/Cargo.toml wrappers/Cargo.lock ./
+COPY wrappers/dxp4800-lego.rs wrappers/dxp4800-versitygw.rs wrappers/dxp4800-exec-dns.rs wrappers/cert.rs ./
 COPY wrappers/testdata ./testdata/
-# Unit tests run at build time (SAN layout, account paths, marker and
-# registration JSON shapes, DER fixtures, exec-DNS provider contract):
-# green here or no image.
-RUN rustc --edition 2021 --test -O -o /tmp/lego-unit-test dxp4800-lego.rs \
-    && /tmp/lego-unit-test \
-    && rustc --edition 2021 --test -O -o /tmp/exec-dns-unit-test dxp4800-exec-dns.rs \
-    && /tmp/exec-dns-unit-test \
-    && rustc --edition 2021 -O --target x86_64-unknown-linux-musl \
-        -C linker=musl-gcc \
-        -o /tmp/fetched-wrapper dxp4800-lego.rs \
-    && rustc --edition 2021 -O --target x86_64-unknown-linux-musl \
-        -C linker=musl-gcc \
-        -o /tmp/fetched-exec-dns dxp4800-exec-dns.rs \
+# The wrappers are a real Cargo crate with no dependencies, so the
+# whole build works with no registry access (--offline): unit tests
+# (SAN layout, account paths, marker and registration JSON shapes,
+# DER fixtures, exec-DNS provider contract) and both static binaries
+# come from cargo — green here or no image.
+RUN cargo test --offline --locked \
+    && RUSTFLAGS="-C linker=musl-gcc" cargo build --offline --locked --release \
+        --target x86_64-unknown-linux-musl \
+    && cp target/x86_64-unknown-linux-musl/release/dxp4800-lego /tmp/fetched-wrapper \
+    && cp target/x86_64-unknown-linux-musl/release/dxp4800-exec-dns /tmp/fetched-exec-dns \
     && if file /tmp/fetched-wrapper | grep -q 'dynamically linked'; then echo "wrapper is dynamically linked" >&2; exit 1; fi \
-    && if file /tmp/fetched-exec-dns | grep -q 'dynamically linked'; then echo "exec-dns helper is dynamically linked" >&2; exit 1; fi \
-    && rm -f /tmp/lego-unit-test /tmp/exec-dns-unit-test
+    && if file /tmp/fetched-exec-dns | grep -q 'dynamically linked'; then echo "exec-dns helper is dynamically linked" >&2; exit 1; fi
 
 # Stage 3 (runtime): distroless + lego + wrapper + exec-DNS helper +
 # CA bundle only. No shell, no apt, no curl/openssl/procps, and no

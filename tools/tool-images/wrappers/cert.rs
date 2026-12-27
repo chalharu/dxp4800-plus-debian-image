@@ -19,13 +19,21 @@ pub const SECP384R1_OID: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 /// Content bytes of the subjectAltName extension OID 2.5.29.17.
 const SAN_OID: &[u8] = &[0x55, 0x1D, 0x11];
 
-/// What the wrappers need from a leaf certificate.
+/// What the wrappers need from a leaf certificate. One shared parser
+/// serves all binaries, and each binary reads the subset its read-back
+/// needs (lego: sans + not_after; versitygw: sans + not_after +
+/// spki_point). The unread-here fields stay: dropping them would split
+/// a single DER walk per consumer, and the unit tests pin them. The
+/// allows below scope that contract so a per-binary dead-code lint
+/// does not fire on the shared shape.
 pub struct CertInfo {
     pub sans: Vec<String>,
+    #[allow(dead_code)]
     pub not_before: i64,
     pub not_after: i64,
     /// Raw uncompressed EC point from the subjectPublicKey BIT STRING
     /// (the leading unused-bits byte removed).
+    #[allow(dead_code)]
     pub spki_point: Vec<u8>,
 }
 

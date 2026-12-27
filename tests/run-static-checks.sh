@@ -3446,22 +3446,17 @@ check_grep tools/build-tool-images.sh 'smoke_versitygw_hostside' "versitygw serv
 check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs 'fn assert_bundle' "versitygw wrapper keeps the loud-fail TLS bundle assertion"
 check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs '"--iam-dir"' "versitygw gateway call keeps the IAM dir (no admin port, no webui)"
 check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs '"posix"' "versitygw gateway call keeps the posix backend"
-echo "== distroless wrapper unit tests (rustc --test, same as the image builder stage) =="
-if command -v rustc >/dev/null 2>&1; then
-    _wrapdir="tools/tool-images/wrappers"
-    for _wrap in dxp4800-lego dxp4800-versitygw dxp4800-exec-dns; do
-        if rustc --edition 2021 --test -O -o "/tmp/static-check-${_wrap}-test" "${_wrapdir}/${_wrap}.rs" >/tmp/static-check-wrap-build.log 2>&1 \
-            && "/tmp/static-check-${_wrap}-test" >/tmp/static-check-wrap-test.log 2>&1; then
-            ok "wrapper unit tests pass: ${_wrap}"
-        else
-            bad "wrapper unit tests fail: ${_wrap} (see /tmp/static-check-wrap-test.log)"
-            tail -n 15 /tmp/static-check-wrap-test.log
-        fi
-        rm -f "/tmp/static-check-${_wrap}-test"
-    done
-    unset _wrapdir _wrap
+echo "== distroless wrapper unit tests (cargo test, same crate the image builder stage compiles) =="
+if command -v cargo >/dev/null 2>&1; then
+    if CARGO_TARGET_DIR="${TMPDIR:-/tmp}/static-check-wrappers-target" \
+        cargo test --offline --locked --manifest-path tools/tool-images/wrappers/Cargo.toml >/tmp/static-check-wrap-test.log 2>&1; then
+        ok "wrapper unit tests pass: dxp4800-lego, dxp4800-versitygw, dxp4800-exec-dns"
+    else
+        bad "wrapper unit tests fail (see /tmp/static-check-wrap-test.log)"
+        tail -n 15 /tmp/static-check-wrap-test.log
+    fi
 else
-    bad "rustc not installed (wrapper unit tests cannot run)"
+    bad "cargo not installed (wrapper unit tests cannot run)"
 fi
 # PEBBLE_VA_ALWAYS_VALID skips validation entirely and is forbidden
 # everywhere (the E2E must prove real validation, never skip it).
