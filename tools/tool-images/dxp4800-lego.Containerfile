@@ -79,25 +79,36 @@ RUN RUSTUP_VERSION="1.28.2" \
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN rustup target add x86_64-unknown-linux-musl
 WORKDIR /tmp/wrappers
-COPY wrappers/dxp4800-lego.rs wrappers/cert.rs ./
+COPY wrappers/dxp4800-lego.rs wrappers/dxp4800-exec-dns.rs wrappers/cert.rs ./
 COPY wrappers/testdata ./testdata/
 # Unit tests run at build time (SAN layout, account paths, marker and
-# registration JSON shapes, DER fixtures): green here or no image.
+# registration JSON shapes, DER fixtures, exec-DNS provider contract):
+# green here or no image.
 RUN rustc --edition 2021 --test -O -o /tmp/lego-unit-test dxp4800-lego.rs \
     && /tmp/lego-unit-test \
+    && rustc --edition 2021 --test -O -o /tmp/exec-dns-unit-test dxp4800-exec-dns.rs \
+    && /tmp/exec-dns-unit-test \
     && rustc --edition 2021 -O --target x86_64-unknown-linux-musl \
         -C linker=musl-gcc \
         -o /tmp/fetched-wrapper dxp4800-lego.rs \
+    && rustc --edition 2021 -O --target x86_64-unknown-linux-musl \
+        -C linker=musl-gcc \
+        -o /tmp/fetched-exec-dns dxp4800-exec-dns.rs \
     && if file /tmp/fetched-wrapper | grep -q 'dynamically linked'; then echo "wrapper is dynamically linked" >&2; exit 1; fi \
-    && rm -f /tmp/lego-unit-test
+    && if file /tmp/fetched-exec-dns | grep -q 'dynamically linked'; then echo "exec-dns helper is dynamically linked" >&2; exit 1; fi \
+    && rm -f /tmp/lego-unit-test /tmp/exec-dns-unit-test
 
-# Stage 3 (runtime): distroless + lego + wrapper + CA bundle only. No
-# shell, no apt, no curl/openssl/procps, and no shadow (passwd) at all,
-# so CVE-2026-150246 needs no waiver here. CA freshness follows
-# base-distroless.pin (Renovate-tracked with the FROM line).
+# Stage 3 (runtime): distroless + lego + wrapper + exec-DNS helper +
+# CA bundle only. No shell, no apt, no curl/openssl/procps, and no
+# shadow (passwd) at all, so CVE-2026-150246 needs no waiver here. CA
+# freshness follows base-distroless.pin (Renovate-tracked with the
+# FROM line). The exec-DNS helper is CI-only: lego invokes it solely
+# when DXP4800_LEGO_DNS=exec (never rendered from site.yaml);
+# production DNS-01 uses the Cloudflare provider and never execs it.
 FROM gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 COPY --from=fetcher /tmp/fetched-lego /usr/local/bin/lego
 COPY --from=rust-builder /tmp/fetched-wrapper /usr/local/sbin/dxp4800-lego
+COPY --from=rust-builder /tmp/fetched-exec-dns /usr/local/bin/dxp4800-exec-dns
 # Identity + dataset ownership minted by the fetcher (numeric; the shell
 # is gone so there is no name resolution at runtime, only uid/gid).
 COPY --from=fetcher /etc/passwd /etc/group /etc/

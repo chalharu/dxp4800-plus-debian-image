@@ -30,7 +30,6 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/pebble/run-e2e.sh \
-            tools/pebble/exec-dns.sh \
             tools/tool-images/dxp4800-samba.sh \
             tools/tool-images/samba-converge-switch.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
@@ -3348,8 +3347,21 @@ check_grep tools/pebble/run-e2e.sh 'dns-request-history' "pebble E2E proves vali
 check_grep tools/pebble/run-e2e.sh 'heimdal admin bind succeeds via chain \+ system root' "pebble E2E proves heimdal admin bind with chain-only CA + system root"
 check_grep tools/pebble/run-e2e.sh 'samba reader bind succeeds via chain \+ system root' "pebble E2E proves samba reader bind with chain-only CA + system root"
 check_grep tools/pebble/run-e2e.sh 'chain-only \(root missing\) still fails loud' "pebble E2E proves chain-only root-missing still fails loud"
-check_grep tools/pebble/exec-dns.sh 'set-txt' "exec provider programs challtestsrv TXT (present)"
-check_grep tools/pebble/exec-dns.sh 'clear-txt' "exec provider clears challtestsrv TXT (cleanup)"
+# The exec-DNS provider is a static Rust helper baked into the lego
+# image (distroless carries no shell for a script shebang). Same
+# challtestsrv contract, same CNAME/corrupt cells, exercised by the
+# same E2E assertions below.
+check_grep tools/tool-images/wrappers/dxp4800-exec-dns.rs 'set-txt' "exec helper programs challtestsrv TXT (present)"
+check_grep tools/tool-images/wrappers/dxp4800-exec-dns.rs 'clear-txt' "exec helper clears challtestsrv TXT (cleanup)"
+check_grep tools/tool-images/wrappers/dxp4800-exec-dns.rs 'E2E_CORRUPT_NAMES' "exec helper keeps the per-service poison cell"
+check_grep tools/tool-images/wrappers/dxp4800-exec-dns.rs 'E2E_CNAME_FROM' "exec helper keeps the CNAME-delegation cell"
+check_grep tools/tool-images/dxp4800-lego.Containerfile 'COPY --from=rust-builder /tmp/fetched-exec-dns /usr/local/bin/dxp4800-exec-dns' "lego image bakes the static exec-DNS helper"
+check_grep tools/pebble/run-e2e.sh 'EXEC_PATH=/usr/local/bin/dxp4800-exec-dns' "pebble E2E drives lego exec via the baked helper (no shell in image)"
+if [[ -e tools/pebble/exec-dns.sh ]]; then
+    bad "retired shell exec provider still present (distroless cannot run it)"
+else
+    ok "retired shell exec provider is gone (static helper replaced it)"
+fi
 check_grep .github/workflows/pebble-e2e.yml 'run-e2e.sh' "pebble E2E runs in CI on lego/pebble paths"
 check_grep .github/workflows/pebble-e2e.yml 'dxp4800-samba\.\*' "pebble E2E CI triggers on samba image changes (alpha.15.6)"
 # The v5 CLI has no `renew` subcommand (`run` obtains or renews) and no
@@ -3425,7 +3437,7 @@ check_grep tools/tool-images/wrappers/dxp4800-versitygw.rs '"posix"' "versitygw 
 echo "== distroless wrapper unit tests (rustc --test, same as the image builder stage) =="
 if command -v rustc >/dev/null 2>&1; then
     _wrapdir="tools/tool-images/wrappers"
-    for _wrap in dxp4800-lego dxp4800-versitygw; do
+    for _wrap in dxp4800-lego dxp4800-versitygw dxp4800-exec-dns; do
         if rustc --edition 2021 --test -O -o "/tmp/static-check-${_wrap}-test" "${_wrapdir}/${_wrap}.rs" >/tmp/static-check-wrap-build.log 2>&1 \
             && "/tmp/static-check-${_wrap}-test" >/tmp/static-check-wrap-test.log 2>&1; then
             ok "wrapper unit tests pass: ${_wrap}"
