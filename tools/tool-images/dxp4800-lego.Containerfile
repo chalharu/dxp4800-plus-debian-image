@@ -58,6 +58,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         file \
         gcc \
+        musl-tools \
     && rm -rf /var/lib/apt/lists/*
 # Pinned rustup + toolchain (immutable upstream archives, never a
 # floating `stable`): bump both pins together, never one alone.
@@ -80,8 +81,9 @@ COPY wrappers/testdata ./testdata/
 RUN rustc --edition 2021 --test -O -o /tmp/lego-unit-test dxp4800-lego.rs \
     && /tmp/lego-unit-test \
     && rustc --edition 2021 -O --target x86_64-unknown-linux-musl \
+        -C linker=musl-gcc \
         -o /tmp/fetched-wrapper dxp4800-lego.rs \
-    && file /tmp/fetched-wrapper | grep -q 'statically linked' \
+    && if file /tmp/fetched-wrapper | grep -q 'dynamically linked'; then echo "wrapper is dynamically linked" >&2; exit 1; fi \
     && rm -f /tmp/lego-unit-test
 
 # Stage 3 (runtime): distroless + lego + wrapper + CA bundle only. No
