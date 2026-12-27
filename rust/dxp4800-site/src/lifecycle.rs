@@ -705,9 +705,7 @@ pub(crate) fn read_bridge_dns_enabled(podman: &str, fixture: bool) -> Result<Opt
             if fixture {
                 return Ok(None);
             }
-            return Err(format!(
-                "bridge network: cannot inspect dxp4800-net ({e})"
-            ));
+            return Err(format!("bridge network: cannot inspect dxp4800-net ({e})"));
         }
     };
     if !out.status.success() {

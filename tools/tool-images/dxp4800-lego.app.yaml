@@ -134,7 +134,8 @@ smoke:
 healthcheck: none
 privileges:
   - grant: bridge network outbound HTTPS + site-declared DNS queries
-    reason: DNS-01 needs Let's Encrypt + Cloudflare APIs and DNS pre-checks;
+    reason: >-
+      DNS-01 needs Let's Encrypt + Cloudflare APIs and DNS pre-checks;
       nothing listens; the bridge carries no resolver (DisableDNS=true) so
       the container resolv.conf uses system.network.interfaces.*.dns directly
   - grant: the lego state volume (accounts + renewal clocks)
