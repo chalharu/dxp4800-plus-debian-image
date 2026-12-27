@@ -1,0 +1,16 @@
+# Per-repo target selection for the shared linter-service.
+# tools/tool-images/wrappers/*.rs are standalone files compiled with
+# rustc directly (the image build context cannot reach the Cargo
+# workspace), so they belong to no Cargo package and the Cargo-based
+# linters cannot address them. They stay covered by the in-repo gates:
+# rustc --test in tests/run-static-checks.sh and the rustfmt linter.
+linters:
+  cargo-clippy:
+    exclude_paths:
+      - "tools/tool-images/wrappers/**"
+  cargo-coupling:
+    exclude_paths:
+      - "tools/tool-images/wrappers/**"
+  cargo-symbol-length:
+    exclude_paths:
+      - "tools/tool-images/wrappers/**"

@@ -3310,6 +3310,18 @@ check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as th
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'expect: "SMOKE-OK"' "lego declares the offline SAN/P-384/ARI smoke"
 check_grep tools/tool-images/dxp4800-lego.Containerfile 'gcr\.io/distroless/static-debian13@sha256:' "lego final stage is the pinned distroless base"
+# hadolint honors an ignore directive only directly above its RUN: an
+# explanatory comment slipped between the two breaks the suppression
+# (caught live as DL3008 on both rust-builder stages). Every apt RUN in
+# the distroless Containerfiles must carry the adjacent directive.
+for _dlcf in tools/tool-images/dxp4800-lego.Containerfile tools/tool-images/dxp4800-versitygw.Containerfile; do
+    if awk -v cf="${_dlcf}" '/^RUN apt-get update/ { if (prev != "# hadolint ignore=DL3008") { print "gap in " cf; exit 1 } } { prev = $0 }' "${_dlcf}"; then
+        ok "hadolint ignore sits directly above every apt RUN: ${_dlcf}"
+    else
+        bad "hadolint ignore drifted away from an apt RUN (DL3008 will fire): ${_dlcf}"
+    fi
+done
+unset _dlcf
 check_grep tools/tool-images/dxp4800-lego.Containerfile '^USER 1736$' "lego final stage runs as numeric uid 1736"
 check_grep tools/tool-images/dxp4800-lego.Containerfile '^ENTRYPOINT \["/usr/local/sbin/dxp4800-lego"\]$' "lego final stage keeps the static entrypoint path"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn service_sans' "lego renders the per-service SAN triple from the declaration"

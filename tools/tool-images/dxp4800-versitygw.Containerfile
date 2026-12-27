@@ -55,11 +55,12 @@ RUN groupadd -r -g 1734 dxp4800-tls \
 FROM docker.io/library/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d5238d01301ff307429a3f0ca9f3fbd0015c AS rust-builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
-# hadolint ignore=DL3008
 # gcc alone is not enough with --no-install-recommends (the crt
 # objects and libc dev symlinks come from libc6-dev, which gcc only
 # recommends): without it the host --test link fails with
 # "rust-lld: cannot open Scrt1.o". musl-tools covers the musl link.
+# Builder toolchain only (never ships); versions float with the base.
+# hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
