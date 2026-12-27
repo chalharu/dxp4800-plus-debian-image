@@ -831,17 +831,15 @@ fn preserve_failed_app_artifacts(
                 );
             }
             specs.sort_by(|a, b| a.app.cmp(&b.app));
-            files.entry("quadlets/dxp4800-net.network".to_string()).or_insert_with(|| {
-                    if let Some(old_net) = old_snap.get("quadlets/dxp4800-net.network") {
-                        (old_net.clone(), 0o644)
-                    } else {
-                        (
-                            b"[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n"
-                                .to_vec(),
-                            0o644,
-                        )
-                    }
-                });
+            // NAS-38 A案: the preserve path never clones the old
+            // generation's .network definition — a pre-DisableDNS unit
+            // carried forward silently would keep the defect alive. The
+            // current shared definition always wins here, exactly as in
+            // the fresh render path.
+            files.insert(
+                "quadlets/dxp4800-net.network".to_string(),
+                (crate::entry::bridge_network_unit_bytes(), 0o644),
+            );
             files.insert(
                 "entry/plan.json".to_string(),
                 (crate::entry::plan_json(&specs).into_bytes(), 0o644),
@@ -2702,3 +2700,136 @@ fn _resolve_data_refs(
 }
 
 // ============================ TZ helpers ============================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_paths(root: &Path) -> crate::converge_support::Paths {
+        crate::converge_support::Paths {
+            user_persist: root.join("user"),
+            system_persist: root.join("system"),
+            state_dir: root.join("state"),
+            run_dir: root.join("run"),
+            version_file: root.join("dxp4800-version"),
+            update_sh: String::new(),
+            podman: String::new(),
+            systemctl: String::new(),
+            timedatectl: String::new(),
+            early_config: String::new(),
+            release_base: String::new(),
+            running_override: None,
+            notify_override: None,
+            no_reboot: true,
+            notify_send: String::new(),
+        }
+    }
+
+    /// NAS-38 A案 指摘1: the preserve path must never clone the old
+    /// generation's `.network` definition. An old snapshot carrying a
+    /// pre-DisableDNS unit plus a preserved app's old entry spec must
+    /// still render the current shared definition (identical bytes to
+    /// the fresh render path).
+    #[test]
+    fn preserve_path_renders_current_network_definition() {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-preserve-net-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_gen = root.join("gen-old");
+        std::fs::create_dir_all(old_gen.join("quadlets")).unwrap();
+        std::fs::create_dir_all(old_gen.join("entry")).unwrap();
+        // Old generation: pre-DisableDNS unit, preserved app quadlet,
+        // and an entry spec for the preserved app.
+        std::fs::write(
+            old_gen.join("quadlets/dxp4800-net.network"),
+            "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n",
+        )
+        .unwrap();
+        let old_quad = "ContainerName=dxp4800-app-lego-oldinst\nNetwork=dxp4800-net:ip=10.89.9.9\n";
+        std::fs::write(
+            old_gen.join("quadlets/dxp4800-app-lego-oldinst.container"),
+            old_quad,
+        )
+        .unwrap();
+        let old_spec = serde_json::json!({
+            "lego": {
+                "app": "lego", "switch": "none", "vip": "10.89.0.50",
+                "container_ip": "10.89.9.9", "ports": [],
+                "probe": Value::Null, "drain": Value::Null,
+                "instance_id": "oldinst", "host_network": false,
+            }
+        });
+        std::fs::write(
+            old_gen.join("entry/plan.json"),
+            dxp4800_core::json_sorted_string(&old_spec),
+        )
+        .unwrap();
+        std::fs::write(
+            old_gen.join("apps-manifest.json"),
+            dxp4800_core::json_sorted_string(&serde_json::json!({
+                "lego": ["quadlets/dxp4800-app-lego-oldinst.container"],
+            })),
+        )
+        .unwrap();
+        let system_persist = root.join("system");
+        std::fs::create_dir_all(&system_persist).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&old_gen, system_persist.join("current")).unwrap();
+        let paths = test_paths(&root);
+        // New generation: preserved app keeps its old quadlet, the new
+        // entry plan is empty (pre-pull partial shape), and no .network
+        // is present yet — exactly the cell that used to clone the old
+        // definition verbatim.
+        let mut files: crate::generate::GenFiles = BTreeMap::new();
+        files.insert(
+            "apps-manifest.json".to_string(),
+            (
+                dxp4800_core::json_sorted_string(&serde_json::json!({
+                    "lego": ["quadlets/dxp4800-app-lego-newinst.container"],
+                }))
+                .into_bytes(),
+                0o644,
+            ),
+        );
+        files.insert(
+            "quadlets/dxp4800-app-lego-newinst.container".to_string(),
+            (b"ContainerName=dxp4800-app-lego-newinst\n".to_vec(), 0o644),
+        );
+        files.insert("entry/plan.json".to_string(), (b"{}".to_vec(), 0o644));
+        let data = serde_json::json!({
+            "system": {"network": {"interfaces": {
+                "enp6s0": {"address": "203.0.113.12/24"},
+            }}},
+        });
+        let mut preserve: BTreeSet<String> = BTreeSet::new();
+        preserve.insert("lego".to_string());
+        preserve_failed_app_artifacts(&paths, &preserve, &BTreeSet::new(), &mut files, &data)
+            .expect("preserve must succeed");
+        let (net, _) = files
+            .get("quadlets/dxp4800-net.network")
+            .expect("preserve must render the bridge network unit");
+        assert_eq!(
+            net,
+            &crate::entry::bridge_network_unit_bytes(),
+            "preserve must emit the current shared definition, never the old snapshot's bytes"
+        );
+        assert!(
+            String::from_utf8_lossy(net).contains("DisableDNS=true"),
+            "preserved network must disable DNS: {}",
+            String::from_utf8_lossy(net)
+        );
+        // The preserved app's old entry spec still merges back.
+        let plan: Value = serde_json::from_slice(&files["entry/plan.json"].0).unwrap();
+        assert!(
+            plan.get("lego").is_some(),
+            "old entry spec must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

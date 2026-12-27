@@ -409,6 +409,7 @@ fn pick_noncolliding_digest(
     app_name: &str,
     image_a: &str,
     ip_a: &str,
+    dns: &[String],
 ) -> String {
     let text = std::fs::read_to_string(contract_file).expect("test contract file must be readable");
     let decl = dxp4800_site::app_contract::parse_yaml_map(&text)
@@ -428,7 +429,7 @@ fn pick_noncolliding_digest(
     let pred_a = dxp4800_site::entry::container_ip_for_instance(
         image_a,
         octet,
-        &dxp4800_site::entry::instance_id(&app_a, &decl),
+        &dxp4800_site::entry::instance_id_with_dns(&app_a, &decl, dns),
     );
     assert_eq!(
         pred_a, ip_a,
@@ -441,7 +442,7 @@ fn pick_noncolliding_digest(
         let ip_b = dxp4800_site::entry::container_ip_for_instance(
             &image_b,
             octet,
-            &dxp4800_site::entry::instance_id(&app_b, &decl),
+            &dxp4800_site::entry::instance_id_with_dns(&app_b, &decl, dns),
         );
         if ip_b != ip_a {
             return digest;
@@ -4859,7 +4860,8 @@ fn versitygw_renders_environment_file_without_secrets_volume() {
         "enabled": true,
         "secrets_ref": "secrets/versitygw.sops.yaml",
     });
-    let quad = dxp4800_site::generate::render_app_quadlet(&app).unwrap();
+    let quad =
+        dxp4800_site::generate::render_app_quadlet(&app, &["203.0.113.1".to_string()]).unwrap();
     assert!(
         quad.contains("EnvironmentFile=/run/dxp4800/secrets/versitygw.env"),
         "EnvironmentFile missing in:\\n{quad}"
@@ -6389,9 +6391,16 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         if decl.get("model").and_then(Value::as_str) != Some("service") {
             continue;
         }
-        let quad = dxp4800_site::generate::render_app_quadlet(&app)
-            .unwrap_or_else(|e| panic!("render {name}: {e}"));
-        let instance = dxp4800_site::entry::instance_id(&app, &decl);
+        let quad = dxp4800_site::generate::render_app_quadlet(
+            &app,
+            &dxp4800_site::entry::container_dns_servers(&doc),
+        )
+        .unwrap_or_else(|e| panic!("render {name}: {e}"));
+        let instance = dxp4800_site::entry::instance_id_with_dns(
+            &app,
+            &decl,
+            &dxp4800_site::entry::container_dns_servers(&doc),
+        );
         std::fs::write(
             units.join(format!("dxp4800-app-{name}-{instance}.container")),
             &quad,
@@ -6454,6 +6463,7 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         "HostName",
         "AddHost",
         "Network",
+        "DNS",
         "DropCapability",
         "AddCapability",
         "EnvironmentFile",
@@ -6477,7 +6487,11 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         if decl.get("model").and_then(Value::as_str) != Some("service") {
             continue;
         }
-        let instance = dxp4800_site::entry::instance_id(&app, &decl);
+        let instance = dxp4800_site::entry::instance_id_with_dns(
+            &app,
+            &decl,
+            &dxp4800_site::entry::container_dns_servers(&doc),
+        );
         let unit = out.join(format!("dxp4800-app-{name}-{instance}.service"));
         assert!(
             unit.is_file(),
@@ -7729,6 +7743,7 @@ fn blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_an
         "blueapp",
         &format!("ghcr.io/chalharu/dxp4800-blueapp@sha256:{DIGEST_A}"),
         &ip1,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-blueapp@sha256:{blueapp_b}"
@@ -7821,6 +7836,7 @@ fn blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_
         "rbdirect",
         &format!("ghcr.io/chalharu/dxp4800-rbdirect@sha256:{DIGEST_A}"),
         &old_ip,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-rbdirect@sha256:{rbdirect_b}"
@@ -7955,6 +7971,7 @@ fn blue_green_entry_probe_failure_restores_old_dnat_stops_new_and_keeps_old() {
         "rbentry",
         &format!("ghcr.io/chalharu/dxp4800-rbentry@sha256:{DIGEST_A}"),
         &old_ip,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-rbentry@sha256:{rbentry_b}"
@@ -8171,6 +8188,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -8542,6 +8560,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{ctdbapp_b}"
@@ -12714,12 +12733,14 @@ fn degraded_terminal_discriminates_keep_old_refusal_from_closed_unrestorable() {
         "refb",
         &format!("ghcr.io/chalharu/dxp4800-refb@sha256:{DIGEST_A}"),
         &refb_ip,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     let rstb_b = pick_noncolliding_digest(
         &cdir.join("contracts-rstb/dxp4800-rstb.app.yaml"),
         "rstb",
         &format!("ghcr.io/chalharu/dxp4800-rstb@sha256:{DIGEST_A}"),
         &rstb_ip,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     // Second run: refb's old unit stays active after the switch stops it
     // (returned old → pre-start refusal + closed classification); every
@@ -14417,6 +14438,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -15162,6 +15184,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -15382,6 +15405,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -15603,6 +15627,7 @@ entry:
         "ctdbretry",
         &format!("ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{DIGEST_A}"),
         &ip_a,
+        &dxp4800_site::entry::container_dns_servers(&doc),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{digest_b}"
@@ -15698,7 +15723,7 @@ entry:
 
 /// Fifteenth-review item 5 (same-IP direct): the old generation reads down in
 /// the start-of-converge snapshot with the SAME container IP as the newcomer
-/// (same image, contract differing only in the probe port 1797 -> 1892, so
+/// (same image, contract differing only in the probe port 1797 -> 1404, so
 /// the hashed container IP collides while the instance differs), so this
 /// converge takes the SameIpSequential normalization branch and records the
 /// old via RecordDownOld. The old unit returns during the peers/wait/volume
@@ -15755,8 +15780,10 @@ fn same_ip_prestart_recheck_refuses_when_old_returns() {
         97,
         "single-writer",
         &[],
+        // Probe port 1404 keeps the newcomer's container IP identical to
+        // gen1 (DNS-folded instance derivation; verified by hash probe).
         "    - {proto: tcp, port: 1797, scope: lan}",
-        1892,
+        1404,
         None,
     );
     collect_contract_files(&fx, &[b2], &all);
@@ -15957,7 +15984,7 @@ fn entry_render_withholds_unresolvable_app_loudly_others_unaffected() {
     .unwrap();
     let store = ContractStore::local(&dir);
     let data = json!({
-        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}},
         "apps": [
             {"name": "ldap", "image": "ghcr.io/chalharu/dxp4800-ldap:0.1.0", "enabled": true},
             {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
@@ -16007,7 +16034,7 @@ fn entry_render_all_unresolvable_is_loud_not_silent() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = ContractStore::local(&dir);
     let data = json!({
-        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}},
         "apps": [
             {"name": "heimdal", "image": "ghcr.io/chalharu/dxp4800-heimdal:0.1.0", "enabled": true},
             {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
@@ -16052,7 +16079,7 @@ fn entry_render_corrupt_contract_isolates_app() {
     std::fs::write(dir.join("dxp4800-samba.app.yaml"), "app: [unclosed\n").unwrap();
     let store = ContractStore::local(&dir);
     let data = json!({
-        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}},
         "apps": [
             {"name": "ldap", "image": "ghcr.io/chalharu/dxp4800-ldap:0.1.0", "enabled": true},
             {"name": "samba", "image": "ghcr.io/chalharu/dxp4800-samba:0.1.0", "enabled": true},
@@ -16081,7 +16108,7 @@ fn entry_render_recovers_all_specs_once_contracts_resolve() {
     let repo_contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/tool-images");
     let store = ContractStore::local(&repo_contracts);
     let data = json!({
-        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}},
         "apps": [
             {"name": "ldap", "image": "ghcr.io/chalharu/dxp4800-ldap:0.1.0", "enabled": true},
             {"name": "heimdal", "image": "ghcr.io/chalharu/dxp4800-heimdal:0.1.0", "enabled": true},
@@ -16479,10 +16506,13 @@ fn skewed_candidate_fails_loud_without_stopping_old_generation() {
             log = sys_log.to_string_lossy()
         ),
     );
+    // The bridge already carries the declared definition: inspect reads
+    // back DNSEnabled=false so no migration fires and the skew gate is
+    // what fails loudly.
     write_stub(
         &pod_stub,
         &format!(
-            "echo \"podman $*\" >> \"{log}\"\nexit 0\n",
+            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then echo false; fi\nexit 0\n",
             log = pod_log.to_string_lossy()
         ),
     );
@@ -16507,7 +16537,7 @@ fn skewed_candidate_fails_loud_without_stopping_old_generation() {
     std::fs::create_dir_all(new_gen.join("entry")).unwrap();
     std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
     let data = json!({
-        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24"}}}},
+        "system": {"network": {"interfaces": {"enp6s0": {"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}},
         "apps": [
             {"name":"skewapp","image":format!("ghcr.io/chalharu/dxp4800-skewapp@sha256:{DIGEST_A}"),"enabled":true}
         ],
@@ -16999,4 +17029,522 @@ fn lift_stale_quarantines_matrix() {
     let kept2 = dxp4800_site::converge_support::lift_stale_quarantines(&root, Some(""));
     assert!(kept2.is_empty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ================= NAS-38 A案: DisableDNS + site宣言DNS =================
+// Bridge containers carry no aardvark backend (netavark Recommends are
+// off), so every bridge quadlet renders the site-declared DNS servers
+// directly and the shared network unit carries DisableDNS=true.
+
+/// Serialize ambient contract resolution for the NAS-38 cells: the
+/// default store honors ambient `DXP4800_CONTRACT_DIR`, which parallel
+/// tests may redirect, so pin it at the repo contracts for the
+/// duration and restore afterwards.
+fn nas38_contract_guard() -> (std::sync::MutexGuard<'static, ()>, Option<String>) {
+    let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = std::env::var("DXP4800_CONTRACT_DIR").ok();
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/tool-images");
+    unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", &repo) };
+    (guard, saved)
+}
+
+fn nas38_contract_restore(saved: Option<String>) {
+    match saved {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONTRACT_DIR") },
+    }
+}
+
+fn nas38_dns_doc() -> Value {
+    let mut doc = base_doc();
+    doc["system"]["network"]["interfaces"] = json!({
+        "eth0": {
+            "address": "203.0.113.12/24",
+            "gateway": "203.0.113.1",
+            "dns": ["172.17.10.41", "2001:db8::1"]
+        },
+        "wlan0": {"dhcp": true, "dns": ["1.1.1.1", "172.17.10.41"]}
+    });
+    doc["apps"] = json!([
+        {"name": "lego", "image": format!("ghcr.io/chalharu/dxp4800-lego@sha256:{DIGEST_A}"), "enabled": true},
+        {"name": "samba", "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{DIGEST_B}"), "enabled": true,
+         "params": {
+            "realm": "HOME.ARPA", "domain": "HOME", "server_fqdn": "nas.home.arpa",
+            "suffix": "dc=home,dc=arpa", "state_host_path": "/mnt/tank/appdata/samba",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5", "ntlm_auth": "disabled",
+            "public_host_path": "/mnt/tank/share", "public_guest_path": "/mnt/share",
+            "public_group": "share-users", "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private", "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine", "tm_user": "tm-user", "tm_max_size": "1024G",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca", "ldap_sync_interval": 60
+         }},
+        {"name": "discovery", "image": format!("ghcr.io/chalharu/dxp4800-discovery@sha256:{DIGEST_A}"), "enabled": true},
+        {"name": "smart", "image": format!("ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}"), "enabled": true}
+    ]);
+    doc
+}
+
+#[test]
+fn nas38_bridge_quadlets_render_site_dns_in_order() {
+    let (_lock, saved_contract) = nas38_contract_guard();
+    // Deterministic order (interface-name sort) with dedup: eth0's two
+    // servers first (wlan0 repeats 172.17.10.41), then wlan0's 1.1.1.1 —
+    // including the dhcp interface's declaration.
+    let doc = nas38_dns_doc();
+    let dns = dxp4800_site::entry::container_dns_servers(&doc);
+    assert_eq!(dns, vec!["172.17.10.41", "2001:db8::1", "1.1.1.1"]);
+    let user = std::env::temp_dir().join(format!(
+        "nas38-user-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&user).unwrap();
+    let files = dxp4800_site::generate::gen_apps(&doc, &user.to_string_lossy()).unwrap();
+    for app in ["lego", "samba"] {
+        let rel = files
+            .keys()
+            .find(|k| k.starts_with(&format!("quadlets/dxp4800-app-{app}-")))
+            .unwrap_or_else(|| panic!("no quadlet for {app}: {:?}", files.keys()));
+        let body = String::from_utf8_lossy(&files[rel.as_str()].0);
+        let dns_pos: Vec<usize> = ["172.17.10.41", "2001:db8::1", "1.1.1.1"]
+            .iter()
+            .map(|s| {
+                body.find(&format!("DNS={s}"))
+                    .unwrap_or_else(|| panic!("{app} quadlet lacks DNS={s}:\n{body}"))
+            })
+            .collect();
+        assert!(
+            dns_pos[0] < dns_pos[1] && dns_pos[1] < dns_pos[2],
+            "{app} DNS order must be deterministic:\n{body}"
+        );
+        assert!(
+            !body.contains("DNS=10.89.0.1"),
+            "{app} quadlet must not point DNS at the dead gateway:\n{body}"
+        );
+    }
+    // host/none apps carry no DNS= lines.
+    for app in ["discovery", "smart"] {
+        if let Some(rel) = files
+            .keys()
+            .find(|k| k.starts_with(&format!("quadlets/dxp4800-app-{app}-")))
+        {
+            let body = String::from_utf8_lossy(&files[rel.as_str()].0);
+            assert!(!body.contains("DNS="), "{app} must not carry DNS=:\n{body}");
+        }
+    }
+    // Fresh entry path renders the shared DisableDNS definition.
+    let store = dxp4800_site::app_contract::ContractStore::default();
+    let (entry_files, entry_errors) =
+        dxp4800_site::generate::gen_entry_with_store(&doc, &store).unwrap();
+    assert!(entry_errors.is_empty(), "{entry_errors:?}");
+    let (net, _) = entry_files
+        .get("quadlets/dxp4800-net.network")
+        .expect("entry must render the bridge network unit");
+    assert_eq!(
+        net,
+        &dxp4800_site::entry::bridge_network_unit_bytes(),
+        "fresh render must emit the shared definition bytes"
+    );
+    assert!(String::from_utf8_lossy(net).contains("DisableDNS=true"));
+    let _ = std::fs::remove_dir_all(&user);
+    nas38_contract_restore(saved_contract);
+}
+
+#[test]
+fn nas38_bridge_without_dns_fails_loud_not_gateway() {
+    let (_lock, saved_contract) = nas38_contract_guard();
+    // Bridge app enabled + no site DNS declaration: loud failure naming
+    // the missing declaration (a gateway-pointing resolv.conf is never
+    // rendered silently).
+    let mut doc = nas38_dns_doc();
+    doc["system"]["network"]["interfaces"] = json!({
+        "eth0": {"dhcp": true}
+    });
+    let user = std::env::temp_dir();
+    let err = dxp4800_site::generate::gen_apps(&doc, &user.to_string_lossy())
+        .expect_err("bridge app without site DNS must fail");
+    assert!(err.contains("no site DNS declaration"), "{err}");
+    let store = dxp4800_site::app_contract::ContractStore::default();
+    let (_, entry_errors) = dxp4800_site::generate::gen_entry_with_store(&doc, &store).unwrap();
+    assert!(
+        entry_errors
+            .iter()
+            .any(|e| e.contains("no site DNS declaration")),
+        "entry must withhold bridge specs loudly: {entry_errors:?}"
+    );
+    nas38_contract_restore(saved_contract);
+}
+
+#[test]
+fn nas38_no_bridge_apps_needs_no_dns() {
+    let (_lock, saved_contract) = nas38_contract_guard();
+    // No bridge app enabled: an empty DNS declaration still converges.
+    let mut doc = nas38_dns_doc();
+    doc["system"]["network"]["interfaces"] = json!({
+        "eth0": {"dhcp": true}
+    });
+    doc["apps"] = json!([
+        {"name": "discovery", "image": format!("ghcr.io/chalharu/dxp4800-discovery@sha256:{DIGEST_A}"), "enabled": true},
+        {"name": "smart", "image": format!("ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}"), "enabled": true}
+    ]);
+    let user = std::env::temp_dir();
+    dxp4800_site::generate::gen_apps(&doc, &user.to_string_lossy()).unwrap();
+    // Quadlet injection through DNS is refused even before rendering.
+    let bad = ["1.1.1.1\nEvil=1", "not-an-ip", ""];
+    for v in bad {
+        let app = json!({
+            "name": "lego",
+            "image": format!("ghcr.io/chalharu/dxp4800-lego@sha256:{DIGEST_A}"),
+            "enabled": true,
+        });
+        let res = dxp4800_site::generate::render_app_quadlet(&app, &[v.to_string()]);
+        assert!(res.is_err(), "DNS value {v:?} must be refused");
+    }
+    nas38_contract_restore(saved_contract);
+}
+
+#[test]
+fn nas38_dns_only_change_rotates_bridge_instances() {
+    let (_lock, saved_contract) = nas38_contract_guard();
+    // A DNS-only declaration change rotates bridge unit/container/IP
+    // while host apps stay put.
+    let samba = dxp4800_site::app_contract::load_declaration("samba").unwrap();
+    let discovery = dxp4800_site::app_contract::load_declaration("discovery").unwrap();
+    let app_samba = json!({"name": "samba", "image": "img", "enabled": true});
+    let app_disc = json!({"name": "discovery", "image": "img", "enabled": true});
+    let dns1 = vec!["172.17.10.41".to_string()];
+    let dns2 = vec!["172.17.10.42".to_string()];
+    let b1 = dxp4800_site::entry::instance_id_with_dns(&app_samba, &samba, &dns1);
+    let b2 = dxp4800_site::entry::instance_id_with_dns(&app_samba, &samba, &dns2);
+    assert_ne!(b1, b2, "bridge instance must rotate on DNS change");
+    let ip1 = dxp4800_site::entry::container_ip_for_instance("img", 10, &b1);
+    let ip2 = dxp4800_site::entry::container_ip_for_instance("img", 10, &b2);
+    assert_ne!(ip1, ip2, "bridge container IP must rotate on DNS change");
+    let h1 = dxp4800_site::entry::instance_id_with_dns(&app_disc, &discovery, &dns1);
+    let h2 = dxp4800_site::entry::instance_id_with_dns(&app_disc, &discovery, &dns2);
+    assert_eq!(h1, h2, "host instance must not move on DNS change");
+    nas38_contract_restore(saved_contract);
+}
+
+#[test]
+fn nas38_dns_migration_moves_serving_generation_unmanned() {
+    // 指摘4 移行セル: a legacy dns_enabled bridge with a running old
+    // generation migrates unmanned — old bridge units stop, the network
+    // is recreated through the quadlet unit, DNSEnabled=false reads
+    // back, the receipt records it, and the new generation starts.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = write_test_service_contract(&fx.tmp, "migapp", "none");
+    let saved_contract = std::env::var("DXP4800_CONTRACT_DIR").ok();
+    let saved_nft = std::env::var("DXP4800_NFT_BIN").ok();
+    let saved_conntrack = std::env::var("DXP4800_CONNTRACK_FILE").ok();
+    let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", &cdir) };
+    unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
+    let nft_stub = fx.tmp.join("nft-mig");
+    let nft_applied = fx.tmp.join("nft-mig-applied");
+    std::fs::write(&nft_applied, "").unwrap();
+    write_nft_tracking_stub(&nft_stub, &fx.tmp.join("nft-mig-calls"), &nft_applied);
+    unsafe { std::env::set_var("DXP4800_NFT_BIN", &nft_stub) };
+    let conntrack = fx.tmp.join("conntrack-mig");
+    std::fs::write(&conntrack, "").unwrap();
+    unsafe { std::env::set_var("DXP4800_CONNTRACK_FILE", &conntrack) };
+    let sys_log = fx.tmp.join("sys-mig.log");
+    let pod_log = fx.tmp.join("pod-mig.log");
+    let flag = fx.tmp.join("mig-dns-flag");
+    std::fs::write(&flag, "true").unwrap();
+    let sys_stub = fx.bin.join("systemctl-mig");
+    let pod_stub = fx.bin.join("podman-mig");
+    write_stub(
+        &sys_stub,
+        &format!(
+            "echo \"systemctl $*\" >> \"{log}\"\nexit 0\n",
+            log = sys_log.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &pod_stub,
+        &format!(
+            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then cat \"{flag}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then echo \"false\" > \"{flag}\"; exit 0; fi\nexit 0\n",
+            log = pod_log.to_string_lossy(),
+            flag = flag.display()
+        ),
+    );
+    // Old generation serving the previous instance.
+    let old_gen = fx.tmp.join("mig-old");
+    std::fs::create_dir_all(old_gen.join("quadlets")).unwrap();
+    std::fs::write(
+        old_gen.join("quadlets/dxp4800-app-migapp-aaaa1111.container"),
+        "ContainerName=dxp4800-app-migapp-aaaa1111\nNetwork=dxp4800-net:ip=10.89.9.9\n",
+    )
+    .unwrap();
+    // New generation carrying the candidate quadlet for the
+    // DNS-folded instance.
+    let store = dxp4800_site::app_contract::ContractStore::local(&cdir);
+    let image = format!("ghcr.io/chalharu/dxp4800-migapp@sha256:{DIGEST_A}");
+    let app = json!({"name": "migapp", "image": image, "enabled": true});
+    let decl = store.resolve_diag("migapp", &image).unwrap().decl;
+    let dns = vec!["203.0.113.1".to_string()];
+    let inst = dxp4800_site::entry::instance_id_with_dns(&app, &decl, &dns);
+    assert_ne!(inst, "aaaa1111");
+    let new_gen = fx.tmp.join("mig-new");
+    std::fs::create_dir_all(new_gen.join("quadlets")).unwrap();
+    std::fs::create_dir_all(new_gen.join("entry")).unwrap();
+    std::fs::write(
+        new_gen.join(format!("quadlets/dxp4800-app-migapp-{inst}.container")),
+        format!("ContainerName=dxp4800-app-migapp-{inst}\nNetwork=dxp4800-net:ip=10.89.9.8\n"),
+    )
+    .unwrap();
+    std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {
+            "address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]
+        }}}},
+        "apps": [app],
+    });
+    let state_dir = fx.tmp.join("mig-state");
+    let system_persist = fx.tmp.join("mig-system");
+    let user_persist = fx.tmp.join("mig-user");
+    for d in [&state_dir, &system_persist, &user_persist] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut receipt = serde_json::Map::new();
+    let errors = dxp4800_site::lifecycle::start_enabled_apps(
+        &sys_stub.to_string_lossy(),
+        &pod_stub.to_string_lossy(),
+        &state_dir,
+        &system_persist,
+        &data,
+        &user_persist,
+        &[],
+        &["migapp".to_string()],
+        &mut receipt,
+        Some(&old_gen),
+        &new_gen,
+        false,
+    );
+    match saved_contract {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONTRACT_DIR") },
+    }
+    match saved_nft {
+        Some(v) => unsafe { std::env::set_var("DXP4800_NFT_BIN", v) },
+        None => unsafe { std::env::remove_var("DXP4800_NFT_BIN") },
+    }
+    match saved_conntrack {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONNTRACK_FILE", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONNTRACK_FILE") },
+    }
+    match saved_allow {
+        Some(v) => unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) },
+        None => unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") },
+    }
+    assert!(
+        errors.is_empty(),
+        "migration plus new-generation start must succeed: {errors:?}"
+    );
+    let mig = receipt
+        .get("bridge_dns_migration")
+        .expect("migration must be recorded in the receipt");
+    assert_eq!(
+        mig.pointer("/stopped_units"),
+        Some(&json!(["dxp4800-app-migapp-aaaa1111.service"]))
+    );
+    let pod_calls = std::fs::read_to_string(&pod_log).unwrap();
+    assert!(pod_calls.contains("network rm dxp4800-net"), "{pod_calls}");
+    let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+    assert!(
+        sys_calls.contains("stop dxp4800-app-migapp-aaaa1111.service"),
+        "{sys_calls}"
+    );
+    assert!(
+        sys_calls.contains("restart dxp4800-net-network.service"),
+        "{sys_calls}"
+    );
+    assert!(
+        sys_calls.contains(&format!("start dxp4800-app-migapp-{inst}.service")),
+        "new generation must start after migration: {sys_calls}"
+    );
+    assert!(
+        !sys_calls.contains("start dxp4800-app-migapp-aaaa1111.service"),
+        "{sys_calls}"
+    );
+}
+
+#[test]
+fn nas38_steady_state_never_churns_the_network() {
+    // 指摘4 定常セル: with DNSEnabled=false, two no-change converges
+    // recreate neither the network nor the containers.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let b = write_chain_contract(
+        &fx.tmp,
+        "steadyapp",
+        "10.89.0.97",
+        97,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1797, scope: lan}",
+        1797,
+        None,
+    );
+    let all = fx.tmp.join("steady-all");
+    collect_contract_files(&fx, &[b], &all);
+    let applied = fx.tmp.join("steady-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let env = chain_env(&fx, &all, &applied);
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then if [[ \"$*\" == *DNSEnabled* ]]; then echo false; else echo dxp4800br0; fi; exit 0; fi\nexit 0\n",
+    );
+    fx.stub("systemctl", "exit 0\n");
+    let mut doc = base_doc();
+    doc["apps"] = json!([{"name":"steadyapp","image":format!("ghcr.io/chalharu/dxp4800-steadyapp@sha256:{DIGEST_A}"),"enabled":true}]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("network rm"),
+        "steady converge must not remove the network: {calls}"
+    );
+    assert!(
+        !calls.contains("dxp4800-net-network"),
+        "steady converge must not churn the network unit: {calls}"
+    );
+}
+
+#[test]
+fn nas38_fresh_boot_creates_bridge_with_dns_disabled() {
+    // 指摘4 新規ブート相当: no dxp4800-net exists (fresh tmpfs) — the
+    // network unit creates it from the declared definition and the
+    // run reads back DNSEnabled=false before starting bridge apps.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = write_test_service_contract(&fx.tmp, "freshapp", "none");
+    let saved_contract = std::env::var("DXP4800_CONTRACT_DIR").ok();
+    let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", &cdir) };
+    unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
+    let sys_log = fx.tmp.join("sys-fresh.log");
+    let pod_log = fx.tmp.join("pod-fresh.log");
+    let net_flag = fx.tmp.join("fresh-net-exists");
+    let sys_stub = fx.bin.join("systemctl-fresh");
+    let pod_stub = fx.bin.join("podman-fresh");
+    write_stub(
+        &sys_stub,
+        &format!(
+            "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == start && \"$2\" == dxp4800-net-network.service ]]; then touch \"{flag}\"; fi\nexit 0\n",
+            log = sys_log.to_string_lossy(),
+            flag = net_flag.display()
+        ),
+    );
+    write_stub(
+        &pod_stub,
+        &format!(
+            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == exists ]]; then [[ -f \"{flag}\" ]] && exit 0 || exit 1; fi\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then echo false; exit 0; fi\nexit 0\n",
+            log = pod_log.to_string_lossy(),
+            flag = net_flag.display()
+        ),
+    );
+    let nft_stub = fx.tmp.join("nft-fresh");
+    let nft_applied = fx.tmp.join("nft-fresh-applied");
+    std::fs::write(&nft_applied, "").unwrap();
+    write_nft_tracking_stub(&nft_stub, &fx.tmp.join("nft-fresh-calls"), &nft_applied);
+    let saved_nft = std::env::var("DXP4800_NFT_BIN").ok();
+    let saved_conntrack = std::env::var("DXP4800_CONNTRACK_FILE").ok();
+    unsafe { std::env::set_var("DXP4800_NFT_BIN", &nft_stub) };
+    let conntrack = fx.tmp.join("conntrack-fresh");
+    std::fs::write(&conntrack, "").unwrap();
+    unsafe { std::env::set_var("DXP4800_CONNTRACK_FILE", &conntrack) };
+    let store = dxp4800_site::app_contract::ContractStore::local(&cdir);
+    let image = format!("ghcr.io/chalharu/dxp4800-freshapp@sha256:{DIGEST_A}");
+    let app = json!({"name": "freshapp", "image": image, "enabled": true});
+    let decl = store.resolve_diag("freshapp", &image).unwrap().decl;
+    let dns = vec!["203.0.113.1".to_string()];
+    let inst = dxp4800_site::entry::instance_id_with_dns(&app, &decl, &dns);
+    let new_gen = fx.tmp.join("fresh-new");
+    std::fs::create_dir_all(new_gen.join("quadlets")).unwrap();
+    std::fs::create_dir_all(new_gen.join("entry")).unwrap();
+    std::fs::write(
+        new_gen.join(format!("quadlets/dxp4800-app-freshapp-{inst}.container")),
+        format!("ContainerName=dxp4800-app-freshapp-{inst}\nNetwork=dxp4800-net:ip=10.89.9.7\n"),
+    )
+    .unwrap();
+    std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {
+            "address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]
+        }}}},
+        "apps": [app],
+    });
+    let state_dir = fx.tmp.join("fresh-state");
+    let system_persist = fx.tmp.join("fresh-system");
+    let user_persist = fx.tmp.join("fresh-user");
+    for d in [&state_dir, &system_persist, &user_persist] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut receipt = serde_json::Map::new();
+    let errors = dxp4800_site::lifecycle::start_enabled_apps(
+        &sys_stub.to_string_lossy(),
+        &pod_stub.to_string_lossy(),
+        &state_dir,
+        &system_persist,
+        &data,
+        &user_persist,
+        &[],
+        &["freshapp".to_string()],
+        &mut receipt,
+        None,
+        &new_gen,
+        false,
+    );
+    match saved_contract {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONTRACT_DIR") },
+    }
+    match saved_allow {
+        Some(v) => unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) },
+        None => unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") },
+    }
+    match saved_nft {
+        Some(v) => unsafe { std::env::set_var("DXP4800_NFT_BIN", v) },
+        None => unsafe { std::env::remove_var("DXP4800_NFT_BIN") },
+    }
+    match saved_conntrack {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONNTRACK_FILE", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONNTRACK_FILE") },
+    }
+    assert!(
+        errors.is_empty(),
+        "fresh-boot bridge start must succeed after verified create: {errors:?}"
+    );
+    let pod_calls = std::fs::read_to_string(&pod_log).unwrap();
+    assert!(
+        pod_calls.contains("network exists dxp4800-net"),
+        "{pod_calls}"
+    );
+    assert!(
+        !pod_calls.contains("network rm"),
+        "fresh create must not remove anything: {pod_calls}"
+    );
+    assert!(
+        !receipt.contains_key("bridge_dns_migration"),
+        "fresh create is not a migration and records none"
+    );
+    let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+    assert!(
+        sys_calls.contains("start dxp4800-net-network.service"),
+        "{sys_calls}"
+    );
+    assert!(
+        sys_calls.contains(&format!("start dxp4800-app-freshapp-{inst}.service")),
+        "new generation must start once DNSEnabled=false reads back: {sys_calls}"
+    );
 }

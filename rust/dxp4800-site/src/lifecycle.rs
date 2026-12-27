@@ -161,6 +161,10 @@ pub(crate) fn resolve_plans(data: &Value) -> Vec<AppPlan> {
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {
         return out;
     };
+    // NAS-38 A案: same DNS-folded instance material as the render and
+    // entry paths (a mismatched unit name here would skew the candidate
+    // check and the switch).
+    let site_dns = crate::entry::container_dns_servers(data);
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
@@ -194,7 +198,7 @@ pub(crate) fn resolve_plans(data: &Value) -> Vec<AppPlan> {
                     .collect()
             })
             .unwrap_or_default();
-        let instance_id = crate::entry::instance_id(app, &contract.decl);
+        let instance_id = crate::entry::instance_id_with_dns(app, &contract.decl, &site_dns);
         let drain = crate::entry::resolve_drain_policy(name, &contract.decl, app.get("drain"))
             .unwrap_or_default();
         out.push(AppPlan {
@@ -674,6 +678,150 @@ fn network_exists(podman: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// Read back the live `DNSEnabled` flag of the shared bridge (NAS-38
+/// A案). Returns `None` when the value cannot be established AND the
+/// caller runs in fixture mode (`DXP4800_ALLOW_ENV=1`, where podman is
+/// a stub); production treats an unreadable flag as a loud error —
+/// starting bridge apps over an unverified network is a silent-success
+/// risk, not an optimization.
+pub(crate) fn read_bridge_dns_enabled(podman: &str) -> Result<Option<bool>, String> {
+    let out = std::process::Command::new(podman)
+        .args([
+            "network",
+            "inspect",
+            "dxp4800-net",
+            "--format",
+            "{{.DNSEnabled}}",
+        ])
+        .output()
+        .map_err(|e| format!("bridge network: cannot inspect dxp4800-net ({e})"))?;
+    if !out.status.success() {
+        if allow_env() {
+            return Ok(None);
+        }
+        return Err(format!(
+            "bridge network: podman network inspect dxp4800-net failed ({}); refusing bridge app startup over an unverified network",
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ));
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        other => {
+            if allow_env() {
+                return Ok(None);
+            }
+            Err(format!(
+                "bridge network: cannot parse DNSEnabled value {other:?} for dxp4800-net; refusing bridge app startup over an unverified network"
+            ))
+        }
+    }
+}
+
+/// One-shot migration from a legacy dns_enabled bridge to the declared
+/// `DisableDNS=true` definition (NAS-38 A案). Podman does not update an
+/// existing network's parameters, and recreating the network drops every
+/// attached container endpoint — so this stops the old generation's
+/// bridge units first, removes the network, recreates it through the
+/// quadlet-generated `dxp4800-net-network.service`, and reads back
+/// `dns_enabled=false`. It runs at most once: after a successful
+/// migration the readback is false and this function is never entered
+/// again, so steady-state converges never churn the network.
+///
+/// On any failure the run degrades loudly and the stopped old units are
+/// started again (old generation serving is restored; the network is
+/// never left removed). The migration attempt and its outcome are
+/// recorded in the receipt.
+pub(crate) fn migrate_bridge_network_for_dns(
+    podman: &str,
+    systemctl: &str,
+    old_bridge_units: &[String],
+    receipt: &mut serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    use serde_json::json;
+    let mut stopped: Vec<String> = Vec::new();
+    for unit in old_bridge_units {
+        if let Err(e) = state::run_systemctl_ok(systemctl, &["stop", unit]) {
+            for started in &stopped {
+                let _ = state::run_systemctl_ok(systemctl, &["start", started]);
+            }
+            return Err(format!(
+                "bridge network migration: cannot stop old {unit} ({e}); migration aborted, stopped units restarted"
+            ));
+        }
+        stopped.push(unit.clone());
+    }
+    let fail_restore = |reason: String| -> String {
+        // Never leave the network removed: best-effort recreate, then
+        // restore the old generation's serving state.
+        let _ = std::process::Command::new(systemctl)
+            .args(["restart", "dxp4800-net-network.service"])
+            .output();
+        for unit in &stopped {
+            let _ = state::run_systemctl_ok(systemctl, &["start", unit]);
+        }
+        format!("{reason}; stopped old units restarted (old generation serving restored)")
+    };
+    let rm = std::process::Command::new(podman)
+        .args(["network", "rm", "dxp4800-net"])
+        .output()
+        .map_err(|e| {
+            fail_restore(format!(
+                "bridge network migration: cannot remove dxp4800-net ({e})"
+            ))
+        })?;
+    if !rm.status.success() {
+        return Err(fail_restore(format!(
+            "bridge network migration: podman network rm dxp4800-net failed ({}); refusing to start bridge apps on the legacy dns_enabled network",
+            String::from_utf8_lossy(&rm.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        )));
+    }
+    let recreate = std::process::Command::new(systemctl)
+        .args(["restart", "dxp4800-net-network.service"])
+        .output()
+        .map_err(|e| {
+            fail_restore(format!(
+                "bridge network migration: cannot recreate dxp4800-net ({e})"
+            ))
+        })?;
+    if !recreate.status.success() {
+        return Err(fail_restore(format!(
+            "bridge network migration: dxp4800-net-network.service restart failed ({}); refusing to start bridge apps without a network",
+            String::from_utf8_lossy(&recreate.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        )));
+    }
+    match read_bridge_dns_enabled(podman)? {
+        Some(false) => {}
+        other => {
+            return Err(fail_restore(format!(
+                "bridge network migration: recreated dxp4800-net reads back DNSEnabled={other:?}, want false; refusing to start bridge apps on an unverified network"
+            )));
+        }
+    }
+    receipt.insert(
+        "bridge_dns_migration".to_string(),
+        json!({
+            "from_dns_enabled": true,
+            "to_dns_enabled": false,
+            "stopped_units": stopped,
+            "recreated": true,
+        }),
+    );
+    Ok(())
+}
+
 fn read_bridge_ifname(podman: &str) -> Result<String, String> {
     if allow_env()
         && let Ok(v) = std::env::var("DXP4800_BRIDGE_IFNAME")
@@ -775,6 +923,171 @@ mod tests {
         // Healthy path: definition already present, no unit churn needed.
         let live = stub_bin(&root, "podman-ok", "exit 0");
         assert!(ensure_bridge_network(&live, &systemctl).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn net_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-lifecycle-dns-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn bridge_dns_readback_parses_live_flag() {
+        // Production-path asserts need the fixture override absent.
+        let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+        unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") };
+        let root = net_root("read");
+        let pod_true = stub_bin(&root, "pod-true", "echo true");
+        assert_eq!(read_bridge_dns_enabled(&pod_true).unwrap(), Some(true));
+        let pod_false = stub_bin(&root, "pod-false", "echo false");
+        assert_eq!(read_bridge_dns_enabled(&pod_false).unwrap(), Some(false));
+        // Failure to inspect is loud in production (no silent bridge).
+        let pod_fail = stub_bin(&root, "pod-fail", "echo boom >&2\nexit 1");
+        let err = read_bridge_dns_enabled(&pod_fail)
+            .expect_err("failed inspect must fail loud outside fixtures");
+        assert!(err.contains("refusing bridge app startup"), "{err}");
+        match saved_allow {
+            Some(v) => unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) },
+            None => unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_dns_migration_recreates_and_records_receipt() {
+        let root = net_root("migrate");
+        let flag = root.join("dns-flag");
+        std::fs::write(&flag, "true").unwrap();
+        let podman = stub_bin(
+            &root,
+            "podman",
+            &format!(
+                "if [[ \"$1\" == network && \"$2\" == inspect ]]; then cat \"{f}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then echo \"false\" > \"{f}\"; exit 0; fi\nexit 0",
+                f = flag.display(),
+            ),
+        );
+        let sys_log = root.join("sys.log");
+        let systemctl = stub_bin(
+            &root,
+            "systemctl",
+            &format!(
+                "echo \"systemctl $*\" >> \"{l}\"\nexit 0",
+                l = sys_log.display()
+            ),
+        );
+        let mut receipt = serde_json::Map::new();
+        let old_units = vec!["dxp4800-app-lego-aaaa1111.service".to_string()];
+        migrate_bridge_network_for_dns(&podman, &systemctl, &old_units, &mut receipt)
+            .expect("migration must succeed");
+        let mig = receipt
+            .get("bridge_dns_migration")
+            .expect("migration must be recorded in the receipt");
+        assert_eq!(
+            mig.pointer("/from_dns_enabled"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            mig.pointer("/to_dns_enabled"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            mig.pointer("/stopped_units"),
+            Some(&serde_json::json!(["dxp4800-app-lego-aaaa1111.service"]))
+        );
+        let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+        assert!(
+            sys_calls.contains("stop dxp4800-app-lego-aaaa1111.service"),
+            "{sys_calls}"
+        );
+        assert!(
+            sys_calls.contains("restart dxp4800-net-network.service"),
+            "{sys_calls}"
+        );
+        // No restart of the old app: the new generation starts it.
+        assert!(
+            !sys_calls.contains("start dxp4800-app-lego-"),
+            "{sys_calls}"
+        );
+        assert_eq!(std::fs::read_to_string(&flag).unwrap().trim(), "false");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_dns_migration_failure_restores_old_serving() {
+        let root = net_root("migrate-fail");
+        // Removal fails: the old units must be started again and the
+        // network left intact (never a removed network with dead apps).
+        let podman = stub_bin(
+            &root,
+            "podman",
+            "if [[ \"$1\" == network && \"$2\" == rm ]]; then echo rm-boom >&2; exit 1; fi\nexit 0",
+        );
+        let sys_log = root.join("sys.log");
+        let systemctl = stub_bin(
+            &root,
+            "systemctl",
+            &format!(
+                "echo \"systemctl $*\" >> \"{l}\"\nexit 0",
+                l = sys_log.display()
+            ),
+        );
+        let mut receipt = serde_json::Map::new();
+        let old_units = vec!["dxp4800-app-lego-aaaa1111.service".to_string()];
+        let err = migrate_bridge_network_for_dns(&podman, &systemctl, &old_units, &mut receipt)
+            .expect_err("failed removal must degrade loud");
+        assert!(
+            err.contains("podman network rm") && err.contains("serving restored"),
+            "{err}"
+        );
+        assert!(!receipt.contains_key("bridge_dns_migration"));
+        let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+        assert!(
+            sys_calls.contains("stop dxp4800-app-lego-aaaa1111.service"),
+            "{sys_calls}"
+        );
+        assert!(
+            sys_calls.contains("start dxp4800-app-lego-aaaa1111.service"),
+            "{sys_calls}"
+        );
+        // A stop failure aborts before touching the network.
+        let sys_log2 = root.join("sys2.log");
+        let systemctl_fail = stub_bin(
+            &root,
+            "systemctl-fail",
+            &format!(
+                "echo \"systemctl $*\" >> \"{l}\"\nif [[ \"$2\" == dxp4800-app-lego-aaaa1111.service ]]; then exit 1; fi\nexit 0",
+                l = sys_log2.display()
+            ),
+        );
+        let pod_log = root.join("pod.log");
+        let podman_log = stub_bin(
+            &root,
+            "podman-log",
+            &format!(
+                "echo \"podman $*\" >> \"{l}\"\nexit 0",
+                l = pod_log.display()
+            ),
+        );
+        let mut receipt2 = serde_json::Map::new();
+        let err =
+            migrate_bridge_network_for_dns(&podman_log, &systemctl_fail, &old_units, &mut receipt2)
+                .expect_err("failed stop must abort migration");
+        assert!(err.contains("cannot stop old"), "{err}");
+        assert!(
+            !std::fs::read_to_string(&pod_log)
+                .unwrap_or_default()
+                .contains("network rm"),
+            "no removal after a stop failure"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

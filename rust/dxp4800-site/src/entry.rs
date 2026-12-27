@@ -20,6 +20,66 @@ pub use drain::{
 /// network rather than trusting a bare network name.
 pub const BRIDGE_INTERFACE_NAME: &str = "dxp4800br0";
 
+/// Single shared Podman bridge network definition (NAS-38 A案). Every
+/// generation path (fresh render and preserve) must emit exactly these
+/// bytes: the string literal lives here once, never duplicated.
+///
+/// `DisableDNS=true` is the point: the image ships no aardvark-dns
+/// backend (netavark Recommends are off), so a dns_enabled bridge
+/// leaves containers with a resolv.conf pointing at the dead gateway
+/// address. With DNS disabled, quadlet `DNS=` lines (rendered from the
+/// site-declared `system.network.interfaces.*.dns`) land directly in
+/// the container resolv.conf.
+pub const BRIDGE_NETWORK_UNIT: &str = "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nDisableDNS=true\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n";
+
+/// Shared bridge network unit bytes for generation and preserve paths.
+pub fn bridge_network_unit_bytes() -> Vec<u8> {
+    BRIDGE_NETWORK_UNIT.as_bytes().to_vec()
+}
+
+/// Container DNS servers derived from the site declaration
+/// (`system.network.interfaces.*.dns`), in deterministic interface-name
+/// order with duplicates removed.
+///
+/// All interfaces contribute — including `dhcp: true` ones with a dns
+/// declaration (host-side network files keep ignoring dns under dhcp;
+/// that behavior is unchanged). Values are re-validated as plain IP
+/// literals here so a quadlet `DNS=` line can never carry an injection.
+pub fn container_dns_servers(data: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(ifaces) = data
+        .pointer("/system/network/interfaces")
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    let mut names: Vec<&String> = ifaces.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(cfg) = ifaces.get(name) else {
+            continue;
+        };
+        let Some(list) = cfg.get("dns").and_then(Value::as_array) else {
+            continue;
+        };
+        for server in list {
+            let Some(s) = server.as_str() else { continue };
+            if s.is_empty() || crate::schema::parse_ip_addr(s).is_none() {
+                continue;
+            }
+            if !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// True when the resolved contract attaches the app to the shared bridge.
+pub fn contract_is_bridge(contract: &Value) -> bool {
+    contract.pointer("/network/default").and_then(Value::as_str) == Some("bridge")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortSpec {
     pub proto: String,
@@ -151,10 +211,30 @@ pub fn container_ip(image: &str, octet: u8) -> String {
 /// and its resolved contract. A config change yields a new unit/container
 /// name and IP so the old and new generations can run in parallel.
 pub fn instance_id(app: &Value, contract: &Value) -> String {
-    let blob = dxp4800_core::json_sorted_string(&serde_json::json!({
-        "app": app,
-        "contract": contract,
-    }));
+    instance_id_with_dns(app, contract, &[])
+}
+
+/// Instance id with the site-declared container DNS folded in for bridge
+/// apps (NAS-38 A案): changing only `system.network.interfaces.*.dns`
+/// must change the unit/container/IP so the new generation does not
+/// collide with the running old one. Host/none/pasta apps ignore DNS —
+/// their instance is unchanged by a DNS declaration edit.
+pub fn instance_id_with_dns(app: &Value, contract: &Value, dns: &[String]) -> String {
+    let mut ordered: Vec<String> = dns.to_vec();
+    ordered.sort();
+    ordered.dedup();
+    let blob = if contract_is_bridge(contract) {
+        dxp4800_core::json_sorted_string(&serde_json::json!({
+            "app": app,
+            "contract": contract,
+            "dns": ordered,
+        }))
+    } else {
+        dxp4800_core::json_sorted_string(&serde_json::json!({
+            "app": app,
+            "contract": contract,
+        }))
+    };
     let hash = dxp4800_core::sha256_hex_bytes(blob.as_bytes());
     hash[..8].to_string()
 }
@@ -228,6 +308,10 @@ pub fn resolve_entry_specs_report(
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {
         return (out, errors);
     };
+    // Site-declared container DNS (NAS-38 A案): bridge app instance ids
+    // fold this in so a DNS-only declaration change still rotates the
+    // unit/container/IP instead of colliding with the running old one.
+    let site_dns = container_dns_servers(data);
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
@@ -305,7 +389,17 @@ pub fn resolve_entry_specs_report(
                 continue;
             }
         };
-        let inst = instance_id(app, &decl);
+        // Bridge apps need site-declared DNS to render a working
+        // resolv.conf under DisableDNS; without it the spec is withheld
+        // loudly (a gateway-pointing container is never rendered quietly).
+        if contract_is_bridge(&decl) && site_dns.is_empty() {
+            errors.push(format!(
+                "app {name}: entry spec withheld: bridge app with no site DNS declaration (system.network.interfaces.*.dns is required for bridge containers)"
+            ));
+            errored.insert(name.to_string());
+            continue;
+        }
+        let inst = instance_id_with_dns(app, &decl, &site_dns);
         let host_network = decl.pointer("/network/default").and_then(Value::as_str) == Some("host");
         out.push(EntrySpec {
             app: name.to_string(),

@@ -308,13 +308,41 @@ pub fn start_enabled_apps(
         })
         .map(|p| p.name.clone())
         .collect();
-    if !needs_bridge.is_empty()
-        && let Err(e) = super::ensure_bridge_network(podman, systemctl)
-    {
-        eprintln!("site-converge: error: {e}");
-        errors.push(e.clone());
-        for name in &needs_bridge {
-            blocked.entry(name.clone()).or_default().push(e.clone());
+    let old_units = old_app_units(old_gen, &plans);
+    if !needs_bridge.is_empty() {
+        // NAS-38 A案: existence first (creates the network on a fresh
+        // boot), then the effective dns_enabled readback. A legacy
+        // dns_enabled bridge migrates once (stop old bridge units,
+        // recreate, verify false); anything unverifiable or unmigrated
+        // blocks bridge apps loudly instead of starting them over a
+        // dead aardvark-pointing resolv.conf.
+        let bridge_gate: Result<(), String> = (|| {
+            super::ensure_bridge_network(podman, systemctl)?;
+            match super::read_bridge_dns_enabled(podman)? {
+                Some(false) | None => Ok(()),
+                Some(true) => {
+                    let mut old_bridge_units: Vec<String> = plans
+                        .iter()
+                        .filter(|p| needs_bridge.iter().any(|n| n == &p.name))
+                        .filter_map(|p| old_units.get(&p.name).map(|o| o.unit.clone()))
+                        .collect();
+                    old_bridge_units.sort();
+                    old_bridge_units.dedup();
+                    super::migrate_bridge_network_for_dns(
+                        podman,
+                        systemctl,
+                        &old_bridge_units,
+                        receipt,
+                    )
+                }
+            }
+        })();
+        if let Err(e) = bridge_gate {
+            eprintln!("site-converge: error: {e}");
+            errors.push(e.clone());
+            for name in &needs_bridge {
+                blocked.entry(name.clone()).or_default().push(e.clone());
+            }
         }
     }
     let plan_map: BTreeMap<String, &AppPlan> = plans.iter().map(|p| (p.name.clone(), p)).collect();
@@ -330,7 +358,6 @@ pub fn start_enabled_apps(
             return errors;
         }
     };
-    let old_units = old_app_units(old_gen, &plans);
     let old_last_good = read_link_raw(system_persist, "last-good");
     let new_specs: BTreeMap<String, EntrySpec> = entry_specs_from(new_gen);
     let old_specs: BTreeMap<String, EntrySpec> = old_gen.map(entry_specs_from).unwrap_or_default();
