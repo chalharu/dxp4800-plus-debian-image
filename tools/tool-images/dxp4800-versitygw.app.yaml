@@ -10,17 +10,17 @@
 # plaintext fallback, never an old bundle): :443 serves TLS only (plain
 # HTTP gets a 400 TLS-only refusal, never S3) and 7070 is never bound.
 #
-# Credentials: the root access/secret arrive ONLY through the secrets
-# file (versitygw.env, rendered by Quadlet from the 0600 host file whose
-# sops-encrypted envelope lives in the Private repo). No credential ever
-# appears in params (the contract rejects secret-sounding plaintext), on
-# the command line (visible in ps), or in logs. Per-bucket users are
+# Credentials: the root access/secret arrive ONLY through
+# EnvironmentFile=/run/dxp4800/secrets/versitygw.env (the 0600 host file
+# whose sops-encrypted envelope lives in the Private repo). No credential
+# ever appears in params (the contract rejects secret-sounding plaintext),
+# on the command line (visible in ps), or in logs. Per-bucket users are
 # managed through the gateway admin API into --iam-dir on the state
 # dataset (operator action, persisted across restarts).
 contract_schema: 1
 app: versitygw
-version: 1.12.0-p1
-image: ghcr.io/chalharu/dxp4800-versitygw:1.12.0-p1
+version: 1.12.0-p2
+image: ghcr.io/chalharu/dxp4800-versitygw:1.12.0-p2
 containerfile: dxp4800-versitygw.Containerfile
 # Distroless runtime (no shell, no shadow): the base pin tracks the
 # distroless static image (CA bundle source), not Debian forky.
@@ -57,11 +57,13 @@ volumes:
   # covering s3_fqdn). Consumed always (there is no site-ca fallback for
   # a public S3 endpoint); missing material fails loud at startup.
   - "{{le_host_dir}}:/tls-le:ro"
-  # ROOT_ACCESS_KEY_ID + ROOT_SECRET_ACCESS_KEY (the S3 root credential).
-  # The same sops envelope pattern as the LDAP app; readable by uid 1732:
-  # keep the host file at 644 or chown it to 1732 (a root-only 600 would
-  # starve the gateway). No per-bucket keys here, ever.
-  - /run/dxp4800/secrets/versitygw.env:/run/secrets/versitygw.env:ro
+  # No secrets volume mount: ROOT_ACCESS_KEY_ID + ROOT_SECRET_ACCESS_KEY
+  # (the S3 root credential) arrive ONLY through the EnvironmentFile
+  # below. The wrapper reads env vars only (require_creds) and never
+  # opens /run/secrets, so a bind mount would add no delivery — only an
+  # ownership hazard (a root-owned 600 is unreadable to uid 1732, while
+  # EnvironmentFile is read by systemd as root and always works). No
+  # per-bucket keys here, ever.
 # Bridge networking: clients reach the gateway through the LAN DNAT on
 # :443 (entry scope lan). No host network, no second listener.
 ports: []
@@ -122,7 +124,7 @@ privileges:
   - grant: the lego bundle directory (read-only)
     reason: per-app TLS bundle consumed at every start; renewed bundles need a consumer restart
   - grant: the root credential env file (read-only)
-    reason: S3 root credential, rendered from the 0600 host file, never in params/logs
+    reason: S3 root credential delivered via EnvironmentFile from the 0600 host file, never in params/logs
 scan_waivers:
   # No CVE-2026-150246 waiver: the distroless runtime carries no shadow
   # (no passwd/login binaries, no dpkg database at all) and no shell.
@@ -150,6 +152,10 @@ secrets:
   keys: [ROOT_ACCESS_KEY_ID, ROOT_SECRET_ACCESS_KEY]
   require_keys: true
   required: true
+# The S3 root credential rides EnvironmentFile (systemd reads the 0600
+# host file as root); the wrapper consumes env vars only, so no secrets
+# volume mount exists (see volumes above).
+environment_file: /run/dxp4800/secrets/versitygw.env
 requires_mounts_for: [data_host_path, state_host_path, le_host_dir]
 host_paths:
   - {param: data_host_path, uid: 1732, gid: 1732, mode: "0700"}
