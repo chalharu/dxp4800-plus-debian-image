@@ -59,9 +59,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/
 COPY dxp4800-discovery.sh /usr/local/sbin/dxp4800-discovery
 COPY dxp4800-discovery.app.yaml /app-contract/app.yaml
+# su is deliberately absent from the proof loop below: it survives
+# the login removal (another installed package provides its own su),
+# so its presence says nothing about shadow. The dpkg-query checks
+# prove the login/passwd packages are gone, and the five remaining
+# tools exist only in the passwd package.
 RUN chmod 0755 /usr/local/sbin/dxp4800-discovery \
     && dpkg --remove --force-depends adduser passwd login \
-    && for tool in useradd groupadd usermod userdel chpasswd su; do \
+    && for tool in useradd groupadd usermod userdel chpasswd; do \
         if command -v "${tool}" >/dev/null 2>&1; then \
             echo "shadow still present: ${tool}" >&2; exit 1; \
         fi; \

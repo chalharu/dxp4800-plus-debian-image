@@ -69,8 +69,13 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-heimdal \
 # out (if a future package set adds such a dependency this step fails
 # loud and the pin is revisited, never silently widened). The proof
 # below it fails the build if any shadow binary or package survives.
+# su is deliberately absent from the loop below: it survives the
+# login removal (another installed package provides its own su), so
+# its presence says nothing about shadow. The dpkg-query checks after
+# the loop prove the login/passwd packages are gone, and the five
+# remaining tools exist only in the passwd package.
 RUN dpkg --remove passwd login \
-    && for tool in useradd groupadd usermod userdel chpasswd su; do \
+    && for tool in useradd groupadd usermod userdel chpasswd; do \
         if command -v "${tool}" >/dev/null 2>&1; then \
             echo "shadow still present: ${tool}" >&2; exit 1; \
         fi; \
