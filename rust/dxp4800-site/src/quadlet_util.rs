@@ -472,7 +472,7 @@ mod tests {
         // The alpha.16.9 nas102 shape: a string-list rendered as one
         // space-joined value must survive as ONE assignment.
         for (key, value) in [
-            ("services", "ldap versitygw"),
+            ("services", "one two"),
             ("greeting", "hello world"),
             ("tabbed", "a\tb"),
             ("quoted", "say \"hi\""),
@@ -509,11 +509,11 @@ mod tests {
             );
         }
         // The pre-fix rendering demonstrably loses the second word: the
-        // parser the generator behaves like keeps only `services=ldap`.
-        let old = format!("Environment=services={}\n", "ldap versitygw");
+        // parser the generator behaves like keeps only `services=one`.
+        let old = format!("Environment=services={}\n", "one two");
         assert_eq!(
             parse_env_assignments(&old),
-            vec![("services".to_string(), "ldap".to_string())],
+            vec![("services".to_string(), "one".to_string())],
             "old unquoted rendering must show the loss this fix closes"
         );
     }
