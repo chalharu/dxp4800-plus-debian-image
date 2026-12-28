@@ -166,23 +166,25 @@ pub(crate) fn render_templates(
     Ok(out)
 }
 
-pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
-    render_app_quadlet_with_vips(app, &BTreeMap::new())
+pub fn render_app_quadlet(app: &Value, dns: &[String]) -> Result<String, String> {
+    render_app_quadlet_with_vips(app, &BTreeMap::new(), dns)
 }
 
 pub fn render_app_quadlet_with_vips(
     app: &Value,
     vips: &BTreeMap<String, String>,
+    dns: &[String],
 ) -> Result<String, String> {
     let __contract = contract_for_app(app)?;
-    let __instance = crate::entry::instance_id(app, &__contract.decl);
-    render_app_quadlet_with_vips_instance(app, vips, &__instance)
+    let __instance = crate::entry::instance_id_with_dns(app, &__contract.decl, dns);
+    render_app_quadlet_with_vips_instance(app, vips, &__instance, dns)
 }
 
 pub fn render_app_quadlet_with_vips_instance(
     app: &Value,
     vips: &BTreeMap<String, String>,
     instance: &str,
+    dns: &[String],
 ) -> Result<String, String> {
     let name = app.get("name").and_then(Value::as_str).unwrap_or("?");
     let contract = contract_for_app(app)?;
@@ -199,6 +201,30 @@ pub fn render_app_quadlet_with_vips_instance(
         .pointer("/network/default")
         .and_then(Value::as_str)
         .unwrap_or("none");
+    // NAS-38 A案: under DisableDNS=true the bridge ships no container
+    // name resolution, so every bridge container carries the
+    // site-declared DNS servers directly. Each value is re-validated as
+    // a plain IP literal: a quadlet DNS= line must never carry an
+    // injection, and an empty set fails loud (a DisableDNS bridge
+    // container without DNS= would inherit the host stub resolver and
+    // lose outbound resolution silently).
+    let mut dns_lines = String::new();
+    if network == "bridge" {
+        if dns.is_empty() {
+            return Err(format!(
+                "apps[{name}]: bridge app with no site DNS declaration (system.network.interfaces.*.dns is required for bridge containers)"
+            ));
+        }
+        for server in dns {
+            if crate::schema::parse_ip_addr(server).is_none() {
+                return Err(format!(
+                    "apps[{name}]: unsafe container DNS value {server:?} (IP literal required)"
+                ));
+            }
+            require_single_line(server, &format!("apps[{name}].container_dns"))?;
+            dns_lines.push_str(&format!("DNS={server}\n"));
+        }
+    }
     let network_line = match network {
         "none" => "Network=none\n".to_string(),
         "host" => "Network=host\n".to_string(),
@@ -208,7 +234,7 @@ pub fn render_app_quadlet_with_vips_instance(
                 .pointer("/entry/vip")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if vip.is_empty() {
+            let base = if vip.is_empty() {
                 "Network=dxp4800-net\n".to_string()
             } else {
                 let octet = decl
@@ -221,7 +247,8 @@ pub fn render_app_quadlet_with_vips_instance(
                     instance,
                 );
                 format!("Network=dxp4800-net:ip={ip}\n")
-            }
+            };
+            format!("{base}{dns_lines}")
         }
         other => {
             return Err(format!(

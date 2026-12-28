@@ -149,6 +149,10 @@ fn gen_apps_impl(
     let mut secret_owners: Map<String, Value> = Map::new();
     let mut app_vips: BTreeMap<String, String> = BTreeMap::new();
     let mut apps_manifest: Map<String, Value> = Map::new();
+    // NAS-38 A案: container DNS comes from the site declaration only
+    // (system.network.interfaces.*.dns, all interfaces incl. dhcp ones
+    // that declare dns). No new site key.
+    let site_dns = crate::entry::container_dns_servers(data);
     for app in &apps {
         if app.get("enabled") == Some(&Value::Bool(true))
             && let Some(name) = app.get("name").and_then(Value::as_str)
@@ -281,13 +285,20 @@ fn gen_apps_impl(
         }
         match decl.get("model").and_then(Value::as_str) {
             Some("service") => {
-                let instance = crate::entry::instance_id(app, decl);
+                // Bridge apps fail loud here when no site DNS is
+                // declared (DisableDNS + no DNS= = dead resolution); the
+                // error either aborts the render or degrades per-app via
+                // the collect_app_errors path — never a silent gateway
+                // resolv.conf.
+                let instance = crate::entry::instance_id_with_dns(app, decl, &site_dns);
                 let quadlet_rel = format!("quadlets/dxp4800-app-{name}-{instance}.container");
                 out.insert(
                     quadlet_rel.clone(),
                     (
-                        render_app_quadlet_with_vips_instance(app, &app_vips, &instance)?
-                            .into_bytes(),
+                        render_app_quadlet_with_vips_instance(
+                            app, &app_vips, &instance, &site_dns,
+                        )?
+                        .into_bytes(),
                         0o644,
                     ),
                 );
@@ -497,17 +508,11 @@ pub fn gen_entry_with_store(
         return Ok((out, errors));
     }
     // Podman bridge network definition (generation-scoped IPs live on
-    // the containers; the bridge subnet is stable).
+    // the containers; the bridge subnet is stable). Single shared bytes
+    // with the preserve path: DisableDNS=true, no aardvark backend.
     out.insert(
         "quadlets/dxp4800-net.network".to_string(),
-        (
-            format!(
-                "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name={}\n",
-                crate::entry::BRIDGE_INTERFACE_NAME
-            )
-            .into_bytes(),
-            0o644,
-        ),
+        (crate::entry::bridge_network_unit_bytes(), 0o644),
     );
     out.insert(
         "entry/plan.json".to_string(),

@@ -1066,8 +1066,13 @@ EOF
 # ---- network + converge env ----------------------------------------------
 "${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
 "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
+# NAS-38 A案: the harness models the declared definition byte-for-byte
+# (DisableDNS=true, same as quadlets/dxp4800-net.network). A legacy
+# dns_enabled network here would trip the converge migration, whose
+# recreate step runs through the quadlet network unit this harness
+# stubs out — so the legacy shape cannot converge in this harness.
 "${REAL_PODMAN}" network create --subnet 10.89.0.0/16 --gateway 10.89.0.1 \
-    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
+    --disable-dns --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
 # Diagnose the live backend (netavark creates the bridge device lazily on
 # first container attach and may ignore the docker-compat bridge-name opt).
 # This must stay diagnostic-only: the real acceptance is the converge
@@ -1217,8 +1222,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(app, contract):
-    return sha(sorted_pretty({"app": app, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(app, contract, dns):
+    blob = {"app": app, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -1278,7 +1308,7 @@ for app in ("ldap", "heimdal", "samba"):
     contract = blob["contract"]
     contracts[app] = contract
     obj = app_decl(app, old_images[app])
-    inst = instance_id(obj, contract)
+    inst = instance_id(obj, contract, site_dns_servers(work))
     want_unit = f"dxp4800-app-{app}-{inst}.service"
     if old_units[app] != want_unit:
         raise SystemExit(
@@ -1297,7 +1327,7 @@ for trial in range(1, 10000):
         digest = sha(f"dxp4800-converge-switch-{app}-{trial}")
         image = f"ghcr.io/chalharu/dxp4800-{app}@sha256:{digest}"
         obj = app_decl(app, image)
-        inst = instance_id(obj, contracts[app])
+        inst = instance_id(obj, contracts[app], site_dns_servers(work))
         ip = container_ip(image, octets[app], inst)
         cand[app] = {"image": image, "instance": inst, "ip": ip}
     if any(cand[a]["ip"] == old_ips[a] for a in cand):
@@ -1540,8 +1570,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(app, contract):
-    return sha(sorted_pretty({"app": app, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(app, contract, dns):
+    blob = {"app": app, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -1605,7 +1660,7 @@ for app in ("ldap", "heimdal", "samba"):
     contract = blob["contract"]
     contracts[app] = contract
     obj = app_decl(app, old_images[app])
-    inst = instance_id(obj, contract)
+    inst = instance_id(obj, contract, site_dns_servers(work))
     want_unit = f"dxp4800-app-{app}-{inst}.service"
     if old_units[app] != want_unit:
         raise SystemExit(
@@ -1624,7 +1679,7 @@ for trial in range(1, 10000):
         digest = sha(f"dxp4800-converge-switch3-{app}-{trial}")
         image = f"ghcr.io/chalharu/dxp4800-{app}@sha256:{digest}"
         obj = app_decl(app, image)
-        inst = instance_id(obj, contracts[app])
+        inst = instance_id(obj, contracts[app], site_dns_servers(work))
         ip = container_ip(image, octets[app], inst)
         cand[app] = {"image": image, "instance": inst, "ip": ip}
     if any(cand[a]["ip"] == old_ips[a] for a in cand):
@@ -1940,8 +1995,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(obj, contract):
-    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(obj, contract, dns):
+    blob = {"app": obj, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -1969,7 +2049,7 @@ def app_decl(image):
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
 obj = app_decl(old_samba_image)
-inst = instance_id(obj, contract)
+inst = instance_id(obj, contract, site_dns_servers(work))
 if old_samba_unit != f"dxp4800-app-samba-{inst}.service":
     raise SystemExit(f"gen3 model mismatch: predicted {inst}, live {old_samba_unit}")
 if old_samba_ip != container_ip(old_samba_image, 30, inst):
@@ -1985,7 +2065,7 @@ for seed, tag in (("dxp4800-converge-switch-retry4-samba", "RETRY4"),
         digest = sha(f"{seed}-{trial}")
         image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
         obj = app_decl(image)
-        inst = instance_id(obj, contract)
+        inst = instance_id(obj, contract, site_dns_servers(work))
         ip = container_ip(image, 30, inst)
         if ip in avoid_ips or inst in avoid_insts:
             continue
@@ -2277,8 +2357,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(obj, contract):
-    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(obj, contract, dns):
+    blob = {"app": obj, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -2306,7 +2411,7 @@ def app_decl(image):
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
 obj = app_decl(old_samba_image)
-inst = instance_id(obj, contract)
+inst = instance_id(obj, contract, site_dns_servers(work))
 if old_samba_unit != f"dxp4800-app-samba-{inst}.service":
     raise SystemExit(f"F6 model mismatch: predicted {inst}, live {old_samba_unit}")
 if old_samba_ip != container_ip(old_samba_image, 30, inst):
@@ -2321,7 +2426,7 @@ for seed, tag in (("dxp4800-converge-switch-retry6-samba", "GEN6"),
         digest = sha(f"{seed}-{trial}")
         image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
         obj = app_decl(image)
-        inst = instance_id(obj, contract)
+        inst = instance_id(obj, contract, site_dns_servers(work))
         ip = container_ip(image, 30, inst)
         if ip in avoid_ips or inst in avoid_insts:
             continue
@@ -2459,8 +2564,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(obj, contract):
-    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(obj, contract, dns):
+    blob = {"app": obj, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -2486,7 +2616,7 @@ contracts_dir = os.path.join(work, "system", "current", "contracts")
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
 obj = app_decl(img)
-inst = instance_id(obj, contract)
+inst = instance_id(obj, contract, site_dns_servers(work))
 if unit != f"dxp4800-app-samba-{inst}.service":
     raise SystemExit(f"model mismatch: image {img} predicts instance {inst} but live unit is {unit}")
 pred_ip = container_ip(img, 30, inst)
@@ -2502,8 +2632,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(obj, contract):
-    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(obj, contract, dns):
+    blob = {"app": obj, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -2534,7 +2689,7 @@ for trial in range(1, 10000):
     digest = sha(f"{seed}-{trial}")
     image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
     obj = app_decl(image)
-    inst = instance_id(obj, contract)
+    inst = instance_id(obj, contract, site_dns_servers(work))
     ip = container_ip(image, 30, inst)
     if ip in avoid_ips or inst in avoid_insts:
         continue
@@ -2552,8 +2707,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(obj, contract):
-    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(obj, contract, dns):
+    blob = {"app": obj, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -2583,7 +2763,7 @@ for trial in range(1, 100000):
     digest = sha(f"{seed}-{trial}")
     image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
     obj = app_decl(image)
-    inst = instance_id(obj, contract)
+    inst = instance_id(obj, contract, site_dns_servers(work))
     if inst in avoid_insts:
         continue
     if container_ip(image, 30, inst) == want_ip:
@@ -3468,8 +3648,33 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(obj, contract):
-    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def site_dns_servers(work):
+    # NAS-38 A案: bridge instance ids fold in the site-declared DNS
+    # (system.network.interfaces.*.dns), exactly as the Rust generator
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
+    import re
+    text = open(os.path.join(work, "user", "site.yaml")).read()
+    found = re.findall(r"dns:\s*\[(.*?)\]", text)
+    if not found:
+        raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
+    if not servers:
+        raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
+    return servers
+def instance_id(obj, contract, dns):
+    blob = {"app": obj, "contract": contract}
+    if (contract.get("network") or {}).get("default") == "bridge":
+        blob["dns"] = dns
+    return sha(sorted_pretty(blob))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -3496,7 +3701,7 @@ contracts_dir = os.path.join(work, "system", "current", "contracts")
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
 obj = app_decl(gen8_image)
-if instance_id(obj, contract) != gen8_inst:
+if instance_id(obj, contract, site_dns_servers(work)) != gen8_inst:
     raise SystemExit(f"F4 model mismatch: live gen8 instance is not reproducible")
 if container_ip(gen8_image, 30, gen8_inst) != gen8_ip:
     raise SystemExit(f"F4 model mismatch: live gen8 IP is not reproducible")
@@ -3509,7 +3714,7 @@ for seed, tag in (("dxp4800-converge-switch-retry9-samba", "GEN9"),
         digest = sha(f"{seed}-{trial}")
         image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
         obj = app_decl(image)
-        inst = instance_id(obj, contract)
+        inst = instance_id(obj, contract, site_dns_servers(work))
         ip = container_ip(image, 30, inst)
         if ip in avoid_ips or inst in avoid_insts:
             continue
@@ -3525,7 +3730,7 @@ for trial in range(1, 100000):
     digest = sha(f"dxp4800-converge-switch-retry10-samba-{trial}")
     image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
     obj = app_decl(image)
-    inst = instance_id(obj, contract)
+    inst = instance_id(obj, contract, site_dns_servers(work))
     if inst in avoid_insts:
         continue
     if container_ip(image, 30, inst) == gen8_ip:

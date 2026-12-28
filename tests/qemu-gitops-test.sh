@@ -397,6 +397,10 @@ system:
     interfaces:
       en*:
         dhcp: true
+        # NAS-38 A案: bridge containers (qswitch in scenario 2b) require
+        # site-declared DNS; dhcp still configures the host uplink while
+        # this declaration feeds container resolv.conf + instance ids.
+        dns: [203.0.113.1]
   zfs_arc_max: 8589934592
   zram_size_mb: 4096
 storage:
@@ -488,6 +492,16 @@ echo "podman $@" >> /persist/test-stubs/podman.log
 if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
     _netf="/run/containers/systemd/dxp4800-net.network"
     [[ -f "${_netf}" ]] || _netf="/persist/system-persist/current/quadlets/dxp4800-net.network"
+    # NAS-38 A案: converge reads back the live DNSEnabled flag via
+    # `network inspect --format '{{.DNSEnabled}}'`. Emulate production
+    # podman from the generated definition (DisableDNS=true means the
+    # live network answers false); any other --format keeps the legacy
+    # bridge-name answer for the NetworkInterface query.
+    if [[ " $* " == *"DNSEnabled"* ]]; then
+        [[ -f "${_netf}" ]] || { echo "stub-network-inspect refused: no network file ${_netf}" >> /persist/test-stubs/podman.log; exit 1; }
+        if grep -q '^DisableDNS=true' "${_netf}" 2>/dev/null; then printf 'false\n'; else printf 'true\n'; fi
+        exit 0
+    fi
     _iface="$(sed -n 's/^Options=.*com\.docker\.network\.bridge\.name=//p' "${_netf}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
     [[ -n "${_iface}" ]] || { echo "stub-network-inspect refused: missing bridge name in ${_netf}" >> /persist/test-stubs/podman.log; exit 1; }
     printf '%s\n' "${_iface}"

@@ -798,13 +798,13 @@ fn quadlet_generation_rejects_newlines_and_host_root_bypasses() {
     for bad in bad_paths {
         let mut d = app.clone();
         d["params"]["state_host_path"] = json!(bad);
-        let res = dxp4800_site::generate::render_app_quadlet(&d);
+        let res = dxp4800_site::generate::render_app_quadlet(&d, &["203.0.113.1".to_string()]);
         assert!(res.is_err(), "host path {bad:?} must be rejected: {res:?}");
     }
     // Control chars in params / capabilities cannot reach a quadlet line.
     let mut d = app.clone();
     d["params"]["server_fqdn"] = json!("nas.home.arpa\nUser=0");
-    assert!(dxp4800_site::generate::render_app_quadlet(&d).is_err());
+    assert!(dxp4800_site::generate::render_app_quadlet(&d, &["203.0.113.1".to_string()]).is_err());
 }
 
 #[test]

@@ -389,7 +389,7 @@ early boot populates `/run` from it, services read `/run` only):
 | `system.hostname` | transient hostname at early boot |
 | `system.timezone` | generation-canonical symlink (early-config + converge topmount rewrite + flag verify + timedated restart; v257 readlink display, timers re-evaluated) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
-| `system.network` | `/run/systemd/network` via early boot |
+| `system.network` | host network files (`/run/systemd/network` via early boot, dhcp `dns` ignored there) + bridge container DNS (see below) |
 | `system.zfs_arc_max` | modprobe default |
 | `system.zram_size_mb` | zram default |
 | `storage.pools` | boot-gate `zfs-pools.conf` |
@@ -410,6 +410,24 @@ early boot populates `/run` from it, services read `/run` only):
 > address. This can interrupt existing sessions during a network change;
 > schedule such changes deliberately. The failure-path guard restores the
 > previous production network from `current` when a later step fails.
+
+### Bridge container DNS (NAS-38 A案)
+
+`system.network.interfaces.*.dns` is the single source of truth for both
+the host and the bridge containers. Every bridge-attached (`network:
+bridge`) app quadlet renders one `DNS=<ip>` line per declared server, in
+interface-name order with duplicates removed — including `dhcp: true`
+interfaces that declare `dns` (host-side network files still ignore
+`dns` under dhcp). Values are re-validated as IP literals at render
+time, so a quadlet `DNS=` line can never carry an injection.
+
+While any bridge app is enabled the declaration is mandatory: a missing
+or empty DNS set fails loud (render error or degraded converge naming
+the missing declaration) instead of rendering a gateway-pointing
+resolv.conf. Changing only the DNS declaration rotates the bridge
+apps' unit/container/IP (the derived DNS is folded into the instance
+id), so the new generation never collides with the running old one;
+host/none/pasta apps are unaffected by DNS changes.
 
 Rollback: generations are content-named, so rolling the declaration back
 reuses the older directory by fingerprint — `current`/`last-good` are

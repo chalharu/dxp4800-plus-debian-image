@@ -1332,3 +1332,29 @@ Key boundaries kept honest:
   unhealthy refusal for that form is a design statement, not
   an E2E cell — recovery of a fenced generation is restart
   (cell B1) or a fresh switch to another IP.
+
+## Bridge DNS design (NAS-38 A案, 2026-12-28)
+
+- The shared bridge (`dxp4800-net`) provides no container name
+  resolution: the image ships no aardvark-dns backend (netavark
+  Recommends are off in the build), so the network unit carries
+  `DisableDNS=true` and every bridge container resolves outbound names
+  through the site-declared `system.network.interfaces.*.dns` servers,
+  rendered as quadlet `DNS=` lines. Enabling aardvark-dns, moving lego
+  to host networking, or pointing at public DNS directly were all
+  rejected by operator decision (A案); this note records the outcome,
+  not a new option.
+- Mutual references between bridge apps stay closed without a resolver:
+  `AddHost` pins plus the entry VIPs (`docs/site-yaml.md` bridge DNS
+  section). Nothing in the design depends on aardvark behavior, so its
+  absence is not a gap to revisit per upgrade.
+- A legacy `dns_enabled=true` bridge (pre-A案 install) migrates once,
+  inside converge: stop the old generation's bridge units, remove the
+  network, recreate it through the quadlet-generated
+  `dxp4800-net-network.service`, read back `DNSEnabled=false`, and
+  record the migration in the receipt. Any failure degrades loudly and
+  restores the old generation's serving state; steady-state converges
+  never touch the network.
+- First application rotates every bridge app's unit/container/IP (the
+  derived DNS is part of the instance id); host/none/pasta apps are
+  unaffected.
