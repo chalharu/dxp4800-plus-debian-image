@@ -115,6 +115,14 @@ PRIMARY_FQDN="nas102.example.test"
 SHORT_HOST="nas102"
 DNS_ZONE="example.test"
 SVC="ldap"
+# Declared SAN sets (pure functions of the constants above, kept literal
+# so the read-back matches byte-wise): the ldap triple and the versitygw
+# triple + S3 endpoint name. Top-level, because the field group asserts
+# against them without running cell_p2 (set -u forbids sourcing them
+# from a cell another group owns).
+WANT="$(printf 'DNS:ldap.example.test\nDNS:ldap.nas102.example.test\nDNS:nas102.example.test\n')"
+WANT2="$(printf 'DNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\nDNS:versitygw.nas102.example.test\n')"
+WANT_VGW="$(printf 'DNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\nDNS:versitygw.nas102.example.test\n')"
 ACME_EMAIL="e2e@example.invalid"
 REALM="EXAMPLE.TEST"
 SUFFIX="dc=example,dc=test"
@@ -451,7 +459,6 @@ for f in cert.pem key.pem chain.pem; do
 done
 OWNER="$(stat -c '%u:%g:%a' "${WORK}/out/${SVC}/key.pem")"
 [[ "${OWNER}" == "1736:1734:640" ]] || die "P2: key.pem is ${OWNER} (want production 1736:1734:640)"
-WANT="$(printf 'DNS:ldap.example.test\nDNS:ldap.nas102.example.test\nDNS:nas102.example.test\n')"
 GOT="$(leaf_dns "${WORK}/out/${SVC}/cert.pem")"
 [[ "${GOT}" == "${WANT}" ]] || die "P2: SAN set differs (got [${GOT}] want [${WANT}])"
 PKEY="$(openssl pkey -in "${WORK}/out/${SVC}/key.pem" -noout -text 2>/dev/null || true)"
@@ -511,7 +518,6 @@ VGW_OWNER="$(stat -c '%u:%g:%a' "${WORK}/vgwout/${SVC2}/key.pem")"
 [[ "${VGW_OWNER}" == "1736:1734:640" ]] || die "P2b: versitygw key.pem is ${VGW_OWNER} (want production 1736:1734:640)"
 # Service-to-hostname mapping: the bundle directory is `versitygw` but
 # the public S3 endpoint is s3.<dns_zone>, carried as a fourth SAN.
-WANT2="$(printf 'DNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\nDNS:versitygw.nas102.example.test\n')"
 GOT2="$(leaf_dns "${WORK}/vgwout/${SVC2}/cert.pem")"
 [[ "${GOT2}" == "${WANT2}" ]] || die "P2b: versitygw SAN set differs (got [${GOT2}] want [${WANT2}])"
 PKEY2="$(openssl pkey -in "${WORK}/vgwout/${SVC2}/key.pem" -noout -text 2>/dev/null || true)"
@@ -593,7 +599,6 @@ for f in cert.pem key.pem chain.pem; do
 done
 GOT_LDAP="$(leaf_dns "${WORK}/siout/ldap/cert.pem")"
 [[ "${GOT_LDAP}" == "${WANT}" ]] || die "P2d: ldap SAN set differs (got [${GOT_LDAP}] want [${WANT}])"
-WANT_VGW="$(printf 'DNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\nDNS:versitygw.nas102.example.test\n')"
 GOT_VGW="$(leaf_dns "${WORK}/siout/versitygw/cert.pem")"
 [[ "${GOT_VGW}" == "${WANT_VGW}" ]] || die "P2d: versitygw SAN set differs (got [${GOT_VGW}] want [${WANT_VGW}])"
 [[ "$(fp_of "${WORK}/siout/ldap/cert.pem")" != "$(fp_of "${WORK}/siout/versitygw/cert.pem")" ]] \
