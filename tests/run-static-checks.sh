@@ -3389,7 +3389,7 @@ check_grep tools/pebble/run-e2e.sh 'samba reader bind succeeds via chain \+ syst
 check_grep tools/pebble/run-e2e.sh 'chain-only \(root missing\) still fails loud' "pebble E2E proves chain-only root-missing still fails loud"
 check_grep tools/pebble/run-e2e.sh 'services=ldap versitygw' "pebble E2E covers the shared-state two-service field shape"
 check_grep tools/pebble/run-e2e.sh 'differs from declared' "pebble E2E covers SAN-drift reissue with .prev kept"
-check_grep tools/pebble/run-e2e.sh '"reusing" 120' "pebble E2E covers reuse without ACME traffic"
+check_grep tools/pebble/run-e2e.sh '"reused bundle" 120' "pebble E2E covers reuse without ACME traffic"
 check_grep tools/pebble/run-e2e.sh 'kept live' "pebble E2E covers failed-renewal preservation"
 check_grep tools/pebble/run-e2e.sh 'lacks required SANs' "pebble E2E covers consumer refusal of missing names"
 # The exec-DNS provider is a static Rust helper baked into the lego
