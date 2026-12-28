@@ -162,6 +162,7 @@ jobs:
     # they actually need. Each leg finishes in ~1min.
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     strategy:
       # A 2-minute flake in one app must never cancel another leg: every
@@ -171,6 +172,40 @@ jobs:
       matrix:
         app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line]
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: app-images.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPERSEDE_JQ: '.[]|select(.event=="pull_request" and .databaseId>$me)|.databaseId'
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. Only pull_request runs count: a
+          # manual workflow_dispatch run on the same branch must never fail
+          # this run (and this step never runs on dispatch: the
+          # pull_request fork guard above skips it). Jobs without this step
+          # are excluded by role (classifier/dispatch gates whose failure
+          # must fail open, release publish legs, the aggregating gate);
+          # the per-job table lives in the introducing PR. Read-only: this
+          # step lists runs, never cancels; the loud failure is what frees
+          # the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId,event \
+            --jq --argjson me "${RUN_ID}" "${SUPERSEDE_JQ}")"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            echo "superseded by newer pull_request run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+            exit 1
+          done <<< "${newer}"
+          echo "no newer pull_request run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -507,8 +542,43 @@ jobs:
     # headroom without masking a hang.
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: app-images.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPERSEDE_JQ: '.[]|select(.event=="pull_request" and .databaseId>$me)|.databaseId'
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. Only pull_request runs count: a
+          # manual workflow_dispatch run on the same branch must never fail
+          # this run (and this step never runs on dispatch: the
+          # pull_request fork guard above skips it). Jobs without this step
+          # are excluded by role (classifier/dispatch gates whose failure
+          # must fail open, release publish legs, the aggregating gate);
+          # the per-job table lives in the introducing PR. Read-only: this
+          # step lists runs, never cancels; the loud failure is what frees
+          # the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId,event \
+            --jq --argjson me "${RUN_ID}" "${SUPERSEDE_JQ}")"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            echo "superseded by newer pull_request run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+            exit 1
+          done <<< "${newer}"
+          echo "no newer pull_request run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -793,12 +863,47 @@ jobs:
       && needs.validate-dispatch.result == 'success'
     needs: [validate-dispatch, detect, verify-samba]
     permissions:
+      actions: read
       contents: read
     strategy:
       fail-fast: false
       matrix:
         cell: [base, A, C, B1, B2, D1, D23]
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: app-images.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPERSEDE_JQ: '.[]|select(.event=="pull_request" and .databaseId>$me)|.databaseId'
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. Only pull_request runs count: a
+          # manual workflow_dispatch run on the same branch must never fail
+          # this run (and this step never runs on dispatch: the
+          # pull_request fork guard above skips it). Jobs without this step
+          # are excluded by role (classifier/dispatch gates whose failure
+          # must fail open, release publish legs, the aggregating gate);
+          # the per-job table lives in the introducing PR. Read-only: this
+          # step lists runs, never cancels; the loud failure is what frees
+          # the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId,event \
+            --jq --argjson me "${RUN_ID}" "${SUPERSEDE_JQ}")"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            echo "superseded by newer pull_request run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+            exit 1
+          done <<< "${newer}"
+          echo "no newer pull_request run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -868,12 +973,47 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
     strategy:
       fail-fast: false
       matrix:
         tamper: [corrupt, truncate, swap]
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: app-images.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPERSEDE_JQ: '.[]|select(.event=="pull_request" and .databaseId>$me)|.databaseId'
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. Only pull_request runs count: a
+          # manual workflow_dispatch run on the same branch must never fail
+          # this run (and this step never runs on dispatch: the
+          # pull_request fork guard above skips it). Jobs without this step
+          # are excluded by role (classifier/dispatch gates whose failure
+          # must fail open, release publish legs, the aggregating gate);
+          # the per-job table lives in the introducing PR. Read-only: this
+          # step lists runs, never cancels; the loud failure is what frees
+          # the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId,event \
+            --jq --argjson me "${RUN_ID}" "${SUPERSEDE_JQ}")"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            echo "superseded by newer pull_request run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+            exit 1
+          done <<< "${newer}"
+          echo "no newer pull_request run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -952,8 +1092,43 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: app-images.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPERSEDE_JQ: '.[]|select(.event=="pull_request" and .databaseId>$me)|.databaseId'
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. Only pull_request runs count: a
+          # manual workflow_dispatch run on the same branch must never fail
+          # this run (and this step never runs on dispatch: the
+          # pull_request fork guard above skips it). Jobs without this step
+          # are excluded by role (classifier/dispatch gates whose failure
+          # must fail open, release publish legs, the aggregating gate);
+          # the per-job table lives in the introducing PR. Read-only: this
+          # step lists runs, never cancels; the loud failure is what frees
+          # the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId,event \
+            --jq --argjson me "${RUN_ID}" "${SUPERSEDE_JQ}")"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            echo "superseded by newer pull_request run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+            exit 1
+          done <<< "${newer}"
+          echo "no newer pull_request run on ${HEAD_BRANCH}; proceeding"
       - name: Check out the tree
         uses: actions/checkout@v7.0.1
         with:

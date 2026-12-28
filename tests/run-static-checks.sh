@@ -5024,6 +5024,70 @@ check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'mark_ctdb_switch_act
 check_grep rust/dxp4800-site/src/lifecycle/switch/watchdog.rs 'ss_kill_no_match_is_not_a_success' "eighth-review finding 6 ss no-match is not a success"
 check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_unreadable_does_not_drop_tombstones' "eighth-review finding 6 peers-read failure keeps tombstones loud"
 check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_overlap_marker_write_failure_degrades_and_rolls_back' "eighth-review finding 6 marker-failure degraded-terminal negative/E2E test present"
+echo "== NAS-46 superseded fail-fast uniformity and decision unit test =="
+# The fail-fast step is duplicated across ci.yml (12 copies) and
+# app-images.yml (5 copies): a local composite action cannot run before
+# checkout, so sharing is impossible and every copy must stay
+# byte-identical except the per-file WORKFLOW_FILE value. The decision
+# predicate is extracted from the shipped YAML (single source of truth)
+# and unit-tested against dispatch-vs-pull_request fixtures.
+NAS46_STEP_NAME="      - name: Fail fast if superseded by a newer run"
+NAS46_REPORT="$(python3 - "${NAS46_STEP_NAME}" <<'PYEOF2'
+import re, sys
+name = sys.argv[1]
+files = [".github/workflows/ci.yml", ".github/workflows/app-images.yml"]
+def blocks(path):
+    lines = open(path).read().split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        if lines[i] == name:
+            buf = [lines[i]]
+            i += 1
+            while i < len(lines) and (lines[i].strip() == "" or lines[i].startswith("        ")):
+                buf.append(lines[i])
+                i += 1
+            out.append("\n".join(buf).rstrip())
+        else:
+            i += 1
+    return out
+all_blocks = []
+for f in files:
+    all_blocks.extend(blocks(f))
+normed = [re.sub(r"^          WORKFLOW_FILE: .*$", "          WORKFLOW_FILE: FILE", b, flags=re.M) for b in all_blocks]
+print(f"COPIES={len(all_blocks)}")
+print(f"UNIFORM={1 if len(set(normed)) == 1 and normed else 0}")
+m = re.search(r"^\s*SUPERSEDE_JQ: '([^']+)'", normed[0] if normed else "", re.M)
+print(f"FILTER={m.group(1) if m else ''}")
+PYEOF2
+)"
+NAS46_COPIES="$(printf '%s\n' "${NAS46_REPORT}" | sed -n 's/^COPIES=//p')"
+NAS46_UNIFORM="$(printf '%s\n' "${NAS46_REPORT}" | sed -n 's/^UNIFORM=//p')"
+NAS46_FILTER="$(printf '%s\n' "${NAS46_REPORT}" | sed -n 's/^FILTER=//p')"
+if [[ "${NAS46_COPIES:-0}" -ge 17 && "${NAS46_UNIFORM}" == "1" ]]; then
+    ok "NAS-46 superseded fail-fast step identical across ${NAS46_COPIES} copies (ci + app-images)"
+else
+    bad "NAS-46 superseded fail-fast steps drifted (copies=${NAS46_COPIES} uniform=${NAS46_UNIFORM})"
+fi
+if ! command -v jq >/dev/null 2>&1; then
+    bad "NAS-46 jq missing: cannot run the supersede decision unit test"
+elif [[ -z "${NAS46_FILTER}" ]]; then
+    bad "NAS-46 could not extract the supersede decision filter from the shipped YAML"
+else
+    NAS46_PR='[{"databaseId":100,"event":"pull_request"},{"databaseId":101,"event":"pull_request"}]'
+    NAS46_GOT_PR="$(jq --argjson me 100 -r "${NAS46_FILTER}" <<<"${NAS46_PR}" || true)"
+    if [[ "${NAS46_GOT_PR}" == "101" ]]; then
+        ok "NAS-46 decision fires on a newer pull_request run"
+    else
+        bad "NAS-46 decision must fire on newer pull_request runs (got '${NAS46_GOT_PR}')"
+    fi
+    NAS46_DISPATCH='[{"databaseId":100,"event":"pull_request"},{"databaseId":101,"event":"workflow_dispatch"}]'
+    if [[ -z "$(jq --argjson me 100 -r "${NAS46_FILTER}" <<<"${NAS46_DISPATCH}" || true)" ]]; then
+        ok "NAS-46 decision ignores a newer workflow_dispatch run"
+    else
+        bad "NAS-46 decision must ignore newer workflow_dispatch runs"
+    fi
+fi
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]
