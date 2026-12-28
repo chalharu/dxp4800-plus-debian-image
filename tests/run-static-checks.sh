@@ -2684,6 +2684,7 @@ check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpo
 # mount still reaches the converge readback which fails loud).
 check_grep builder/mkosi.skeleton/etc/fstab 'tmpfs[[:space:]][[:space:]]*/mnt[[:space:]]' "slot fstab declares tmpfs on /mnt (alpha.16.10 field review item 2)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'zfs-import-cache.service zfs-mount.service' "boot converge orders after ZFS import+mount (alpha.16.10 field review item 2)"
+check_grep builder/mkosi.skeleton/usr/lib/tmpfiles.d/dxp4800-mnt.conf '^d /mnt/tank ' "tmpfiles declares the /mnt/tank mountpoint (alpha.16.10 field review item 2)"
 check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
 check_grep rust/dxp4800-tools/src/repack.rs 'TRAILER!!!' "initrd repack preserves the cpio trailer contract (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/usr/lib/modprobe.d/dxp4800-no-sr.conf 'blacklist sr_mod' "image denylists sr_mod for udev coldplug (alpha.15 item-1/item-5)"
