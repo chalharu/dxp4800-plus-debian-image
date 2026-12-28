@@ -19,6 +19,42 @@ pub(crate) fn require_single_line(value: &str, what: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Render one quadlet `Environment=` assignment. systemd splits the value
+/// list on unquoted whitespace, so a bare
+/// `Environment=services=one two` reads as `services=one` plus a bare
+/// word the podman generator drops: the second service is silently lost
+/// (alpha.16.9 field: the missing service never issued). Values outside
+/// the bare-safe charset are double-quoted as a whole `KEY=value`
+/// assignment with `\` and `"` escaped, which the generator maps to a
+/// single `--env` carrying the full value. Control/newline values never
+/// reach here: `require_safe_env` rejects them loud at render time.
+pub(crate) fn env_assignment_line(key: &str, value: &str) -> String {
+    let bare_safe = !value.is_empty()
+        && value.bytes().all(|b| {
+            matches!(
+                b,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'_'
+                    | b'-'
+                    | b'.'
+                    | b'/'
+                    | b':'
+                    | b'+'
+                    | b','
+                    | b'@'
+                    | b'='
+            )
+        });
+    if bare_safe {
+        format!("Environment={key}={value}\n")
+    } else {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("Environment=\"{key}={escaped}\"\n")
+    }
+}
+
 /// Validate a contract-declared `environment_file` path. It is emitted on
 /// its own quadlet line: newline/control injection, relative paths and
 /// traversal components must all fail closed (the contract is not site
@@ -381,5 +417,104 @@ mod tests {
             validate_volume_host("a", "/run/dxp4800/secrets/a.env:/run/secrets/a.env:ro").is_ok()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// systemd-faithful `Environment=` field splitter for tests: splits
+    /// the value list on unquoted whitespace (double quotes with `\`
+    /// escapes), then splits each assignment at the first `=`. Bare words
+    /// without `=` are dropped, emulating the podman generator readback
+    /// that lost the second service in the field.
+    fn parse_env_assignments(line: &str) -> Vec<(String, String)> {
+        let body = line
+            .trim()
+            .strip_prefix("Environment=")
+            .expect("test line must start with Environment=")
+            .trim();
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = body.chars().peekable();
+        let mut in_quotes = false;
+        while let Some(c) = chars.next() {
+            if in_quotes {
+                if c == '\\'
+                    && let Some(n) = chars.next()
+                {
+                    cur.push(n);
+                } else if c == '"' {
+                    in_quotes = false;
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' {
+                in_quotes = true;
+            } else if c.is_whitespace() {
+                if !cur.is_empty() {
+                    fields.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() {
+            fields.push(cur);
+        }
+        fields
+            .into_iter()
+            .filter_map(|f| {
+                f.split_once('=')
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn env_assignment_quotes_whitespace_values_for_generator_readback() {
+        // The alpha.16.9 nas102 shape: a string-list rendered as one
+        // space-joined value must survive as ONE assignment.
+        for (key, value) in [
+            ("services", "one two"),
+            ("greeting", "hello world"),
+            ("tabbed", "a\tb"),
+            ("quoted", "say \"hi\""),
+            ("backslashed", "c:\\temp\\x"),
+            ("empty", ""),
+            ("mixed", "a b\"c\\d"),
+            ("unicode", "café au lait"),
+            ("eq", "a=b c"),
+        ] {
+            let line = env_assignment_line(key, value);
+            assert!(
+                line.ends_with('\n') && !line[..line.len() - 1].contains('\n'),
+                "{line:?}"
+            );
+            let parsed = parse_env_assignments(&line);
+            assert_eq!(
+                parsed,
+                vec![(key.to_string(), value.to_string())],
+                "generator readback of {line:?} must carry the full value"
+            );
+        }
+        // Bare-safe values stay unquoted (existing snapshots unchanged).
+        for (key, value) in [
+            ("primary_fqdn", "nas.home.arpa"),
+            ("ip", "10.89.0.43"),
+            ("flag", "true"),
+            ("port", "636"),
+            ("csv", "a,b,c"),
+            ("url", "https://acme-v02.api.letsencrypt.org/directory"),
+        ] {
+            assert_eq!(
+                env_assignment_line(key, value),
+                format!("Environment={key}={value}\n")
+            );
+        }
+        // The pre-fix rendering demonstrably loses the second word: the
+        // parser the generator behaves like keeps only `services=one`.
+        let old = format!("Environment=services={}\n", "one two");
+        assert_eq!(
+            parse_env_assignments(&old),
+            vec![("services".to_string(), "one".to_string())],
+            "old unquoted rendering must show the loss this fix closes"
+        );
     }
 }

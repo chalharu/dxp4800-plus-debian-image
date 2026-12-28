@@ -207,6 +207,10 @@ pub fn default_paths() -> Paths {
             "DXP4800_EARLY_CONFIG_BIN",
             "/usr/libexec/dxp4800/early-config",
         ),
+        site_generator: env_or(
+            "DXP4800_SITE_GENERATOR_BIN",
+            "/usr/lib/systemd/system-generators/dxp4800-site-generator",
+        ),
         release_base: env_or(
             "DXP4800_RELEASE_BASE_URL",
             "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
@@ -2829,6 +2833,7 @@ mod tests {
             systemctl: String::new(),
             timedatectl: String::new(),
             early_config: String::new(),
+            site_generator: String::new(),
             release_base: String::new(),
             running_override: None,
             notify_override: None,

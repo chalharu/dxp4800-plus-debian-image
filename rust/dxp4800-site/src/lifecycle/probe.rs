@@ -87,6 +87,56 @@ fn probe_once_in(
     }
 }
 
+/// Best-effort `podman logs --tail` readback: `Some(tail)` only when the
+/// daemon answered with non-empty output. A failed invocation's stderr is
+/// returned alongside (never silently dropped): the daemon's own reason
+/// (e.g. `no such container`) is what distinguishes "died with no output"
+/// from "already reaped".
+fn capture_container_log_tail(podman: &str, container: &str) -> (Option<String>, Option<String>) {
+    match std::process::Command::new(podman)
+        .args(["logs", "--tail", "20", container])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let both = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let tail: String = both
+                .trim()
+                .chars()
+                .rev()
+                .take(2000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if tail.is_empty() {
+                (None, None)
+            } else {
+                (Some(tail), None)
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            (
+                None,
+                Some(if err.is_empty() {
+                    "(empty stderr)".to_string()
+                } else {
+                    err
+                }),
+            )
+        }
+        Err(e) => (None, Some(format!("unavailable: {e}"))),
+    }
+}
+
 /// Best-effort container readback appended to a failed ready/entry probe:
 /// a bare `no such container` (or an empty probe stderr) never says WHY
 /// the container is gone — the ctdb startup refusal, a fence suicide, or
@@ -132,32 +182,12 @@ fn container_exit_context(podman: &str, container: &str) -> String {
         }
         Err(e) => parts.push(format!("container inspect unavailable: {e}")),
     }
-    match std::process::Command::new(podman)
-        .args(["logs", "--tail", "20", container])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let both = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let tail: String = both
-                .trim()
-                .chars()
-                .rev()
-                .take(2000)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            parts.push(format!(
-                "container log tail: {}",
-                if tail.is_empty() { "(empty)" } else { &tail }
-            ));
-        }
-        Ok(_) => parts.push("container log tail unavailable (logs failed)".to_string()),
-        Err(e) => parts.push(format!("container log tail unavailable: {e}")),
+    match capture_container_log_tail(podman, container) {
+        (Some(tail), _) => parts.push(format!("container log tail: {tail}")),
+        (None, Some(reason)) => parts.push(format!(
+            "container log tail unavailable (logs failed: {reason})"
+        )),
+        (None, None) => parts.push("container log tail: (empty)".to_string()),
     }
     parts.join("; ")
 }
@@ -172,13 +202,34 @@ pub(crate) fn probe_app_in(
 ) -> Result<(), String> {
     let deadline = Instant::now() + probe_timeout();
     let mut last;
+    // alpha.16.10: capture the first failure's log tail immediately. An
+    // instantly-dying container may be gone by the deadline (reaped long
+    // before the 120s timeout), leaving only "log tail unavailable" with
+    // no hint of WHY it died — a bundle-missing death was untraceable in
+    // the field for exactly this reason. The early tail survives in the
+    // deadline error below.
+    let mut early_tail: Option<String> = None;
     loop {
         match probe_once_in(podman, container, plan, target, port, kind) {
             Ok(()) => return Ok(()),
-            Err(e) => last = e,
+            Err(e) => {
+                last = e;
+                if early_tail.is_none()
+                    && let (Some(tail), _) = capture_container_log_tail(podman, container)
+                {
+                    early_tail = Some(tail);
+                }
+            }
         }
         if Instant::now() >= deadline {
-            let context = container_exit_context(podman, container);
+            let mut context = container_exit_context(podman, container);
+            if let Some(tail) = early_tail
+                && !context.contains("container log tail: ")
+            {
+                context.push_str(&format!(
+                    "; early container log tail (captured before removal): {tail}"
+                ));
+            }
             return Err(format!(
                 "app {} ready probe did not pass within {}s (container {container}): {last}; {context}",
                 plan.name,

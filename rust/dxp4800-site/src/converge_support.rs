@@ -23,6 +23,7 @@ pub struct Paths {
     pub systemctl: String,
     pub timedatectl: String,
     pub early_config: String,
+    pub site_generator: String,
     pub release_base: String,
     pub running_override: Option<String>,
     pub notify_override: Option<String>,

@@ -1304,6 +1304,7 @@ fn helper_paths(fx: &Fixture, systemctl: &Path, timedatectl: &Path) -> conv::Pat
         systemctl: systemctl.to_string_lossy().into_owned(),
         timedatectl: timedatectl.to_string_lossy().into_owned(),
         early_config: "/nonexistent-early-config".into(),
+        site_generator: "/nonexistent-site-generator".into(),
         release_base: "file:///nonexistent".into(),
         running_override: Some("v0.1.0-alpha.13".into()),
         notify_override: None,
@@ -2582,6 +2583,7 @@ fn state_paths(fx: &Fixture) -> conv::Paths {
         systemctl: String::new(),
         timedatectl: String::new(),
         early_config: String::new(),
+        site_generator: String::new(),
         release_base: String::new(),
         running_override: None,
         notify_override: None,
@@ -9563,6 +9565,395 @@ data_dependencies: {deps_yaml}
     );
     std::fs::write(cdir.join(format!("dxp4800-{app}.app.yaml")), body).unwrap();
     cdir.to_string_lossy().into_owned()
+}
+
+/// Generator-faithful `Environment=` readback for tests: split each
+/// `Environment=` line into fields on unquoted whitespace (double quotes
+/// with `\` escapes), keep `key=value` assignments, drop bare words the
+/// way the podman generator does, and return every value stored for `key`.
+fn quadlet_env_values(unit_text: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in unit_text.lines() {
+        let Some(body) = line.strip_prefix("Environment=") else {
+            continue;
+        };
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = body.chars();
+        let mut in_quotes = false;
+        while let Some(c) = chars.next() {
+            if in_quotes {
+                if c == '\\'
+                    && let Some(n) = chars.next()
+                {
+                    cur.push(n);
+                } else if c == '"' {
+                    in_quotes = false;
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' {
+                in_quotes = true;
+            } else if c.is_whitespace() {
+                if !cur.is_empty() {
+                    fields.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() {
+            fields.push(cur);
+        }
+        for f in fields {
+            if let Some((k, v)) = f.split_once('=')
+                && k == key
+            {
+                out.push(v.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// alpha.16.10 nas102 acceptance item 1: a string-list param (`services:
+/// [ldap, versitygw]`) renders as one space-joined quadlet `Environment=`
+/// value. Unquoted, systemd splits the line and the podman generator maps
+/// only the first word to `--env` (lego saw `services=ldap`, so no
+/// versitygw bundle was ever issued). The generated unit must read back —
+/// through the splitter the generator behaves like — as the full value,
+/// which is what the derived ExecStart `--env` and the running container
+/// env both carry.
+#[test]
+fn quadlet_env_space_joined_list_survives_generator_readback() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("envq-contracts");
+    let appdir = cdir.join("contracts-envq");
+    std::fs::create_dir_all(&appdir).unwrap();
+    let body = r#"contract_schema: 1
+app: envq
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-envq:0.1.0-p0
+containerfile: dxp4800-envq.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {allow: [bridge], default: bridge}
+devices: {patterns: []}
+volumes: []
+ports: []
+params:
+  - name: services
+    type: string-list
+    default: ["ldap", "versitygw"]
+smoke: {run: --version, expect: envq}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+data_dependencies: []
+entry:
+  vip: 10.89.0.61
+  ip_octet: 61
+  switch: single-writer
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {proto: tcp, port: 1561, scope: lan}
+  probe:
+    kind: command
+    port: 1561
+    command: 'echo probe-envq={host}:{port}'
+"#;
+    std::fs::write(appdir.join("dxp4800-envq.app.yaml"), body).unwrap();
+    let all = fx.tmp.join("envq-all");
+    collect_contract_files(&fx, &[appdir.to_string_lossy().into_owned()], &all);
+    let applied = fx.tmp.join("envq-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let env = chain_env(&fx, &all, &applied);
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"envq","image":format!("ghcr.io/chalharu/dxp4800-envq@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let cur = std::fs::read_link(fx.system.join("current")).unwrap();
+    let q = gen_quadlet(&fx, cur.to_str().unwrap(), "envq");
+    let text = std::fs::read_to_string(&q).unwrap();
+    let values = quadlet_env_values(&text, "services");
+    assert_eq!(
+        values,
+        vec!["ldap versitygw".to_string()],
+        "space-joined list must read back as one full assignment (generator dry-run):\n{text}"
+    );
+}
+
+/// alpha.16.10 nas102 acceptance item 2: marker-less orphaned candidate
+/// units are recovered and the SAME converge starts every app. The
+/// recovery removes the leftover candidate links; the production runtime
+/// units are then regenerated from `current` before the reload re-reads
+/// them. Without the regeneration the same converge starts a unit systemd
+/// no longer knows (nas102: ldap "unit not found", one extra failed
+/// converge). The fixture emulates the systemd surface faithfully: the
+/// generator stub links staged quadlets and prunes stale ones, and the
+/// systemctl stub fails `start`/`is-active` for units with no link, so a
+/// missing regeneration reads as not-found exactly like production.
+#[test]
+fn orphan_recovery_regenerates_runtime_units_before_same_converge_start() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("orpldap-contracts");
+    let d = write_chain_contract(
+        &cdir,
+        "orpldap",
+        "10.89.0.62",
+        62,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1562, scope: lan}",
+        1562,
+        None,
+    );
+    let all = fx.tmp.join("orpldap-all");
+    collect_contract_files(&fx, &[d], &all);
+    let applied = fx.tmp.join("orpldap-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    let early = fx.bin.join("early-config");
+    write_stub(
+        &early,
+        &format!("echo \"early $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        early.to_string_lossy().into_owned(),
+    );
+    // Fixture site generator: candidate mode links the staged candidate
+    // quadlets; production mode re-links `current` and prunes stale
+    // dxp4800 links, mirroring the real generator surface the recovery
+    // depends on.
+    let gen_stub = fx.bin.join("site-generator");
+    write_stub(
+        &gen_stub,
+        &format!(
+            r#"echo "site-generator $*" >> "{calls}"
+if [[ "${{2:-}}" == "--generation-dir" && -n "${{3:-}}" ]]; then src="${{3}}/quadlets"; else cur="$(readlink "{system}/current")"; case "$cur" in /*) src="$cur/quadlets";; *) src="{system}/$cur/quadlets";; esac; fi
+mkdir -p "$DXP4800_RUN_DIR/containers/systemd"
+for q in "$src"/*.container "$src"/*.network; do [[ -e "$q" ]] || continue; ln -sfn "$q" "$DXP4800_RUN_DIR/containers/systemd/$(basename "$q")"; done
+if [[ "${{2:-}}" != "--generation-dir" ]]; then for l in "$DXP4800_RUN_DIR/containers/systemd"/dxp4800-app-*.container; do [[ -L "$l" || -e "$l" ]] || continue; [[ -e "$(readlink "$l")" ]] || rm -f "$l"; done; fi
+exit 0
+"#,
+            calls = fx.calls.display(),
+            system = fx.system.display(),
+        ),
+    );
+    env.insert(
+        "DXP4800_SITE_GENERATOR_BIN".into(),
+        gen_stub.to_string_lossy().into_owned(),
+    );
+    // Fixture systemd: unit existence is the link surface. `start` and
+    // `is-active` fail for units with no quadlet link (the production
+    // "unit not found"); everything else succeeds.
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            r#"echo "systemctl $*" >> "{calls}"
+if [[ "$1" == is-active ]]; then
+  if [[ "$2" == --quiet ]]; then u="$3"; else u="$2"; fi
+  if [[ "$u" != dxp4800-app-* ]]; then exit 0; fi
+  stem="${{u%.service}}"
+  if [[ -e "$DXP4800_RUN_DIR/containers/systemd/${{stem}}.container" ]]; then exit 0; fi
+  echo inactive; exit 1
+fi
+if [[ "$1" == start || "$1" == restart ]]; then
+  if [[ "$2" == dxp4800-app-* ]]; then
+    stem="${{2%.service}}"
+    if [[ -e "$DXP4800_RUN_DIR/containers/systemd/${{stem}}.container" ]]; then exit 0; fi
+    echo "Unit $2 not found." >&2; exit 1
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            calls = fx.calls.display(),
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"orpldap","image":format!("ghcr.io/chalharu/dxp4800-orpldap@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "orpldap");
+    let stem = old_q.file_stem().unwrap().to_str().unwrap().to_string();
+    let unit = format!("{stem}.service");
+    // Craft the nas102 overlay: a leftover candidate link replaced the
+    // production link for the same unit and its unit is still running.
+    let sysdir = fx.run.join("containers/systemd");
+    std::fs::remove_file(sysdir.join(format!("{stem}.container"))).unwrap();
+    let cand = fx.run.join("dxp4800/candidate/gen-manual/quadlets");
+    std::fs::create_dir_all(&cand).unwrap();
+    std::fs::copy(&old_q, cand.join(format!("{stem}.container"))).unwrap();
+    std::os::unix::fs::symlink(
+        cand.join(format!("{stem}.container")),
+        sysdir.join(format!("{stem}.container")),
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    // Same declaration: changed is empty, so phase three cannot reinstall
+    // the links by itself — the recovery's regeneration must do it.
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("marker-less orphaned candidate units"),
+        "same converge must detect the marker-less orphan: {combined2}"
+    );
+    assert_eq!(
+        code2, 0,
+        "orphan recovery must carry the same converge to success: {combined2}"
+    );
+    let calls2 = fx.calls();
+    let stop_pos = calls2
+        .find(&format!("systemctl stop {unit}"))
+        .expect("stop");
+    let gen_pos = calls2
+        .find("site-generator /run/systemd/system")
+        .expect("regeneration");
+    let reload_pos = calls2.find("systemctl daemon-reload").expect("reload");
+    assert!(
+        stop_pos < gen_pos && gen_pos < reload_pos,
+        "runtime units must be regenerated after the orphan stop and before the reload re-reads them:\n{calls2}"
+    );
+    // The regenerated link keeps the unit resolvable, so the same converge
+    // re-verifies it (drift check + ready probe) instead of failing a
+    // start with "unit not found".
+    assert!(
+        calls2.contains("podman exec") && calls2.contains("probe-orpldap="),
+        "same converge must re-verify the recovered app up:\n{calls2}"
+    );
+    assert!(
+        !fx.state.join("last-converge-degraded.json").is_file(),
+        "recovered converge must not end degraded"
+    );
+}
+
+/// alpha.16.10 nas102 acceptance item 3: an instantly-dying app must leave
+/// its log fragment in the failed receipt. By the 120s probe deadline the
+/// dead container is already gone, so a deadline-only `podman logs` reads
+/// "log tail unavailable" with no hint of WHY it died (nas102: the
+/// versitygw bundle-missing death was untraceable). The probe captures the
+/// first failure's tail immediately — before the removal — and the failure
+/// keeps the daemon's own removal reason instead of dropping its stderr.
+#[test]
+fn dead_app_log_fragment_survives_in_failed_receipt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("dieapp-contracts");
+    let d = write_chain_contract(
+        &cdir,
+        "dieapp",
+        "10.89.0.63",
+        63,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1563, scope: lan}",
+        1563,
+        None,
+    );
+    let all = fx.tmp.join("dieapp-all");
+    collect_contract_files(&fx, &[d], &all);
+    let applied = fx.tmp.join("dieapp-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    // Instant death, then reaped: the first `logs` answers with the death
+    // fragment, every later one fails the way the daemon answers for a
+    // removed container.
+    let logs_once = fx.tmp.join("dieapp-logs-once");
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            r#"echo "podman $*" >> "{calls}"
+if [[ "$1" == network && "$2" == inspect ]]; then printf 'dxp4800br0\n'; exit 0; fi
+if [[ "$1" == exec ]]; then echo "probe failed: connection refused" >&2; exit 1; fi
+if [[ "$1" == logs ]]; then
+  if [[ ! -f "{flag}" ]]; then touch "{flag}"; echo "FATAL: missing bundle /tls-le/dieapp (bundle never issued)"; exit 0; fi
+  echo "Error: no such container" >&2; exit 1
+fi
+if [[ "$1" == inspect ]]; then echo "exited exit=1 err="; exit 0; fi
+exit 0
+"#,
+            calls = fx.calls.display(),
+            flag = logs_once.display(),
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"dieapp","image":format!("ghcr.io/chalharu/dxp4800-dieapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(
+        code, 0,
+        "instant-death probe must fail the converge: {combined}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let refused_text = refused
+        .iter()
+        .map(|r| r.as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        refused_text.contains("FATAL: missing bundle /tls-le/dieapp"),
+        "dead app log fragment must survive in the failed receipt: {refused_text}"
+    );
+    assert!(
+        refused_text.contains("early container log tail (captured before removal)"),
+        "receipt must name the pre-removal capture: {refused_text}"
+    );
+    assert!(
+        refused_text.contains("no such container"),
+        "deadline-time logs failure must keep the daemon reason: {refused_text}"
+    );
 }
 
 fn write_nft_tracking_stub(path: &Path, calls: &Path, applied: &Path) {

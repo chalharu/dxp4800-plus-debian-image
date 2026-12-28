@@ -314,7 +314,7 @@ pub(crate) fn restore_production_runtime(
     cand: &Path,
     receipt: &mut Map<String, Value>,
 ) -> Result<(), String> {
-    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    let gen_script = paths.site_generator.as_str();
     let mut errs: Vec<String> = Vec::new();
     cleanup_candidate_links(paths, cand);
     if let Err(e) = run_restore_early_config(paths, receipt) {
