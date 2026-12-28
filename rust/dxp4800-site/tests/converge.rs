@@ -6802,13 +6802,15 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         }
         let quad = dxp4800_site::generate::render_app_quadlet(
             &app,
-            &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
+            &dxp4800_site::entry::container_dns_servers(&doc)
+                .expect("site DNS fixture must be valid"),
         )
         .unwrap_or_else(|e| panic!("render {name}: {e}"));
         let instance = dxp4800_site::entry::instance_id_with_dns(
             &app,
             &decl,
-            &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
+            &dxp4800_site::entry::container_dns_servers(&doc)
+                .expect("site DNS fixture must be valid"),
         );
         std::fs::write(
             units.join(format!("dxp4800-app-{name}-{instance}.container")),
@@ -6899,7 +6901,8 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         let instance = dxp4800_site::entry::instance_id_with_dns(
             &app,
             &decl,
-            &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
+            &dxp4800_site::entry::container_dns_servers(&doc)
+                .expect("site DNS fixture must be valid"),
         );
         let unit = out.join(format!("dxp4800-app-{name}-{instance}.service"));
         assert!(
@@ -17545,7 +17548,8 @@ fn nas38_bridge_quadlets_render_site_dns_in_order() {
     // servers first (wlan0 repeats 172.17.10.41), then wlan0's 1.1.1.1 —
     // including the dhcp interface's declaration.
     let doc = nas38_dns_doc();
-    let dns = dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid");
+    let dns =
+        dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid");
     assert_eq!(dns, vec!["172.17.10.41", "2001:db8::1", "1.1.1.1"]);
     let user = std::env::temp_dir().join(format!(
         "nas38-user-{}-{}",
@@ -17667,8 +17671,7 @@ fn nas38_partial_invalid_dns_fails_render_loud() {
     // bad value is skipped and both renders succeed without it.
     let (_lock, saved_contract) = nas38_contract_guard();
     let mut doc = nas38_dns_doc();
-    doc["system"]["network"]["interfaces"]["eth0"]["dns"] =
-        json!(["172.17.10.41", "not-an-ip"]);
+    doc["system"]["network"]["interfaces"]["eth0"]["dns"] = json!(["172.17.10.41", "not-an-ip"]);
     let user = std::env::temp_dir();
     let err = dxp4800_site::generate::gen_apps(&doc, &user.to_string_lossy())
         .expect_err("partial invalid DNS must fail the app render loud");

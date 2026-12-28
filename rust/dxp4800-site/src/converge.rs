@@ -1953,7 +1953,9 @@ fn converge(
         ) {
             Ok(r) => r,
             Err(e) => {
-                err(&format!("lifecycle planning failed: {e} (old generation kept)"));
+                err(&format!(
+                    "lifecycle planning failed: {e} (old generation kept)"
+                ));
                 refuse(receipt, &format!("lifecycle planning: {e}"));
                 if dry_run {
                     return 1;

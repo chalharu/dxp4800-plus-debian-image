@@ -1823,19 +1823,21 @@ pub(super) fn phase_zero(
     {
         // A3: invalid DNS fails the heal loud (never healed onto
         // silently replanned units).
-        let post_blocked =
-            match crate::lifecycle::blocked_app_names(data, &paths.user_persist, &paths.state_dir)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    fail!(
-                        &format!(
-                            "post-datasets blocked refresh failed ({e}); refusing heal on unverified DNS"
-                        ),
-                        "dxp4800 converge failed (heal)"
-                    );
-                }
-            };
+        let post_blocked = match crate::lifecycle::blocked_app_names(
+            data,
+            &paths.user_persist,
+            &paths.state_dir,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                fail!(
+                    &format!(
+                        "post-datasets blocked refresh failed ({e}); refusing heal on unverified DNS"
+                    ),
+                    "dxp4800 converge failed (heal)"
+                );
+            }
+        };
         if post_blocked.len() < cur_blocked.len()
             && post_blocked.iter().all(|n| cur_blocked.contains(n))
         {

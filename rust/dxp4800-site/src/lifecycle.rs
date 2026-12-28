@@ -167,7 +167,9 @@ pub(crate) fn resolve_plans(data: &Value) -> Result<Vec<AppPlan>, String> {
     // A3: invalid DNS fails loud (never silently planned without it):
     // every lifecycle decision below keys off instance-derived names.
     let site_dns = crate::entry::container_dns_servers(data).map_err(|e| {
-        format!("container DNS derivation failed ({e}); refusing lifecycle planning over unverified DNS")
+        format!(
+            "container DNS derivation failed ({e}); refusing lifecycle planning over unverified DNS"
+        )
     })?;
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
@@ -1429,8 +1431,7 @@ mod tests {
             Some(&serde_json::Value::String("stop-old".to_string()))
         );
         assert!(
-            mig2
-                .pointer("/error")
+            mig2.pointer("/error")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| s.contains("cannot stop old")),
             "attempt record must carry the failure reason: {mig2}"

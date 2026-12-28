@@ -945,8 +945,8 @@ mod tests {
             "eth0": {"address": "203.0.113.12/24", "dns": ["172.17.10.41", "not-an-ip"]},
             "wlan0": {"dhcp": true, "dns": ["1.1.1.1"]}
         }));
-        let err = container_dns_servers(&doc)
-            .expect_err("partial invalid DNS must fail loud, not skip");
+        let err =
+            container_dns_servers(&doc).expect_err("partial invalid DNS must fail loud, not skip");
         assert!(
             err.contains("eth0") && err.contains("not-an-ip"),
             "error must name the interface and value: {err}"
