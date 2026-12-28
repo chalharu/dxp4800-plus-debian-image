@@ -974,8 +974,16 @@ jobs:
   # skip one side while the other runs.
   gate:
     name: app-images gate
-    needs: [validate-dispatch, detect, verify, publish, verify-samba,
-            publish-samba, samba-cells, loadback-negatives, pebble]
+    needs:
+      - validate-dispatch
+      - detect
+      - verify
+      - publish
+      - verify-samba
+      - publish-samba
+      - samba-cells
+      - loadback-negatives
+      - pebble
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -3374,8 +3374,12 @@ if [[ -e tools/pebble/exec-dns.sh ]]; then
 else
     ok "retired shell exec provider is gone (static helper replaced it)"
 fi
-check_grep .github/workflows/pebble-e2e.yml 'run-e2e.sh' "pebble E2E runs in CI on lego/pebble paths"
-check_grep .github/workflows/pebble-e2e.yml 'dxp4800-samba\.\*' "pebble E2E CI triggers on samba image changes (alpha.15.6)"
+# NAS-42: the standalone pebble-e2e.yml is gone; the E2E runs as the
+# pebble job inside app-images.yml, gated by the detector verdict.
+check_grep .github/workflows/app-images.yml 'run-e2e.sh' "pebble E2E runs in CI on lego/pebble paths"
+check_grep tools/ci/detect-changes.sh 'dxp4800-samba' "pebble E2E CI triggers on samba image changes (alpha.15.6)"
+check_grep .github/workflows/app-images.yml 'run_pebble' "pebble verdict gates the app-images E2E job (NAS-42)"
+check_grep .github/workflows/app-images.yml 'pebble) scope="pebble"' "app-images gate maps the pebble job to the pebble scope (NAS-42)"
 # The v5 CLI has no `renew` subcommand (`run` obtains or renews) and no
 # `--ari-wait` flag (it is `--ari-wait-to-renew-duration`); the old
 # broken call shape must never return.
