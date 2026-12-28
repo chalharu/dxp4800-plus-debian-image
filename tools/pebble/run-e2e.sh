@@ -55,7 +55,7 @@
 #   P2f single-service runs publish only that service (no trace of the
 #       other service in output or state).
 #   P2g reuse: a fresh bundle is reused with no ACME traffic (serial
-#       unchanged, "reusing" logged) instead of reissued.
+#       unchanged, "reused bundle" logged) instead of reissued.
 #   P2h failed renewal keeps the old bundle live (fingerprint
 #       unchanged, loud failure).
 #   P3b LDAP client trust anchor (tls_source=letsencrypt equivalent):
