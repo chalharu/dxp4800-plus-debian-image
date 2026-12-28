@@ -452,6 +452,23 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
             }
         }
     }
+    // Entry probe execution-environment declaration (alpha.16.10 field
+    // review): only `host` and `container` are meaningful. A typo here
+    // would otherwise execute the probe in the wrong place (or fail with
+    // the distroless `sh not found`), so reject it at contract load.
+    for ptr in ["/entry/probe/location", "/probe/location"] {
+        if let Some(v) = decl.pointer(ptr) {
+            match v.as_str() {
+                Some("host") | Some("container") => {}
+                _ => {
+                    return Err(format!(
+                        "app {app:?}: probe location must be 'host' or 'container' (got {})",
+                        dxp4800_core::py_repr(v)
+                    ));
+                }
+            }
+        }
+    }
     // Entry drain declaration schema (defaults are applied by resolver).
     if let Some(d) = decl.pointer("/entry/drain") {
         let obj = d

@@ -26,6 +26,7 @@ const SAN_OID: &[u8] = &[0x55, 0x1D, 0x11];
 /// a single DER walk per consumer, and the unit tests pin them. The
 /// allows below scope that contract so a per-binary dead-code lint
 /// does not fire on the shared shape.
+#[derive(Debug)]
 pub struct CertInfo {
     pub sans: Vec<String>,
     #[allow(dead_code)]

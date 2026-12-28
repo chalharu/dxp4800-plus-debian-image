@@ -45,12 +45,31 @@
 #   P2c per-service isolation: poisoning only the versitygw challenge
 #       names fails loud while the honest ldap bundle is still
 #       published and no versitygw bundle is distributed.
+#   P2d shared-state two-service issuance (the nas102 field shape):
+#       one run with services="ldap versitygw" and a shared state dir
+#       publishes exact per-service SAN sets with separate keys (never
+#       a merged union cert, never a shared key) under per-service
+#       homes, and no shared certificates/ at the state root.
+#   P2e SAN-mismatch recovery: a bundle whose SAN set differs from the
+#       declaration is reissued; the old bundle is kept as .prev.
+#   P2f single-service runs publish only that service (no trace of the
+#       other service in output or state).
+#   P2g reuse: a fresh bundle is reused with no ACME traffic (serial
+#       unchanged, "reusing" logged) instead of reissued.
+#   P2h failed renewal keeps the old bundle live (fingerprint
+#       unchanged, loud failure).
 #   P3b LDAP client trust anchor (tls_source=letsencrypt equivalent):
 #       published CA is the intermediate chain only (no root); with
 #       the Pebble root standing in for the system ca-certificates
 #       bundle, heimdal admin bind and samba reader bind succeed via
 #       the startup concatenated temp file. Without the root in either
 #       file (chain-only) both still fail loud.
+#   P3c ldap starts on a superset bundle (required-name coverage):
+#       extra SANs no longer refuse startup. (Consumer refusal of
+#       SAN-mismatched/expired leaves is also proven at image-build
+#       smoke time with tampered fixtures, plus the committed
+#       ldap-san-coverage-fixture; P3c/P3d prove both directions live.)
+#   P3d ldap refuses a bundle missing a required name (fail-closed).
 #   P4  ARI observation (non-forced run + debug log): record whether
 #       the renewalInfo endpoint was consulted and what it said; B
 #       matching marker (server/email) skips registration.
@@ -168,7 +187,9 @@ fp_of() { openssl x509 -in "$1" -noout -fingerprint -sha256 | sed 's/^.*=//'; }
 pod_exec() { "${BUILDER}" exec e2e-tools "$@"; }
 pod_curl() { pod_exec curl -sS -m 10 "$@"; }
 leaf_dns() { # $1 = cert -> sorted DNS names, one per line
-    openssl x509 -in "$1" -noout -text 2>/dev/null | tr ',' '\n' | grep -o 'DNS:[A-Za-z0-9_.-]*' | sort -u
+    # Byte-wise dedup like the ldap consumer: under UTF-8 locales a bare
+    # `sort -u` can merge a wildcard entry with a distinct plain name.
+    openssl x509 -in "$1" -noout -text 2>/dev/null | tr ',' '\n' | grep -o 'DNS:[A-Za-z0-9_.*-]*' | LC_ALL=C sort -u
 }
 
 # --- P0: preflight -------------------------------------------------------
@@ -361,7 +382,7 @@ done
 log "P2 proven: Pebble queried all three challenge names (CNAME followed)"
 # A: empty state registered and marker records the effective server
 # and email.
-P2_MARKER="${WORK}/legostate/.account-registered"
+P2_MARKER="${WORK}/legostate/ldap/.account-registered"
 [[ -s "${P2_MARKER}" ]] || die "A: account marker missing after registration"
 grep -qx "server=${PEBBLE_DIR_URL}" "${P2_MARKER}" \
     || die "A: marker lacks server=${PEBBLE_DIR_URL}"
@@ -447,6 +468,180 @@ fi
     || die "P2c: a versitygw bundle was distributed despite validation failure"
 log "P2c proven: per-service loud failure (ldap published, versitygw refused)"
 
+# --- P2d: shared-state two-service issuance stays per-service -------------------
+# The nas102 field shape: ONE run with services="ldap versitygw" on a
+# shared state dir. The pre-fix layout shared one lego --path, so both
+# bundles copied the same cert object and key (one 6-SAN union cert).
+# Per-service homes must publish exact per-service SAN sets with
+# separate keys and no shared store at the state root.
+log "P2d: shared state must still publish separate keys + exact SANs"
+mkdir -p "${WORK}/sistate" "${WORK}/siout"
+chmod 777 "${WORK}/sistate" "${WORK}/siout"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-shared" \
+    --cap-drop ALL \
+    -v "${WORK}/sistate:/var/lib/lego" \
+    -v "${WORK}/siout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" -e "services=ldap versitygw" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P2d: shared-state container failed to start"
+if ! wait_file "${WORK}/siout/ldap/cert.pem" 300; then
+    "${BUILDER}" logs e2e-lego-shared 2>&1 | tail -20 >&2 || true
+    die "P2d: no ldap bundle after 300s (entrypoint log above)"
+fi
+if ! wait_file "${WORK}/siout/versitygw/cert.pem" 120; then
+    "${BUILDER}" logs e2e-lego-shared 2>&1 | tail -20 >&2 || true
+    die "P2d: no versitygw bundle after 120s (entrypoint log above)"
+fi
+sleep 3
+for f in cert.pem key.pem chain.pem; do
+    [[ -s "${WORK}/siout/ldap/${f}" ]] || die "P2d: siout/ldap/${f} missing"
+    [[ -s "${WORK}/siout/versitygw/${f}" ]] || die "P2d: siout/versitygw/${f} missing"
+done
+GOT_LDAP="$(leaf_dns "${WORK}/siout/ldap/cert.pem")"
+[[ "${GOT_LDAP}" == "${WANT}" ]] || die "P2d: ldap SAN set differs (got [${GOT_LDAP}] want [${WANT}])"
+WANT_VGW="$(printf 'DNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\nDNS:versitygw.nas102.example.test\n')"
+GOT_VGW="$(leaf_dns "${WORK}/siout/versitygw/cert.pem")"
+[[ "${GOT_VGW}" == "${WANT_VGW}" ]] || die "P2d: versitygw SAN set differs (got [${GOT_VGW}] want [${WANT_VGW}])"
+[[ "$(fp_of "${WORK}/siout/ldap/cert.pem")" != "$(fp_of "${WORK}/siout/versitygw/cert.pem")" ]] \
+    || die "P2d: ldap and versitygw share one key (the field defect)"
+[[ -n "$(find "${WORK}/sistate/ldap/certificates" -name '*.crt' | head -n 1)" ]] \
+    || die "P2d: no per-service ldap certificate store"
+[[ -n "$(find "${WORK}/sistate/versitygw/certificates" -name '*.crt' | head -n 1)" ]] \
+    || die "P2d: no per-service versitygw certificate store"
+[[ ! -e "${WORK}/sistate/certificates" ]] \
+    || die "P2d: shared certificate store at the state root (union risk)"
+[[ -d "${WORK}/sistate/ldap/accounts" && -d "${WORK}/sistate/versitygw/accounts" ]] \
+    || die "P2d: per-service accounts missing"
+[[ ! -e "${WORK}/siout/ldap.prev" && ! -e "${WORK}/siout/versitygw.prev" ]] \
+    || die "P2d: fresh publish must not create a previous generation"
+S_SI_LDAP="$(serial_of "${WORK}/siout/ldap/cert.pem")"
+S_SI_VGW="$(serial_of "${WORK}/siout/versitygw/cert.pem")"
+log "P2d proven: separate keys, exact SANs, per-service homes (ldap ${S_SI_LDAP}, versitygw ${S_SI_VGW})"
+"${BUILDER}" rm -f e2e-lego-shared >/dev/null 2>&1 || true
+
+# --- P2e: SAN-mismatched bundle is reissued, old kept as .prev ------------------
+log "P2e: a bundle whose SANs differ from the declaration is reissued"
+mkdir -p "${WORK}/mestate" "${WORK}/meout/ldap"
+chmod 777 "${WORK}/mestate" "${WORK}/meout" "${WORK}/meout/ldap"
+# Seed a validly-formed but wrong-SAN bundle (the field's leftover shape:
+# a shared 6-SAN cert squatting on the ldap bundle).
+openssl req -x509 -newkey rsa:2048 \
+    -keyout "${WORK}/meout/ldap/key.pem" -out "${WORK}/meout/ldap/cert.pem" \
+    -days 30 -nodes -subj "/CN=bogus.example.test" \
+    -addext "subjectAltName=DNS:bogus.example.test,DNS:ldap.example.test" \
+    2>/dev/null || die "P2e: cannot mint the seed bundle"
+cp "${WORK}/meout/ldap/cert.pem" "${WORK}/meout/ldap/chain.pem"
+# World-readable seed: the issuer runs as uid 1736 and must be able to
+# read the squatting bundle to diagnose the SAN drift (the reissued
+# bundle still gets production 1736:1734:640 via the publish path).
+chmod 644 "${WORK}/meout/ldap/"*.pem
+S_ME_SEED="$(serial_of "${WORK}/meout/ldap/cert.pem")"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-mismatch" \
+    --cap-drop ALL \
+    -v "${WORK}/mestate:/var/lib/lego" \
+    -v "${WORK}/meout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P2e: container failed to start"
+if ! wait_log e2e-lego-mismatch "differs from declared" 300; then
+    "${BUILDER}" logs e2e-lego-mismatch 2>&1 | tail -20 >&2 || true
+    die "P2e: SAN drift was not detected (entrypoint log above)"
+fi
+if ! wait_file "${WORK}/meout/ldap.prev/cert.pem" 300; then
+    "${BUILDER}" logs e2e-lego-mismatch 2>&1 | tail -20 >&2 || true
+    die "P2e: reissued bundle did not publish (entrypoint log above)"
+fi
+sleep 3
+GOT_ME="$(leaf_dns "${WORK}/meout/ldap/cert.pem")"
+[[ "${GOT_ME}" == "${WANT}" ]] || die "P2e: reissued SAN set differs (got [${GOT_ME}] want [${WANT}])"
+[[ "$(serial_of "${WORK}/meout/ldap/cert.pem")" != "${S_ME_SEED}" ]] \
+    || die "P2e: the mismatched seed bundle was not replaced"
+GOT_PREV="$(leaf_dns "${WORK}/meout/ldap.prev/cert.pem")"
+[[ "${GOT_PREV}" == "$(printf 'DNS:bogus.example.test\nDNS:ldap.example.test\n')" ]] \
+    || die "P2e: the old generation was not kept as .prev (got [${GOT_PREV}])"
+OWNER_ME="$(stat -c '%u:%g:%a' "${WORK}/meout/ldap/key.pem")"
+[[ "${OWNER_ME}" == "1736:1734:640" ]] || die "P2e: reissued key.pem is ${OWNER_ME} (want production 1736:1734:640)"
+log "P2e proven: drift reissued, old generation kept as .prev"
+"${BUILDER}" rm -f e2e-lego-mismatch >/dev/null 2>&1 || true
+
+# --- P2f: single-service runs leave no trace of other services -----------------
+log "P2f: services=ldap alone must publish only ldap"
+mkdir -p "${WORK}/s1state" "${WORK}/s1out"
+chmod 777 "${WORK}/s1state" "${WORK}/s1out"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-single" \
+    --cap-drop ALL \
+    -v "${WORK}/s1state:/var/lib/lego" \
+    -v "${WORK}/s1out:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P2f: container failed to start"
+if ! wait_file "${WORK}/s1out/ldap/cert.pem" 300; then
+    "${BUILDER}" logs e2e-lego-single 2>&1 | tail -20 >&2 || true
+    die "P2f: no ldap bundle after 300s (entrypoint log above)"
+fi
+sleep 3
+GOT_S1="$(leaf_dns "${WORK}/s1out/ldap/cert.pem")"
+[[ "${GOT_S1}" == "${WANT}" ]] || die "P2f: SAN set differs (got [${GOT_S1}] want [${WANT}])"
+[[ ! -e "${WORK}/s1out/versitygw" ]] || die "P2f: unexpected versitygw bundle"
+[[ ! -e "${WORK}/s1state/versitygw" ]] || die "P2f: unexpected versitygw state"
+log "P2f proven: single-service run is unchanged"
+"${BUILDER}" rm -f e2e-lego-single >/dev/null 2>&1 || true
+
+# --- P2g: reuse avoids reissue storms -------------------------------------------
+log "P2g: a fresh bundle is reused with no ACME traffic"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-reuse" \
+    --cap-drop ALL \
+    -v "${WORK}/sistate:/var/lib/lego" \
+    -v "${WORK}/siout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" -e "services=ldap versitygw" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P2g: container failed to start"
+if ! wait_log e2e-lego-reuse "reusing" 120; then
+    "${BUILDER}" logs e2e-lego-reuse 2>&1 | tail -20 >&2 || true
+    die "P2g: fresh bundles were not reused (entrypoint log above)"
+fi
+sleep 3
+[[ "$(serial_of "${WORK}/siout/ldap/cert.pem")" == "${S_SI_LDAP}" ]] \
+    || die "P2g: ldap was reissued despite a fresh bundle"
+[[ "$(serial_of "${WORK}/siout/versitygw/cert.pem")" == "${S_SI_VGW}" ]] \
+    || die "P2g: versitygw was reissued despite a fresh bundle"
+[[ ! -e "${WORK}/siout/ldap.prev" && ! -e "${WORK}/siout/versitygw.prev" ]] \
+    || die "P2g: reuse must not rotate generations"
+log "P2g proven: fresh bundles reused, serials unchanged"
+"${BUILDER}" rm -f e2e-lego-reuse >/dev/null 2>&1 || true
+
+# --- P2h: failed renewal keeps the old bundle live ------------------------------
+log "P2h: a failed renewal keeps the old bundle (fingerprint unchanged)"
+mkdir -p "${WORK}/fbstate" "${WORK}/fbout"
+chmod 777 "${WORK}/fbstate" "${WORK}/fbout"
+cp -a "${WORK}/sistate/." "${WORK}/fbstate/"
+cp -a "${WORK}/siout/." "${WORK}/fbout/"
+FP_FB_BEFORE="$(fp_of "${WORK}/fbout/ldap/cert.pem")"
+if "${BUILDER}" run --rm --pod "${POD}" --name "e2e-lego-failrenew" \
+    --cap-drop ALL \
+    -v "${WORK}/fbstate:/var/lib/lego" \
+    -v "${WORK}/fbout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" -e "E2E_CORRUPT=1" -e "DXP4800_LEGO_FORCE_RENEW=1" \
+    -e "DXP4800_LEGO_INITIAL_BACKOFF=0" \
+    localhost/dxp4800-lego:1 >/dev/null 2>"${WORK}/fbrenew-neg.log"; then
+    die "P2h: renewal with poisoned challenges SUCCEEDED (must fail loud)"
+fi
+[[ "$(fp_of "${WORK}/fbout/ldap/cert.pem")" == "${FP_FB_BEFORE}" ]] \
+    || die "P2h: the old bundle was modified by a failed renewal"
+grep -qF "kept live" "${WORK}/fbrenew-neg.log" \
+    || die "P2h: failure did not say the old bundle was kept live"
+log "P2h proven: failed renewal is loud, old bundle untouched"
+
 # --- P3: LDAP serves the leaf + restart ------------------------------------------
 log "P3: OpenLDAP serves the issued leaf (tls_source=letsencrypt)"
 # Trust anchor for the verify step: Pebble's per-run root via its
@@ -470,12 +665,13 @@ printf '[libdefaults]\n\tdefault_realm = %s\n' "${REALM}" >"${WORK}/heimdalstate
     || die "P3: host-side kstash failed"
 chown 1735:1734 "${WORK}/heimdalstate/m-key" || die "P3: chown m-key failed"
 chmod 640 "${WORK}/heimdalstate/m-key"
-start_ldap() { # $1 = container name
+start_ldap() { # $1 = container name, $2 = tls-le dir (default ${WORK}/out)
+    local tls_dir="${2:-${WORK}/out}"
     "${BUILDER}" run -d --pod "${POD}" --name "$1" \
         -v "${WORK}/ldapstate:/var/lib/ldap" \
         -v "${WORK}/castate:/ldap-ca" \
         -v "${WORK}/heimdalstate:/heimdal-state:ro" \
-        -v "${WORK}/out:/tls-le:ro" \
+        -v "${tls_dir}:/tls-le:ro" \
         -v "${WORK}/verify-bundle.pem:/e2e/verify-chain.pem:ro" \
         -v "${WORK}/ldap.env:/run/secrets/ldap.env:ro" \
         -e "realm=${REALM}" -e "suffix=${SUFFIX}" \
@@ -485,9 +681,65 @@ start_ldap() { # $1 = container name
         localhost/dxp4800-ldap:1 >/dev/null \
         || die "P3: ldap container failed to start"
 }
-presented_fp() { # fingerprint of the leaf ldaps currently presents
-    "${BUILDER}" exec e2e-ldap openssl s_client -connect 127.0.0.1:636 -showcerts </dev/null 2>/dev/null \
+presented_fp() { # $1 = container (default e2e-ldap): fingerprint of the presented leaf
+    local c="${1:-e2e-ldap}"
+    "${BUILDER}" exec "${c}" openssl s_client -connect 127.0.0.1:636 -showcerts </dev/null 2>/dev/null \
         | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//'
+}
+# Raw-lego sidecar issuance for consumer-shape bundles (P3c/P3d): the
+# wrapper fixes SANs per service, so custom shapes go through lego
+# itself with the same exec-DNS test path. $1 = state dir, then -d names.
+sidecar_issue() { # $1 = state dir, $@ = -d names
+    local st="$1"
+    shift
+    mkdir -p "${st}"
+    chmod 777 "${st}"
+    local d
+    local d_args=()
+    for d in "$@"; do d_args+=(-d "${d}"); done
+    "${BUILDER}" run --rm --pod "${POD}" \
+        --cap-drop ALL \
+        -v "${st}:/var/lib/lego" \
+        -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+        -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+        -e "EXEC_PATH=/usr/local/bin/dxp4800-exec-dns" \
+        -e "LEGO_CA_CERTIFICATES=/ci-minica/pebble-minica-ca.pem" \
+        -e "E2E_CNAME_FROM=${CNAME_NAME}" \
+        -e "E2E_CNAME_TARGET=${CNAME_TARGET}" \
+        --entrypoint /usr/local/bin/lego \
+        localhost/dxp4800-lego:1 accounts register --accept-tos \
+            --path /var/lib/lego --server "${PEBBLE_DIR_URL}" \
+            --email "${ACME_EMAIL}" --key-type ec384 >/dev/null \
+        || return 1
+    "${BUILDER}" run --rm --pod "${POD}" \
+        --cap-drop ALL \
+        -v "${st}:/var/lib/lego" \
+        -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+        -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+        -e "EXEC_PATH=/usr/local/bin/dxp4800-exec-dns" \
+        -e "LEGO_CA_CERTIFICATES=/ci-minica/pebble-minica-ca.pem" \
+        -e "E2E_CNAME_FROM=${CNAME_NAME}" \
+        -e "E2E_CNAME_TARGET=${CNAME_TARGET}" \
+        --entrypoint /usr/local/bin/lego \
+        localhost/dxp4800-lego:1 run --path /var/lib/lego \
+            --server "${PEBBLE_DIR_URL}" --email "${ACME_EMAIL}" \
+            --dns exec --key-type ec384 \
+            --dns.resolvers "${RESOLVER}" \
+            --dns.propagation.disable-ans --dns.propagation.disable-rns \
+            "${d_args[@]}" >/dev/null \
+        || return 1
+}
+# Publish a sidecar-issued cert as an ldap bundle. $1 = state dir,
+# $2 = first -d name (lego storage key), $3 = destination ldap out dir.
+sidecar_publish_ldap() {
+    local st="$1" first="$2" dest="$3"
+    mkdir -p "${dest}/ldap"
+    chmod 777 "${dest}" "${dest}/ldap"
+    cp "${st}/certificates/${first}.crt" "${dest}/ldap/cert.pem"
+    cp "${st}/certificates/${first}.key" "${dest}/ldap/key.pem"
+    cp "${st}/certificates/${first}.issuer.crt" "${dest}/ldap/chain.pem"
+    chown 1736:1734 "${dest}/ldap/"*.pem
+    chmod 640 "${dest}/ldap/"*.pem
 }
 start_ldap e2e-ldap
 FP_WANT="$(fp_of "${WORK}/out/${SVC}/cert.pem")"
@@ -531,6 +783,69 @@ if [[ -z "${FP_GOT2}" ]]; then
 fi
 [[ "${FP_GOT2}" == "${FP_WANT}" ]] || die "P3: post-restart presented [${FP_GOT2}] != issued [${FP_WANT}]"
 log "P3 proven: restart keeps serving the issued leaf"
+"${BUILDER}" rm -f e2e-ldap >/dev/null 2>&1 || true
+
+# --- P3c: ldap starts on a superset bundle (coverage, not equality) --------------
+# The field's leftover shape (6 SANs incl. the ldap triple) must start:
+# extra names are allowed as long as every required name is covered.
+log "P3c: ldap starts on a superset bundle"
+sidecar_issue "${WORK}/c6state" \
+    "${PRIMARY_FQDN}" "ldap.${DNS_ZONE}" "ldap.${PRIMARY_FQDN}" \
+    "extra.${DNS_ZONE}" "s3.${DNS_ZONE}" "versitygw.${DNS_ZONE}" \
+    || die "P3c: sidecar issuance failed"
+sidecar_publish_ldap "${WORK}/c6state" "${PRIMARY_FQDN}" "${WORK}/c6out"
+GOT_C6="$(leaf_dns "${WORK}/c6out/ldap/cert.pem")"
+[[ "${GOT_C6}" == "$(printf 'DNS:extra.example.test\nDNS:ldap.example.test\nDNS:ldap.nas102.example.test\nDNS:nas102.example.test\nDNS:s3.example.test\nDNS:versitygw.example.test\n')" ]] \
+    || die "P3c: sidecar SAN set is not the 6-name superset (got [${GOT_C6}])"
+start_ldap e2e-ldap-super "${WORK}/c6out"
+FP_C6_WANT="$(fp_of "${WORK}/c6out/ldap/cert.pem")"
+FP_C6_GOT=""; ok=0
+for _ in $(seq 1 60); do
+    FP_C6_GOT="$(presented_fp e2e-ldap-super || true)"
+    if [[ -n "${FP_C6_GOT}" ]]; then
+        ok=1
+        break
+    fi
+    sleep 2
+done
+if (( ok == 0 )); then
+    "${BUILDER}" logs e2e-ldap-super 2>&1 | tail -30 >&2 || true
+    die "P3c: ldaps never answered on the superset bundle (ldap log above)"
+fi
+[[ "${FP_C6_GOT}" == "${FP_C6_WANT}" ]] || die "P3c: presented [${FP_C6_GOT}] != superset [${FP_C6_WANT}]"
+"${BUILDER}" logs e2e-ldap-super 2>&1 | grep -qF "lacks required SANs" \
+    && die "P3c: superset bundle was SAN-complained about"
+log "P3c proven: superset bundle starts (coverage, not equality)"
+"${BUILDER}" rm -f e2e-ldap-super >/dev/null 2>&1 || true
+
+# --- P3d: ldap refuses a bundle missing a required name (fail-closed) ------------
+log "P3d: ldap refuses a bundle missing a required name"
+sidecar_issue "${WORK}/m9state" "${PRIMARY_FQDN}" \
+    || die "P3d: sidecar issuance failed"
+sidecar_publish_ldap "${WORK}/m9state" "${PRIMARY_FQDN}" "${WORK}/m9out"
+GOT_M9="$(leaf_dns "${WORK}/m9out/ldap/cert.pem")"
+[[ "${GOT_M9}" == "DNS:${PRIMARY_FQDN}" ]] \
+    || die "P3d: sidecar SAN set is not the single name (got [${GOT_M9}])"
+start_ldap e2e-ldap-missing "${WORK}/m9out"
+REFUSED=0
+for _ in $(seq 1 60); do
+    if "${BUILDER}" logs e2e-ldap-missing 2>&1 | grep -qF "lacks required SANs"; then
+        REFUSED=1
+        break
+    fi
+    sleep 2
+done
+if (( REFUSED != 1 )); then
+    die "P3d: missing-name bundle did not fail loud (no SAN complaint)"
+fi
+sleep 3
+[[ "$("${BUILDER}" inspect e2e-ldap-missing --format '{{.State.Running}}' 2>/dev/null)" != "true" ]] \
+    || die "P3d: ldap is still running on a bundle missing required names"
+log "P3d proven: missing required name refuses loud, container stays down"
+"${BUILDER}" rm -f e2e-ldap-missing >/dev/null 2>&1 || true
+# P3b below binds through e2e-ldap again (provisioned entries live in
+# WORK/out), so put the standard bundle back on line.
+start_ldap e2e-ldap
 
 # --- P3b: LDAP client trust anchor (tls_source=letsencrypt shape) ----------------
 # Published CA is the issued intermediate chain only (no root). The
@@ -781,13 +1096,13 @@ log "P6: marker server/email mismatch must re-evaluate registration and rewrite 
 mkdir -p "${WORK}/bmstate" "${WORK}/bmout"
 chmod 777 "${WORK}/bmstate" "${WORK}/bmout"
 cp -a "${WORK}/legostate/." "${WORK}/bmstate/"
-BM_MARKER="${WORK}/bmstate/.account-registered"
+BM_MARKER="${WORK}/bmstate/ldap/.account-registered"
 printf 'server=%s\nemail=wrong@example.invalid\nregistered_at=1970-01-01T00:00:00Z\n' \
     "${PEBBLE_DIR_URL}" >"${BM_MARKER}"
 chown 1736:1736 "${BM_MARKER}"
 chmod 600 "${BM_MARKER}"
-BM_ACCT_JSON="$(find "${WORK}/bmstate/accounts" -name account.json | head -n 1)"
-BM_KEY="$(find "${WORK}/bmstate/accounts" -name '*.key' | head -n 1)"
+BM_ACCT_JSON="$(find "${WORK}/bmstate/ldap/accounts" -name account.json | head -n 1)"
+BM_KEY="$(find "${WORK}/bmstate/ldap/accounts" -name '*.key' | head -n 1)"
 BM_URL_BEFORE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["registration"]["accountURL"])' "${BM_ACCT_JSON}")"
 BM_SHA_BEFORE="$(sha256sum "${BM_KEY}" | cut -d' ' -f1)"
 "${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-bm" \
@@ -821,7 +1136,7 @@ log "P7: C unregistered key state must recover via real accountDoesNotExist and 
 mkdir -p "${WORK}/cstate" "${WORK}/cout"
 chmod 777 "${WORK}/cstate" "${WORK}/cout"
 C_HOST="$(printf '%s' "${PEBBLE_DIR_URL#*://}" | cut -d/ -f1 | sed 's/[:/\\]/_/g')"
-C_ACCT="${WORK}/cstate/accounts/${C_HOST}/${ACME_EMAIL}"
+C_ACCT="${WORK}/cstate/ldap/accounts/${C_HOST}/${ACME_EMAIL}"
 mkdir -p "${C_ACCT}"
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
     -out "${C_ACCT}/${ACME_EMAIL}.key" 2>/dev/null \
@@ -835,13 +1150,13 @@ cat >"${C_ACCT}/account.json" <<EOF
   "registration": null
 }
 EOF
-mkdir -p "${WORK}/cstate/accounts/other.invalid/other@example.invalid"
-printf 'decoy-account\n' >"${WORK}/cstate/accounts/other.invalid/other@example.invalid/account.json"
+mkdir -p "${WORK}/cstate/ldap/accounts/other.invalid/other@example.invalid"
+printf 'decoy-account\n' >"${WORK}/cstate/ldap/accounts/other.invalid/other@example.invalid/account.json"
 printf 'state-sentinel\n' >"${WORK}/cstate/.state-sentinel"
 chown -R 1736:1736 "${WORK}/cstate"
 chmod 600 "${WORK}/cstate/.state-sentinel" "${C_ACCT}/${ACME_EMAIL}.key"
 C_SHA_BEFORE="$(sha256sum "${C_ACCT}/${ACME_EMAIL}.key" | cut -d' ' -f1)"
-C_DECOY_SHA_BEFORE="$(sha256sum "${WORK}/cstate/accounts/other.invalid/other@example.invalid/account.json" | cut -d' ' -f1)"
+C_DECOY_SHA_BEFORE="$(sha256sum "${WORK}/cstate/ldap/accounts/other.invalid/other@example.invalid/account.json" | cut -d' ' -f1)"
 "${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-c" \
     --cap-drop ALL \
     -v "${WORK}/cstate:/var/lib/lego" \
@@ -865,12 +1180,12 @@ grep -qF "removing only unregistered account directory" <<<"${C_LOG}" \
     || die "C: unregistered key was not replaced"
 C_URL_AFTER="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("registration") or {}).get("accountURL",""))' "${C_ACCT}/account.json")"
 [[ -n "${C_URL_AFTER}" ]] || die "C: recovered account lacks accountURL"
-[[ "$(sha256sum "${WORK}/cstate/accounts/other.invalid/other@example.invalid/account.json" | cut -d' ' -f1)" == "${C_DECOY_SHA_BEFORE}" ]] \
+[[ "$(sha256sum "${WORK}/cstate/ldap/accounts/other.invalid/other@example.invalid/account.json" | cut -d' ' -f1)" == "${C_DECOY_SHA_BEFORE}" ]] \
     || die "C: decoy other-server account was modified"
 [[ -s "${WORK}/cstate/.state-sentinel" ]] || die "C: removal wiped unrelated state sentinel"
-grep -qx "server=${PEBBLE_DIR_URL}" "${WORK}/cstate/.account-registered" \
+grep -qx "server=${PEBBLE_DIR_URL}" "${WORK}/cstate/ldap/.account-registered" \
     || die "C: marker not written after recovery"
-grep -qx "email=${ACME_EMAIL}" "${WORK}/cstate/.account-registered" \
+grep -qx "email=${ACME_EMAIL}" "${WORK}/cstate/ldap/.account-registered" \
     || die "C: marker lacks current email after recovery"
 log "P7 proven: C accountDoesNotExist detected from real lego output, only current account dir replaced, decoy+state kept"
 "${BUILDER}" rm -f e2e-lego-c >/dev/null 2>&1 || true
@@ -879,10 +1194,10 @@ log "P7 proven: C accountDoesNotExist detected from real lego output, only curre
 log "P8: D registered key with registration:null and no marker must resolve existing account without recreating"
 mkdir -p "${WORK}/dstate" "${WORK}/dout"
 chmod 777 "${WORK}/dstate" "${WORK}/dout"
-cp -a "${WORK}/legostate/accounts" "${WORK}/dstate/accounts"
-rm -f "${WORK}/dstate/.account-registered"
-D_ACCT_JSON="$(find "${WORK}/dstate/accounts" -name account.json | head -n 1)"
-D_KEY="$(find "${WORK}/dstate/accounts" -name '*.key' | head -n 1)"
+cp -a "${WORK}/legostate/ldap" "${WORK}/dstate/ldap"
+rm -f "${WORK}/dstate/ldap/.account-registered"
+D_ACCT_JSON="$(find "${WORK}/dstate/ldap/accounts" -name account.json | head -n 1)"
+D_KEY="$(find "${WORK}/dstate/ldap/accounts" -name '*.key' | head -n 1)"
 D_URL_BEFORE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["registration"]["accountURL"])' "${D_ACCT_JSON}")"
 D_SHA_BEFORE="$(sha256sum "${D_KEY}" | cut -d' ' -f1)"
 python3 - "${D_ACCT_JSON}" <<'PY'
@@ -920,9 +1235,9 @@ fi
 D_URL_AFTER="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("registration") or {}).get("accountURL",""))' "${D_ACCT_JSON}")"
 [[ "${D_URL_AFTER}" == "${D_URL_BEFORE}" ]] \
     || die "D: account URL changed (${D_URL_BEFORE} -> ${D_URL_AFTER})"
-grep -qx "server=${PEBBLE_DIR_URL}" "${WORK}/dstate/.account-registered" \
+grep -qx "server=${PEBBLE_DIR_URL}" "${WORK}/dstate/ldap/.account-registered" \
     || die "D: marker not written after existing-key resolution"
-grep -qx "email=${ACME_EMAIL}" "${WORK}/dstate/.account-registered" \
+grep -qx "email=${ACME_EMAIL}" "${WORK}/dstate/ldap/.account-registered" \
     || die "D: marker lacks current email after existing-key resolution"
 log "P8 proven: D resolved existing registered key (key SHA and account URL unchanged, marker written)"
 "${BUILDER}" rm -f e2e-lego-d >/dev/null 2>&1 || true
@@ -933,7 +1248,7 @@ mkdir -p "${WORK}/estate" "${WORK}/eout"
 chmod 777 "${WORK}/estate" "${WORK}/eout"
 E_SERVER="https://127.0.0.1:1/dir"
 E_HOST="$(printf '%s' "${E_SERVER#*://}" | cut -d/ -f1 | sed 's/[:/\\]/_/g')"
-E_ACCT="${WORK}/estate/accounts/${E_HOST}/${ACME_EMAIL}"
+E_ACCT="${WORK}/estate/ldap/accounts/${E_HOST}/${ACME_EMAIL}"
 mkdir -p "${E_ACCT}"
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
     -out "${E_ACCT}/${ACME_EMAIL}.key" 2>/dev/null \

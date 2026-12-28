@@ -29,3 +29,14 @@ tmpfs               /var/tmp             tmpfs  defaults,nosuid,nodev,mode=1777,
 # bytes every boot), so tmpfs is correct: the -network.service unit
 # recreates it on every boot and no stale state can accumulate.
 tmpfs               /etc/containers/networks tmpfs  defaults,nosuid,nodev,mode=0755                                     0  0
+# The ZFS pool root (e.g. /mnt/tank) mounts here, but a sealed slot is
+# read-only and ships no writable /mnt: without an overlay,
+# `zfs mount -a` cannot create the pool mountpoint (EROFS) and every
+# tank dataset stays unmounted while the pool itself imports healthy
+# (nas102 alpha.16.10 field failure: manual `mount -t tmpfs /mnt` healed
+# it). The pool name — and therefore the leaf directory — is site data
+# (the pool's own mountpoint properties), so only the parent is declared
+# here; zfs-mount.service creates the leaf from the imported pool on
+# every boot. tmpfs is correct: nothing under /mnt may survive a reboot
+# (a stale pre-mount directory would mask a failed mount).
+tmpfs               /mnt               tmpfs  defaults,nosuid,nodev,mode=0755                                     0  0
