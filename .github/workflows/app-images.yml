@@ -43,6 +43,7 @@ jobs:
       run_app_verify: ${{ steps.detect.outputs.run_app_verify }}
       run_app_publish: ${{ steps.detect.outputs.run_app_publish }}
       run_os: ${{ steps.detect.outputs.run_os }}
+      run_pebble: ${{ steps.detect.outputs.run_pebble }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -67,6 +68,14 @@ jobs:
             echo "run_app_verify=1"
             echo "run_app_publish=1"
             echo "run_os=0"
+            # Pebble E2E (NAS-42 案A): prove only the dispatch targets the
+            # E2E covers (its five images, or all). Any other single-app
+            # dispatch skips pebble legitimately. Matches gate-expects.sh
+            # pebble_admits and the pebble job if below.
+            case "${DISPATCH_APP}" in
+              all|lego|ldap|heimdal|samba|discovery) echo "run_pebble=1" ;;
+              *) echo "run_pebble=0" ;;
+            esac
             echo "reason=workflow_dispatch app=${DISPATCH_APP}"
           elif [[ "${EVENT}" == "pull_request" && -n "${BASE_SHA}" ]]; then
             if git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt; then
@@ -76,6 +85,7 @@ jobs:
               echo "run_app_verify=1"
               echo "run_app_publish=1"
               echo "run_os=1"
+              echo "run_pebble=1"
               echo "reason=detect-error: git diff failed (fail open)"
             fi
           else
@@ -86,6 +96,7 @@ jobs:
               echo "run_app_verify=1"
               echo "run_app_publish=1"
               echo "run_os=1"
+              echo "run_pebble=1"
               echo "reason=push without parent (fail open)"
             else
               if git diff --name-only "${BEFORE_SHA}" "${HEAD_SHA}" > /tmp/changed.txt; then
@@ -95,6 +106,7 @@ jobs:
                 echo "run_app_verify=1"
                 echo "run_app_publish=1"
                 echo "run_os=1"
+                echo "run_pebble=1"
                 echo "reason=detect-error: git diff failed (fail open)"
               fi
             fi
@@ -910,6 +922,48 @@ jobs:
                 || { echo "error: corrupt/truncate must fail at load" >&2; exit 1; } ;;
           esac
           echo "negative OK: tampered load-back failed loudly as required"
+  # Pebble E2E (moved from the deleted pebble-e2e.yml, NAS-42): proves
+  # the real lego ACME issuance path end to end inside a throwaway pod
+  # (no published ports) -- declaration params -> entrypoint -> DNS-01
+  # issuance -> OpenLDAP restart presenting the leaf, plus the
+  # heimdal/samba LDAPS trust-anchor cell. The images under test are
+  # built from the tree (same Containerfiles the app-images workflow
+  # ships). It builds its five images itself, so it needs only
+  # validate-dispatch and detect -- never verify/verify-samba -- and
+  # runs in parallel with the verify legs. Like samba-cells, it gates
+  # the bytes through the gate verdict below, not by blocking publish:
+  # no publish job needs it.
+  # NAS-8: the run/skip verdict comes from the detector (fail open on a
+  # broken detector, never on an invalid dispatch input). Dispatch scope
+  # (NAS-42 案A): only the targets the E2E proves (all, or one of
+  # lego/ldap/heimdal/samba/discovery) admit it -- any other single-app
+  # dispatch skips legitimately. Matches the detect fixed output above
+  # and gate-expects.sh pebble_admits.
+  pebble:
+    name: pebble ACME issuance end to end (lego)
+    needs: [validate-dispatch, detect]
+    if: >-
+      always() && (github.event_name != 'workflow_dispatch'
+      || inputs.app == 'all' || inputs.app == 'lego' || inputs.app == 'ldap'
+      || inputs.app == 'heimdal' || inputs.app == 'samba' || inputs.app == 'discovery')
+      && (needs.detect.outputs.run_pebble == '1'
+      || needs.detect.result != 'success')
+      && needs.validate-dispatch.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pebble E2E (isolated pod, no published ports)
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null \
+            || { sudo apt-get update; sudo apt-get install -y podman; }
+          sudo -E ./tools/pebble/run-e2e.sh
   # NAS-8 aggregate gate: the single stable required check for this
   # workflow (branch protection needs only `app-images-gate`, never the
   # matrix legs, so job renames stop forcing protection updates). Runs
@@ -920,7 +974,16 @@ jobs:
   # skip one side while the other runs.
   gate:
     name: app-images gate
-    needs: [validate-dispatch, detect, verify, publish, verify-samba, publish-samba, samba-cells, loadback-negatives]
+    needs:
+      - validate-dispatch
+      - detect
+      - verify
+      - publish
+      - verify-samba
+      - publish-samba
+      - samba-cells
+      - loadback-negatives
+      - pebble
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -941,6 +1004,7 @@ jobs:
           DETECT_RESULT: ${{ needs.detect.result }}
           DETECT_VERIFY: ${{ needs.detect.outputs.run_app_verify }}
           DETECT_PUBLISH: ${{ needs.detect.outputs.run_app_publish }}
+          DETECT_PEBBLE: ${{ needs.detect.outputs.run_pebble }}
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_APP: ${{ inputs.app || 'none' }}
         run: |
@@ -961,6 +1025,7 @@ jobs:
             --workflow app-images --event "${EVENT_NAME}" \
             --detect-verify "${DETECT_VERIFY}" \
             --detect-publish "${DETECT_PUBLISH}" \
+            --detect-pebble "${DETECT_PEBBLE}" \
             --detect-failed "${DET_FAILED}" \
             --dispatch-app "${DISPATCH_APP}")
           while IFS=$'\t' read -r job result; do
@@ -970,6 +1035,7 @@ jobs:
               publish) scope="mpublish" ;;
               verify-samba|samba-cells) scope="sverify" ;;
               publish-samba) scope="spublish" ;;
+              pebble) scope="pebble" ;;
               gate) continue ;;
               *) echo "gate: FAIL (unknown job '${job}' in needs graph)" >&2; exit 1 ;;
             esac

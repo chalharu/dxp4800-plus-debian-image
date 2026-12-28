@@ -1,7 +1,8 @@
 # CI-only ACME test-server pins (Pebble E2E, review-3).
 #
-# These images run ONLY inside the pebble-e2e CI job (throwaway pod,
-# no published ports). They are NEVER shipped in host/app images and
+# These images run ONLY inside the app-images `pebble` CI job (NAS-42;
+# throwaway pod, no published ports). They are NEVER shipped in host/app
+# images and
 # never run on the site: the site talks to Let's Encrypt production.
 # Pinned by digest (GHCR manifest digests resolved 2026-12-16 for
 # pebble v2.10.3; the challtestsrv ships in the same release).
