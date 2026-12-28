@@ -384,7 +384,12 @@ pub fn start_enabled_apps(
     new_gen: &Path,
     apply_entry: bool,
 ) -> Vec<String> {
-    let plans = resolve_plans(data);
+    // A3: invalid container DNS fails loud (never silently planned
+    // without it): the caller fails the run on any non-empty error.
+    let plans = match resolve_plans(data) {
+        Ok(p) => p,
+        Err(e) => return vec![e],
+    };
     let (mut blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
     // alpha.16.2 bridge verify-after-create: `podman network create`
     // (run by the quadlet-generated dxp4800-net-network.service) can
@@ -2511,7 +2516,11 @@ pub fn verify_quiescent(
     if !lifecycle_enforced() {
         return Vec::new();
     }
-    let plans = resolve_plans(data);
+    // A3: invalid container DNS fails loud on the fast path as well.
+    let plans = match resolve_plans(data) {
+        Ok(p) => p,
+        Err(e) => return vec![e],
+    };
     let (blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
     for reasons in blocked.values() {
         for r in reasons {

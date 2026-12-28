@@ -45,16 +45,24 @@ pub fn bridge_network_unit_bytes() -> Vec<u8> {
 /// declaration (host-side network files keep ignoring dns under dhcp;
 /// that behavior is unchanged). Values are re-validated as plain IP
 /// literals here so a quadlet `DNS=` line can never carry an injection.
-pub fn container_dns_servers(data: &Value) -> Vec<String> {
+///
+/// A3: an invalid value fails loud (never a silent partial drop — the
+/// old code skipped bad values, so a declaration with one bad server
+/// silently rendered without it while the operator believed it was
+/// effective). Schema validation is the first defense (the run fails
+/// there before any render); this is the second defense for every
+/// direct render/lifecycle caller that bypasses the schema gate.
+pub fn container_dns_servers(data: &Value) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     let Some(ifaces) = data
         .pointer("/system/network/interfaces")
         .and_then(Value::as_object)
     else {
-        return out;
+        return Ok(out);
     };
     let mut names: Vec<&String> = ifaces.keys().collect();
     names.sort();
+    let mut bad: Vec<String> = Vec::new();
     for name in names {
         let Some(cfg) = ifaces.get(name) else {
             continue;
@@ -63,8 +71,12 @@ pub fn container_dns_servers(data: &Value) -> Vec<String> {
             continue;
         };
         for server in list {
-            let Some(s) = server.as_str() else { continue };
+            let Some(s) = server.as_str() else {
+                bad.push(format!("{name}: non-string dns entry"));
+                continue;
+            };
             if parse_container_ip(s).is_none() {
+                bad.push(format!("{name}: {s:?}"));
                 continue;
             }
             if !out.iter().any(|x| x == s) {
@@ -72,7 +84,13 @@ pub fn container_dns_servers(data: &Value) -> Vec<String> {
             }
         }
     }
-    out
+    if !bad.is_empty() {
+        return Err(format!(
+            "system.network.interfaces dns: bad IP value(s) {} (refusing silent DNS drop: declaration and effective DNS must match)",
+            bad.join(", ")
+        ));
+    }
+    Ok(out)
 }
 
 /// True when the resolved contract attaches the app to the shared bridge.
@@ -332,7 +350,12 @@ pub fn resolve_entry_specs_report(
     // Site-declared container DNS (NAS-38 A案): bridge app instance ids
     // fold this in so a DNS-only declaration change still rotates the
     // unit/container/IP instead of colliding with the running old one.
-    let site_dns = container_dns_servers(data);
+    // A3: invalid DNS withholds every spec loudly (a partial instance
+    // set would skew the switch the same silent way a partial DNS did).
+    let site_dns = match container_dns_servers(data) {
+        Ok(dns) => dns,
+        Err(e) => return (Vec::new(), vec![e]),
+    };
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
@@ -882,4 +905,69 @@ pub fn plan_json(specs: &[EntrySpec]) -> String {
         })
         .collect();
     dxp4800_core::json_sorted_string(&Value::Object(map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn doc_with_dns(ifaces: Value) -> Value {
+        json!({
+            "system": {"network": {"interfaces": ifaces}},
+        })
+    }
+
+    #[test]
+    fn container_dns_derives_in_order_with_dedup() {
+        // Normal path is unchanged: interface-name order, declaration
+        // order within, duplicates removed, dhcp interfaces included.
+        let doc = doc_with_dns(json!({
+            "eth0": {"address": "203.0.113.12/24", "dns": ["172.17.10.41", "2001:db8::1"]},
+            "wlan0": {"dhcp": true, "dns": ["1.1.1.1", "172.17.10.41"]}
+        }));
+        assert_eq!(
+            container_dns_servers(&doc).expect("valid DNS must derive"),
+            vec!["172.17.10.41", "2001:db8::1", "1.1.1.1"]
+        );
+        // No interfaces: empty set (bridge gate demands DNS separately).
+        assert_eq!(
+            container_dns_servers(&json!({})).expect("absent interfaces must derive"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn container_dns_partial_invalid_fails_loud() {
+        // A3 negative: one bad server among good ones must fail loud
+        // (never a silent partial drop of the bad value).
+        let doc = doc_with_dns(json!({
+            "eth0": {"address": "203.0.113.12/24", "dns": ["172.17.10.41", "not-an-ip"]},
+            "wlan0": {"dhcp": true, "dns": ["1.1.1.1"]}
+        }));
+        let err = container_dns_servers(&doc)
+            .expect_err("partial invalid DNS must fail loud, not skip");
+        assert!(
+            err.contains("eth0") && err.contains("not-an-ip"),
+            "error must name the interface and value: {err}"
+        );
+        // All invalid is equally loud (not an empty set).
+        let all_bad = doc_with_dns(json!({
+            "eth0": {"address": "203.0.113.12/24", "dns": ["bogus"]}
+        }));
+        assert!(
+            container_dns_servers(&all_bad).is_err(),
+            "all-invalid DNS must fail loud, not derive empty"
+        );
+        // Non-string entries and leading-zero octets fail too (schema
+        // parity: Python ipaddress rejects both).
+        let non_string = doc_with_dns(json!({
+            "eth0": {"address": "203.0.113.12/24", "dns": [7]}
+        }));
+        assert!(container_dns_servers(&non_string).is_err());
+        let leading_zero = doc_with_dns(json!({
+            "eth0": {"address": "203.0.113.12/24", "dns": ["010.0.0.1"]}
+        }));
+        assert!(container_dns_servers(&leading_zero).is_err());
+    }
 }

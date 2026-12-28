@@ -155,16 +155,20 @@ pub fn dataset_mount_map(user_persist: &Path) -> Result<BTreeMap<String, String>
     Ok(out)
 }
 
-pub(crate) fn resolve_plans(data: &Value) -> Vec<AppPlan> {
+pub(crate) fn resolve_plans(data: &Value) -> Result<Vec<AppPlan>, String> {
     let store = ContractStore::default();
     let mut out = Vec::new();
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {
-        return out;
+        return Ok(out);
     };
     // NAS-38 A案: same DNS-folded instance material as the render and
     // entry paths (a mismatched unit name here would skew the candidate
     // check and the switch).
-    let site_dns = crate::entry::container_dns_servers(data);
+    // A3: invalid DNS fails loud (never silently planned without it):
+    // every lifecycle decision below keys off instance-derived names.
+    let site_dns = crate::entry::container_dns_servers(data).map_err(|e| {
+        format!("container DNS derivation failed ({e}); refusing lifecycle planning over unverified DNS")
+    })?;
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
@@ -214,7 +218,7 @@ pub(crate) fn resolve_plans(data: &Value) -> Vec<AppPlan> {
             drain,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Topological order (parents before dependents); cycles/missing deps are loud.
@@ -522,19 +526,23 @@ pub fn blocked_app_reasons(
     data: &Value,
     user_persist: &Path,
     state_dir: &Path,
-) -> BTreeMap<String, Vec<String>> {
-    let plans = resolve_plans(data);
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let plans = resolve_plans(data)?;
     let (blocked, _) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
-    blocked
+    Ok(blocked)
 }
 
 /// App names blocked by mount/host-path/held-dataset verification this
 /// run (used by generation preservation so a blocked app keeps its old
 /// artifacts and never contributes a new-generation entry IP).
-pub fn blocked_app_names(data: &Value, user_persist: &Path, state_dir: &Path) -> BTreeSet<String> {
-    blocked_app_reasons(data, user_persist, state_dir)
+pub fn blocked_app_names(
+    data: &Value,
+    user_persist: &Path,
+    state_dir: &Path,
+) -> Result<BTreeSet<String>, String> {
+    Ok(blocked_app_reasons(data, user_persist, state_dir)?
         .into_keys()
-        .collect()
+        .collect())
 }
 
 /// Converge-owned startup: enforce mount readback + ownership, then start
@@ -896,8 +904,31 @@ pub(crate) fn parse_dns_enabled_output(out: &str) -> Option<bool> {
 /// network) fails loud while the old network and the old serving are
 /// still intact. On any later failure the run degrades loudly and the
 /// stopped old units are started again (old generation serving is
-/// restored; the network is never left removed). The migration attempt
-/// and its outcome are recorded in the receipt.
+/// restored; the network is never left removed).
+///
+/// A4: every outcome — success AND failure — is recorded in the receipt
+/// under `bridge_dns_migration`. A failed attempt records `attempted`,
+/// `ok: false`, the stage reached and the failure reason, so the next
+/// same-type incident can be told apart from "no migration attempted".
+/// The success shape is unchanged.
+fn record_bridge_migration_attempt(
+    receipt: &mut serde_json::Map<String, Value>,
+    stage: &str,
+    stopped_units: &[String],
+    error: &str,
+) {
+    receipt.insert(
+        "bridge_dns_migration".to_string(),
+        serde_json::json!({
+            "attempted": true,
+            "ok": false,
+            "stage": stage,
+            "error": error,
+            "stopped_units": stopped_units,
+        }),
+    );
+}
+
 pub(crate) fn migrate_bridge_network_for_dns(
     podman: &str,
     systemctl: &str,
@@ -911,21 +942,25 @@ pub(crate) fn migrate_bridge_network_for_dns(
     // serving or the live network. Without the new definition on disk
     // there is nothing safe to recreate from.
     let Some(src) = new_network else {
-        return Err(
-            "bridge network migration: new generation carries no dxp4800-net.network definition; refusing to recreate the network over an unverified unit (old generation serving kept)"
-                .to_string(),
-        );
+        let error = "bridge network migration: new generation carries no dxp4800-net.network definition; refusing to recreate the network over an unverified unit (old generation serving kept)";
+        record_bridge_migration_attempt(receipt, "no-definition", &[], error);
+        return Err(error.to_string());
     };
-    refresh_network_unit_definition(systemctl, src, containers_dir)?;
+    if let Err(e) = refresh_network_unit_definition(systemctl, src, containers_dir) {
+        record_bridge_migration_attempt(receipt, "freshness-gate", &[], &e);
+        return Err(e);
+    }
     let mut stopped: Vec<String> = Vec::new();
     for unit in old_bridge_units {
         if let Err(e) = state::run_systemctl_ok(systemctl, &["stop", unit]) {
             for started in &stopped {
                 let _ = state::run_systemctl_ok(systemctl, &["start", started]);
             }
-            return Err(format!(
+            let error = format!(
                 "bridge network migration: cannot stop old {unit} ({e}); migration aborted, stopped units restarted"
-            ));
+            );
+            record_bridge_migration_attempt(receipt, "stop-old", &stopped, &error);
+            return Err(error);
         }
         stopped.push(unit.clone());
     }
@@ -944,46 +979,63 @@ pub(crate) fn migrate_bridge_network_for_dns(
         .args(["network", "rm", "dxp4800-net"])
         .output()
         .map_err(|e| {
-            fail_restore(format!(
+            let reason = fail_restore(format!(
                 "bridge network migration: cannot remove dxp4800-net ({e})"
-            ))
+            ));
+            record_bridge_migration_attempt(receipt, "remove-network", &stopped, &reason);
+            reason
         })?;
     if !rm.status.success() {
-        return Err(fail_restore(format!(
+        let reason = fail_restore(format!(
             "bridge network migration: podman network rm dxp4800-net failed ({}); refusing to start bridge apps on the legacy dns_enabled network",
             String::from_utf8_lossy(&rm.stderr)
                 .trim()
                 .chars()
                 .take(200)
                 .collect::<String>()
-        )));
+        ));
+        record_bridge_migration_attempt(receipt, "remove-network", &stopped, &reason);
+        return Err(reason);
     }
     let recreate = std::process::Command::new(systemctl)
         .args(["restart", "dxp4800-net-network.service"])
         .output()
         .map_err(|e| {
-            fail_restore(format!(
+            let reason = fail_restore(format!(
                 "bridge network migration: cannot recreate dxp4800-net ({e})"
-            ))
+            ));
+            record_bridge_migration_attempt(receipt, "recreate-network", &stopped, &reason);
+            reason
         })?;
     if !recreate.status.success() {
-        return Err(fail_restore(format!(
+        let reason = fail_restore(format!(
             "bridge network migration: dxp4800-net-network.service restart failed ({}); refusing to start bridge apps without a network",
             String::from_utf8_lossy(&recreate.stderr)
                 .trim()
                 .chars()
                 .take(200)
                 .collect::<String>()
-        )));
+        ));
+        record_bridge_migration_attempt(receipt, "recreate-network", &stopped, &reason);
+        return Err(reason);
     }
     // Post-recreate verification is always strict: a stubbed answer
     // here would mask a failed migration.
-    match read_bridge_dns_enabled(podman, false)? {
-        Some(false) => {}
-        other => {
-            return Err(fail_restore(format!(
+    match read_bridge_dns_enabled(podman, false) {
+        Ok(Some(false)) => {}
+        Ok(other) => {
+            let reason = fail_restore(format!(
                 "bridge network migration: recreated dxp4800-net reads back DNSEnabled={other:?}, want false; refusing to start bridge apps on an unverified network"
-            )));
+            ));
+            record_bridge_migration_attempt(receipt, "verify-readback", &stopped, &reason);
+            return Err(reason);
+        }
+        Err(e) => {
+            let reason = fail_restore(format!(
+                "bridge network migration: cannot verify recreated dxp4800-net ({e}); refusing to start bridge apps on an unverified network"
+            ));
+            record_bridge_migration_attempt(receipt, "verify-readback", &stopped, &reason);
+            return Err(reason);
         }
     }
     receipt.insert(
@@ -1231,6 +1283,11 @@ mod tests {
         let mig = receipt
             .get("bridge_dns_migration")
             .expect("migration must be recorded in the receipt");
+        // A4: the success shape is unchanged (no attempted/ok/stage keys).
+        assert!(
+            mig.get("attempted").is_none() && mig.get("ok").is_none() && mig.get("stage").is_none(),
+            "success shape must stay unchanged: {mig}"
+        );
         assert_eq!(
             mig.pointer("/from_dns_enabled"),
             Some(&serde_json::Value::Bool(true))
@@ -1307,7 +1364,22 @@ mod tests {
             err.contains("podman network rm") && err.contains("serving restored"),
             "{err}"
         );
-        assert!(!receipt.contains_key("bridge_dns_migration"));
+        // A4: the failed attempt is recorded with its stage and reason
+        // (told apart from "no migration attempted").
+        let mig = receipt
+            .get("bridge_dns_migration")
+            .expect("failed rm attempt must be recorded in the receipt");
+        assert_eq!(mig.pointer("/ok"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            mig.pointer("/stage"),
+            Some(&serde_json::Value::String("remove-network".to_string()))
+        );
+        assert!(
+            mig.pointer("/error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("podman network rm")),
+            "attempt record must carry the failure reason: {mig}"
+        );
         let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
         assert!(
             sys_calls.contains("stop dxp4800-app-dnsapp-aaaa1111.service"),
@@ -1347,6 +1419,22 @@ mod tests {
         )
         .expect_err("failed stop must abort migration");
         assert!(err.contains("cannot stop old"), "{err}");
+        // A4: the failed stop is recorded with its stage and reason.
+        let mig2 = receipt2
+            .get("bridge_dns_migration")
+            .expect("failed stop attempt must be recorded in the receipt");
+        assert_eq!(mig2.pointer("/ok"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            mig2.pointer("/stage"),
+            Some(&serde_json::Value::String("stop-old".to_string()))
+        );
+        assert!(
+            mig2
+                .pointer("/error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("cannot stop old")),
+            "attempt record must carry the failure reason: {mig2}"
+        );
         assert!(
             !std::fs::read_to_string(&pod_log)
                 .unwrap_or_default()
@@ -1411,7 +1499,22 @@ mod tests {
             err.contains("lacks --disable-dns"),
             "stale ExecStart must be named: {err}"
         );
-        assert!(!receipt.contains_key("bridge_dns_migration"));
+        // A4: the PR #62 freshness-gate refusal is a recorded attempt,
+        // not an absent key.
+        let mig = receipt
+            .get("bridge_dns_migration")
+            .expect("freshness-gate refusal must be recorded in the receipt");
+        assert_eq!(mig.pointer("/ok"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            mig.pointer("/stage"),
+            Some(&serde_json::Value::String("freshness-gate".to_string()))
+        );
+        assert!(
+            mig.pointer("/error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("lacks --disable-dns")),
+            "attempt record must carry the failure reason: {mig}"
+        );
         let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
         assert!(
             !sys_calls.contains("stop dxp4800-app-dnsapp-aaaa1111.service"),

@@ -152,7 +152,11 @@ fn gen_apps_impl(
     // NAS-38 A案: container DNS comes from the site declaration only
     // (system.network.interfaces.*.dns, all interfaces incl. dhcp ones
     // that declare dns). No new site key.
-    let site_dns = crate::entry::container_dns_servers(data);
+    // A3: invalid DNS fails the render loud (never a silent partial
+    // drop): the `?` refuses the whole generation, old serving kept.
+    let site_dns = crate::entry::container_dns_servers(data).map_err(|e| {
+        format!("container DNS derivation failed ({e}); refusing render over unverified DNS")
+    })?;
     for app in &apps {
         if app.get("enabled") == Some(&Value::Bool(true))
             && let Some(name) = app.get("name").and_then(Value::as_str)
