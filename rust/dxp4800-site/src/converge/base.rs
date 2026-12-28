@@ -110,6 +110,7 @@ pub fn write_generation(
     paths: &Paths,
     files: &crate::generate::GenFiles,
     meta: &Map<String, Value>,
+    repairs: &mut Vec<String>,
 ) -> Result<PathBuf, String> {
     let fingerprint = meta
         .get("fingerprint")
@@ -259,9 +260,48 @@ pub fn write_generation(
                 // wrong-owned (or vanished) secrets. Repair the owner/mode
                 // in place; anything unrepairable fails loud, and the
                 // throwaway staging tree is removed on every loud path.
+                //
+                // Alpha.16.8: a vanished secrets file is re-staged from
+                // this run's freshly rendered bytes (decrypted from the
+                // sops envelope just now; the equal fingerprint proves
+                // they are the addressed content) instead of refusing the
+                // swap forever — a degraded first converge must not wedge
+                // every later converge. Only a secret missing from the
+                // fresh render as well (envelope itself unavailable) still
+                // fails loud, with the old generation untouched.
                 for (rel, uid) in crate::generate::secret_ownership_plan(files) {
                     let dest = final_dir.join(&rel);
                     if !dest.is_file() {
+                        if let Some((content, mode)) = files.get(&rel) {
+                            if let Some(dir) = dest.parent() {
+                                std::fs::create_dir_all(dir).map_err(|e| {
+                                    let _ = std::fs::remove_dir_all(&staging);
+                                    format!("generation reuse {gen_name}: cannot re-stage missing secrets file {rel} ({e})")
+                                })?;
+                            }
+                            std::fs::write(&dest, content).map_err(|e| {
+                                let _ = std::fs::remove_dir_all(&staging);
+                                format!("generation reuse {gen_name}: cannot re-stage missing secrets file {rel} ({e})")
+                            })?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                let _ = std::fs::set_permissions(
+                                    &dest,
+                                    std::fs::Permissions::from_mode(*mode),
+                                );
+                            }
+                            ensure_secret_ownership(&dest, uid).map_err(|e| {
+                                let _ = std::fs::remove_dir_all(&staging);
+                                format!("generation reuse {gen_name}: {e}")
+                            })?;
+                            let msg = format!(
+                                "generation reuse {gen_name}: re-staged missing secrets file {rel} from the fresh render (sops envelope)"
+                            );
+                            eprintln!("dxp4800-converge: {msg}");
+                            repairs.push(msg);
+                            continue;
+                        }
                         let _ = std::fs::remove_dir_all(&staging);
                         return Err(format!(
                             "generation reuse {gen_name}: expected secrets file {rel} missing (refusing success over a corrupt generation)"
@@ -900,7 +940,7 @@ fn adopt_healed_render(
             Value::Array(changed.iter().cloned().map(Value::String).collect()),
         );
     }
-    match write_generation(paths, files, meta) {
+    match write_generation(paths, files, meta, &mut Vec::new()) {
         Ok(d) => {
             *gen_dir = d;
         }
@@ -1087,7 +1127,8 @@ pub(super) fn phase_zero(
     let gen_dir_opt: Option<PathBuf> = if forward_base_only {
         None
     } else {
-        Some(match write_generation(paths, files, &meta) {
+        let mut swap_repairs: Vec<String> = Vec::new();
+        let swapped = match write_generation(paths, files, &meta, &mut swap_repairs) {
             Ok(d) => d,
             Err(e) => {
                 fail!(
@@ -1095,7 +1136,11 @@ pub(super) fn phase_zero(
                     "dxp4800 converge failed (generation)"
                 );
             }
-        })
+        };
+        for r in swap_repairs {
+            note(receipt, &r);
+        }
+        Some(swapped)
     };
     let candidate_root_for_fail = gen_dir_opt
         .as_deref()
@@ -1405,7 +1450,7 @@ pub(super) fn phase_zero(
             .unwrap_or_default();
         mps.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         pending.insert("mountpoints".to_string(), Value::Array(mps));
-        write_state(paths, PENDING_BASE_FILE, &Value::Object(pending));
+        write_state(paths, PENDING_BASE_FILE, &Value::Object(pending.clone()));
         if pin_sha256.is_none() {
             match write_back_base_pin(config, want_release, &tarball_hex) {
                 Err(e) => {
@@ -1425,6 +1470,24 @@ pub(super) fn phase_zero(
                                 "declaration_sha".to_string(),
                                 Value::String(effective_sha.clone()),
                             );
+                            // Alpha.16.8: the pin write-back mutates the
+                            // declaration AFTER the pending record captured
+                            // its sha. Every future converge hashes the
+                            // post-write-back bytes, so without refreshing
+                            // the record the counted-boot rejection
+                            // (release + declaration_sha comparison) would
+                            // never match and the fallen-back release
+                            // would be re-deployed on every converge
+                            // (alpha.16.7 field churn: the record kept the
+                            // pre-pin sha while the declaration carried
+                            // the new pin). The pending record must
+                            // describe the declaration the next boot will
+                            // actually see.
+                            pending.insert(
+                                "declaration_sha".to_string(),
+                                Value::String(effective_sha.clone()),
+                            );
+                            write_state(paths, PENDING_BASE_FILE, &Value::Object(pending.clone()));
                         }
                         Err(e) => {
                             let _ = std::fs::remove_dir_all(&workdir);
@@ -2575,6 +2638,7 @@ pub(super) fn phase_three(
             &paths.system_persist,
             data,
             &paths.user_persist,
+            &paths.run_dir,
             changed,
             want_enabled,
             receipt,
@@ -2888,4 +2952,181 @@ pub(super) fn heal_slot_flag(mp: &Path, slot: &str) -> bool {
         ])
         .output();
     matches!(get, Ok(g) if g.status.success() && String::from_utf8_lossy(&g.stdout).trim() == "ro=true")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_paths(root: &std::path::Path) -> Paths {
+        for d in ["system", "state", "run", "user"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        Paths {
+            user_persist: root.join("user"),
+            system_persist: root.join("system"),
+            state_dir: root.join("state"),
+            run_dir: root.join("run"),
+            version_file: root.join("dxp4800-version"),
+            update_sh: String::new(),
+            podman: String::new(),
+            systemctl: String::new(),
+            timedatectl: String::new(),
+            early_config: String::new(),
+            release_base: String::new(),
+            running_override: None,
+            notify_override: None,
+            no_reboot: true,
+            notify_send: String::new(),
+        }
+    }
+
+    fn euid() -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = std::env::temp_dir().join(format!("dxp4800-euid-probe-{}", std::process::id()));
+        std::fs::write(&probe, b"x").unwrap();
+        let uid = std::fs::metadata(&probe).map(|m| m.uid()).unwrap_or(0);
+        let _ = std::fs::remove_file(&probe);
+        uid
+    }
+
+    fn files_with_secret(uid: u32, secret_body: &[u8]) -> crate::generate::GenFiles {
+        let mut files: crate::generate::GenFiles = BTreeMap::new();
+        files.insert("secrets/svc.env".to_string(), (secret_body.to_vec(), 0o600));
+        files.insert(
+            "quadlets/dxp4800-net.network".to_string(),
+            (b"[Network]\nDisableDNS=true\n".to_vec(), 0o644),
+        );
+        files.insert(
+            crate::generate::SECRET_OWNERS_FILE.to_string(),
+            (
+                format!("{{\"secrets/svc.env\": {uid}}}").into_bytes(),
+                0o644,
+            ),
+        );
+        files
+    }
+
+    fn meta_for(files: &crate::generate::GenFiles) -> serde_json::Map<String, Value> {
+        let mut meta = serde_json::Map::new();
+        meta.insert("yaml_sha".to_string(), Value::String("a".repeat(64)));
+        meta.insert(
+            "fingerprint".to_string(),
+            Value::String(crate::generate::generation_fingerprint(files)),
+        );
+        meta
+    }
+
+    #[test]
+    fn generation_reuse_repairs_vanished_secret_from_fresh_render() {
+        // Alpha.16.8 指摘2: a generation that lost a secrets file after a
+        // degraded converge self-recovers — the fresh render (sops
+        // envelope decrypted this run; the equal fingerprint proves the
+        // bytes are the addressed content) re-stages it instead of
+        // refusing the swap forever. Fails on the pre-fix code with
+        // "expected secrets file ... missing".
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-gen-repair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = test_paths(&root);
+        let uid = euid();
+        let files = files_with_secret(uid, b"REPAIR_KEY=repaired-1\n");
+        let meta = meta_for(&files);
+        let mut repairs = Vec::new();
+        let gendir = write_generation(&paths, &files, &meta, &mut repairs)
+            .expect("first write must succeed");
+        assert!(repairs.is_empty());
+        assert!(gendir.join("secrets/svc.env").is_file());
+        // The field state: the file vanished after the degraded converge.
+        std::fs::remove_file(gendir.join("secrets/svc.env")).unwrap();
+        let mut repairs2 = Vec::new();
+        let gendir2 = write_generation(&paths, &files, &meta, &mut repairs2)
+            .expect("reuse must self-recover by re-staging the secret");
+        assert_eq!(gendir2, gendir);
+        assert_eq!(
+            std::fs::read(gendir.join("secrets/svc.env")).unwrap(),
+            b"REPAIR_KEY=repaired-1\n"
+        );
+        assert!(
+            repairs2.iter().any(|r| r.contains("re-staged")),
+            "repair must be reported: {repairs2:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let m = std::fs::metadata(gendir.join("secrets/svc.env")).unwrap();
+            assert_eq!(m.uid(), uid, "re-staged secret keeps the service uid");
+            assert_eq!(m.mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generation_reuse_missing_envelope_secret_still_fails_loud() {
+        // Alpha.16.8 指摘2 negative: a secret the fresh render does not
+        // carry either (envelope itself unavailable; owners/file skew)
+        // still fails loud, and the old generation dir is untouched.
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-gen-noenv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = test_paths(&root);
+        let uid = euid();
+        // Files whose owners list a secret the render did not stage.
+        let mut files: crate::generate::GenFiles = BTreeMap::new();
+        files.insert(
+            crate::generate::SECRET_OWNERS_FILE.to_string(),
+            (
+                format!("{{\"secrets/gone.env\": {uid}}}").into_bytes(),
+                0o644,
+            ),
+        );
+        let meta = meta_for(&files);
+        // Pre-create the addressed generation dir WITHOUT the secret.
+        let fp = crate::generate::generation_fingerprint(&files);
+        let gen_name = format!("gen-{}-{}", &"a".repeat(64)[..12], &fp[..12]);
+        let gen_dir = paths.system_persist.join(&gen_name);
+        std::fs::create_dir_all(gen_dir.join("secrets")).unwrap();
+        std::fs::write(
+            gen_dir.join("generation.json"),
+            dxp4800_core::json_sorted_string(&Value::Object(meta.clone())),
+        )
+        .unwrap();
+        let before: Vec<String> = std::fs::read_dir(&gen_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut repairs = Vec::new();
+        let err = write_generation(&paths, &files, &meta, &mut repairs)
+            .expect_err("missing-from-render secret must fail loud");
+        assert!(
+            err.contains("expected secrets file secrets/gone.env missing"),
+            "{err}"
+        );
+        assert!(repairs.is_empty());
+        assert!(
+            !gen_dir.join("secrets/gone.env").is_file(),
+            "failed swap must not fabricate the secret"
+        );
+        let after: Vec<String> = std::fs::read_dir(&gen_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(before, after, "old generation must be untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

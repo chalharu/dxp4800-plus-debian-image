@@ -4375,6 +4375,237 @@ fn pending_other_boot_is_rejected() {
 }
 
 #[test]
+fn pin_writeback_pending_sha_prevents_fallback_redeploy() {
+    // Alpha.16.8 指摘3: the pin write-back mutates the declaration
+    // AFTER the pending record captured its sha. The pending record
+    // must carry the post-write-back sha, or the counted-boot rejection
+    // (release + declaration_sha) never matches a post-fallback
+    // converge and the fallen-back release is re-deployed on every
+    // converge (alpha.16.7 field churn: slot-b re-deployed, versitygw
+    // probe churn on the old generation). Pre-fix, the first assertion
+    // below fails (pending keeps the pre-pin sha).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    assert!(doc["base_image"].get("sha256").is_none());
+    let config = fx.write_config(&doc);
+    // Run 1: deploy stages the slot and the write-back pins the
+    // declaration in place.
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto"),
+        "first converge must deploy the new release: {}",
+        fx.calls()
+    );
+    let pinned_raw = std::fs::read(&config).unwrap();
+    let pinned_sha = dxp4800_core::sha256_hex_bytes(&pinned_raw);
+    assert!(
+        String::from_utf8_lossy(&pinned_raw).contains("sha256:"),
+        "write-back must pin base_image.sha256 into the declaration"
+    );
+    let pending: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.state.join("pending-base.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending["release"], json!("v0.1.0-alpha.99"));
+    assert_eq!(
+        pending["declaration_sha"].as_str().unwrap_or(""),
+        pinned_sha,
+        "pending must describe the post-write-back declaration the next boot will see"
+    );
+    // Fake the counted-boot fallback: the staged slot never blessed, the
+    // host is back on the old release under a new boot id.
+    let mut pending_mut = pending.clone();
+    pending_mut["boot_id"] = json!("00000000-0000-0000-0000-000000000000");
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        serde_json::to_string(&pending_mut).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    // Run 2: the trial is recorded as rejected, and the identical
+    // declaration must not redeploy in the same run.
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("did not bless") || combined2.contains("rejected"),
+        "fallback must be recorded as rejected: {combined2}"
+    );
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "a just-rejected trial must not redeploy in the same run: {}",
+        fx.calls()
+    );
+    let _ = code2;
+    // Run 3: the same (pinned) declaration after the fallback must hold
+    // the rejection — no slot-b re-deploy, no app churn.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config, &[], &env);
+    let combined3 = format!("{stdout3}{stderr3}");
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "fallback + unchanged declaration must never re-deploy the rejected release: {}",
+        fx.calls()
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec.get("base_action").and_then(Value::as_str),
+        Some("none"),
+        "rejected release stays undeployed: {rec}"
+    );
+    assert!(
+        combined3.contains("rejected") || combined3.contains("quarantined"),
+        "the hold must stay loud: {combined3}"
+    );
+    let _ = code3;
+}
+
+#[test]
+fn newcomer_probe_failure_keeps_healthy_switches_without_churn() {
+    // Alpha.16.8 指摘3: a new app's probe failure must not roll back
+    // healthy apps (alpha.16.7 field: a versitygw probe failure rolled
+    // back ldap/heimdal every converge). Run 1 serves keepapp. Run 2
+    // switches keepapp to a new instance (green) and adds newapp whose
+    // direct probe fails: the run degrades LOUD, keepapp's new unit keeps
+    // running, its old unit is never restarted (no churn), and the
+    // newcomer is closed. Run 3 retries the same declaration: the closed
+    // newcomer fails soft again with no churn. Pre-fix, runs 2 and 3
+    // stop the healthy new unit and restart the old one.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let keep_dir = write_test_service_contract(&fx.tmp, "keepapp", "single-writer");
+    let new_dir = write_test_service_contract(&fx.tmp, "newapp", "single-writer");
+    // Distinct entry targets: the entry commit is real in this cell.
+    let new_yaml = Path::new(&new_dir).join("dxp4800-newapp.app.yaml");
+    let body = std::fs::read_to_string(&new_yaml).unwrap();
+    std::fs::write(
+        &new_yaml,
+        body.replace("10.89.0.99", "10.89.0.98")
+            .replace("ip_octet: 99", "ip_octet: 98")
+            .replace("port: 1234", "port: 1235"),
+    )
+    .unwrap();
+    let all = fx.tmp.join("contracts-churn");
+    collect_contract_files(&fx, &[keep_dir.clone(), new_dir.clone()], &all);
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"keepapp","image":format!("ghcr.io/chalharu/dxp4800-keepapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let env = switch_env(&fx, all.to_string_lossy().into_owned());
+    let sc_state = fx.tmp.join("churn-unit-state");
+    std::fs::create_dir_all(&sc_state).unwrap();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == start ]]; then touch \"{st}/$2\"; fi\nif [[ \"$1\" == stop ]]; then rm -f \"{st}/$2\"; exit 0; fi\nif [[ \"$1\" == restart ]]; then touch \"{st}/$2\"; exit 0; fi\nif [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; case \"$_u\" in dxp4800-app-*) ;; *) exit 0;; esac; if [[ -f \"{st}/$_u\" ]]; then exit 0; fi; echo inactive; exit 3; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy(),
+            st = sc_state.display(),
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == network && \"$2\" == exists ]]; then exit 0; fi\nif [[ \"$1\" == exec && \"$2\" == dxp4800-app-newapp-* ]]; then echo newcomer-unreachable >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy(),
+        ),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let first = std::fs::read_link(fx.system.join("current")).unwrap();
+    let q1 = gen_quadlet(&fx, first.to_str().unwrap(), "keepapp");
+    let keep_old_unit = format!("{}.service", q1.file_stem().unwrap().to_str().unwrap());
+    let keep_old_ip = unit_ip(&q1);
+    // Run 2: keepapp moves to a new instance (green), newapp joins and
+    // fails its direct probe.
+    let keep_b = pick_noncolliding_digest(
+        &Path::new(&keep_dir).join("dxp4800-keepapp.app.yaml"),
+        "keepapp",
+        &format!("ghcr.io/chalharu/dxp4800-keepapp@sha256:{DIGEST_A}"),
+        &keep_old_ip,
+        &dxp4800_site::entry::container_dns_servers(&doc),
+    );
+    doc["apps"] = json!([
+        {"name":"keepapp","image":format!("ghcr.io/chalharu/dxp4800-keepapp@sha256:{keep_b}"),"enabled":true},
+        {"name":"newapp","image":format!("ghcr.io/chalharu/dxp4800-newapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config2 = fx.write_config(&doc);
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert_ne!(
+        code2, 0,
+        "newcomer probe failure must degrade loud: {combined2}"
+    );
+    assert!(
+        combined2.contains("newapp") && combined2.contains("direct probe"),
+        "refusal must name the newcomer probe: {combined2}"
+    );
+    let second = std::fs::read_link(fx.system.join("current")).unwrap();
+    let q2 = gen_quadlet(&fx, second.to_str().unwrap(), "keepapp");
+    let keep_new_unit = format!("{}.service", q2.file_stem().unwrap().to_str().unwrap());
+    assert_ne!(
+        keep_old_unit, keep_new_unit,
+        "keepapp must switch instances"
+    );
+    let calls2 = fx.calls();
+    assert!(
+        calls2.contains(&format!("stop {keep_old_unit}")),
+        "healthy switch stops its old unit once: {calls2}"
+    );
+    assert!(
+        !calls2.contains(&format!("start {keep_old_unit}")),
+        "no rollback restart of the healthy old unit (churn): {calls2}"
+    );
+    assert!(
+        !calls2.contains(&format!("stop {keep_new_unit}")),
+        "healthy new unit must keep running (no rollback stop): {calls2}"
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec2.get("notes")
+            .and_then(|n| n.as_array())
+            .is_some_and(|ns| ns
+                .iter()
+                .any(|n| n.as_str().is_some_and(|s| s.contains("newcomer-only")))),
+        "receipt must record the no-churn degrade: {rec2}"
+    );
+    let plan2: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&second).join("entry/plan.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        plan2.get("newapp").is_none(),
+        "failed newcomer must be closed out of the committed plan: {plan2}"
+    );
+    assert!(plan2.get("keepapp").is_some(), "{plan2}");
+    // Run 3: same declaration, same failing probe — the closed newcomer
+    // fails soft again; the healthy serving app is never touched.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config2, &[], &env);
+    let combined3 = format!("{stdout3}{stderr3}");
+    assert_ne!(code3, 0, "retry must stay degraded-loud: {combined3}");
+    let calls3 = fx.calls();
+    assert!(
+        !calls3.contains(&format!("stop {keep_new_unit}"))
+            && !calls3.contains(&format!("start {keep_old_unit}")),
+        "retry must not churn the healthy serving app: {calls3}"
+    );
+    assert!(
+        !calls3.contains("start dxp4800-app-newapp-")
+            || (calls3.contains("podman exec dxp4800-app-newapp-")
+                && calls3.contains("stop dxp4800-app-newapp-")),
+        "retry either skips or soft-fails the newcomer (start, failed probe, cleanup), never green: {calls3}"
+    );
+    drop(env);
+}
+
+#[test]
 fn pending_superseded_when_declaration_walks_away() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
@@ -16556,6 +16787,7 @@ fn skewed_candidate_fails_loud_without_stopping_old_generation() {
         &system_persist,
         &data,
         &user_persist,
+        &fx.run,
         &[],
         &["skewapp".to_string()],
         &mut receipt,
@@ -17252,10 +17484,16 @@ fn nas38_dns_order_change_rotates_bridge_instances() {
 
 #[test]
 fn nas38_dns_migration_moves_serving_generation_unmanned() {
-    // 指摘4 移行セル: a legacy dns_enabled bridge with a running old
-    // generation migrates unmanned — old bridge units stop, the network
-    // is recreated through the quadlet unit, DNSEnabled=false reads
-    // back, the receipt records it, and the new generation starts.
+    // 指摘4 移行セル (alpha.16.8: stale-unit freshness proof): a legacy
+    // dns_enabled bridge with a running old generation and a STALE loaded
+    // unit (pre-DisableDNS .network, the alpha.16.7 field state) migrates
+    // unmanned — the new .network is placed, the manager reloaded, the
+    // fresh ExecStart (--disable-dns) read back BEFORE any stop/removal,
+    // then old bridge units stop, the network is recreated through the
+    // quadlet unit, DNSEnabled=false reads back, the receipt records it,
+    // and the new generation starts. DNSEnabled follows the LOADED unit
+    // in this harness, never the `rm` alone, so the pre-fix code (no
+    // reload/proof) fails this cell.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let cdir = write_test_service_contract(&fx.tmp, "migapp", "none");
@@ -17277,19 +17515,34 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
     let pod_log = fx.tmp.join("pod-mig.log");
     let flag = fx.tmp.join("mig-dns-flag");
     std::fs::write(&flag, "true").unwrap();
+    // Stale loaded unit: the on-disk link is the pre-DisableDNS
+    // definition (alpha.16.7 field state). Freshness arms only after the
+    // migration places the new definition and reloads the manager.
+    let containers_dir = fx.run.join("containers/systemd");
+    std::fs::create_dir_all(&containers_dir).unwrap();
+    let live_net = containers_dir.join("dxp4800-net.network");
+    std::fs::write(
+        &live_net,
+        "[Network]\nDriver=bridge\nNetworkName=dxp4800-net\n",
+    )
+    .unwrap();
+    let reload_flag = fx.tmp.join("mig-reloaded");
     let sys_stub = fx.bin.join("systemctl-mig");
     let pod_stub = fx.bin.join("podman-mig");
     write_stub(
         &sys_stub,
         &format!(
-            "echo \"systemctl $*\" >> \"{log}\"\nexit 0\n",
-            log = sys_log.to_string_lossy()
+            "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == daemon-reload ]]; then touch \"{rel}\"; exit 0; fi\nif [[ \"$1\" == show ]]; then if [[ -f \"{rel}\" && \"$(cat \"{live}\")\" == *DisableDNS=true* ]]; then echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=--disable-dns argv[]=dxp4800-net }}\"; else echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=dxp4800-net }}\"; fi; exit 0; fi\nif [[ \"$2\" == dxp4800-net-network.service ]]; then if [[ -f \"{rel}\" && \"$(cat \"{live}\")\" == *DisableDNS=true* ]]; then echo false > \"{flag}\"; else echo true > \"{flag}\"; fi; fi\nexit 0\n",
+            log = sys_log.to_string_lossy(),
+            rel = reload_flag.display(),
+            live = live_net.display(),
+            flag = flag.display(),
         ),
     );
     write_stub(
         &pod_stub,
         &format!(
-            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then cat \"{flag}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then echo \"false\" > \"{flag}\"; exit 0; fi\nexit 0\n",
+            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == exists ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then cat \"{flag}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then exit 0; fi\nexit 0\n",
             log = pod_log.to_string_lossy(),
             flag = flag.display()
         ),
@@ -17303,7 +17556,7 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
     )
     .unwrap();
     // New generation carrying the candidate quadlet for the
-    // DNS-folded instance.
+    // DNS-folded instance plus the current DisableDNS definition.
     let store = dxp4800_site::app_contract::ContractStore::local(&cdir);
     let image = format!("ghcr.io/chalharu/dxp4800-migapp@sha256:{DIGEST_A}");
     let app = json!({"name": "migapp", "image": image, "enabled": true});
@@ -17317,6 +17570,11 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
     std::fs::write(
         new_gen.join(format!("quadlets/dxp4800-app-migapp-{inst}.container")),
         format!("ContainerName=dxp4800-app-migapp-{inst}\nNetwork=dxp4800-net:ip=10.89.9.8\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        new_gen.join("quadlets/dxp4800-net.network"),
+        dxp4800_site::entry::bridge_network_unit_bytes(),
     )
     .unwrap();
     std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
@@ -17340,6 +17598,7 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
         &system_persist,
         &data,
         &user_persist,
+        &fx.run,
         &[],
         &["migapp".to_string()],
         &mut receipt,
@@ -17377,6 +17636,22 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
     let pod_calls = std::fs::read_to_string(&pod_log).unwrap();
     assert!(pod_calls.contains("network rm dxp4800-net"), "{pod_calls}");
     let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+    // Freshness proof runs before any stop/removal.
+    for marker in [
+        "daemon-reload",
+        "show -p ExecStart -- dxp4800-net-network.service",
+    ] {
+        assert!(sys_calls.contains(marker), "{sys_calls}");
+    }
+    let reload_pos = sys_calls.find("daemon-reload").unwrap();
+    let stop_pos = sys_calls
+        .find("stop dxp4800-app-migapp-aaaa1111.service")
+        .expect("old bridge units must stop after the freshness proof");
+    let rm_pos = pod_calls.find("network rm dxp4800-net").unwrap();
+    assert!(
+        reload_pos < stop_pos,
+        "reload must precede the old-unit stop: {sys_calls}"
+    );
     assert!(
         sys_calls.contains("stop dxp4800-app-migapp-aaaa1111.service"),
         "{sys_calls}"
@@ -17386,6 +17661,14 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
         "{sys_calls}"
     );
     assert!(
+        stop_pos
+            < sys_calls
+                .find("restart dxp4800-net-network.service")
+                .unwrap(),
+        "old units stop before the recreate: {sys_calls}"
+    );
+    let _ = rm_pos;
+    assert!(
         sys_calls.contains(&format!("start dxp4800-app-migapp-{inst}.service")),
         "new generation must start after migration: {sys_calls}"
     );
@@ -17393,6 +17676,167 @@ fn nas38_dns_migration_moves_serving_generation_unmanned() {
         !sys_calls.contains("start dxp4800-app-migapp-aaaa1111.service"),
         "{sys_calls}"
     );
+    assert!(
+        mig.get("unit_freshness").and_then(|v| v.as_str()).is_some(),
+        "receipt must record the freshness proof: {mig}"
+    );
+    assert!(
+        std::fs::read_to_string(&live_net)
+            .unwrap()
+            .contains("DisableDNS=true"),
+        "the new definition must be live after migration"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&flag).unwrap().trim(),
+        "false",
+        "DNSEnabled must read back false after a fresh recreate"
+    );
+}
+
+#[test]
+fn nas38_dns_migration_stale_loaded_unit_blocks_bridge_apps_loud() {
+    // 指摘1 負テスト: the loaded generated service stays stale
+    // (pre-DisableDNS unit, reload not picked up) — the migration must
+    // fail loud BEFORE any old-unit stop or network removal, so bridge
+    // apps block with the old network and the old serving intact.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = write_test_service_contract(&fx.tmp, "stalemigapp", "none");
+    let saved_contract = std::env::var("DXP4800_CONTRACT_DIR").ok();
+    let saved_nft = std::env::var("DXP4800_NFT_BIN").ok();
+    let saved_conntrack = std::env::var("DXP4800_CONNTRACK_FILE").ok();
+    let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", &cdir) };
+    unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
+    let nft_stub = fx.tmp.join("nft-stalemig");
+    let nft_applied = fx.tmp.join("nft-stalemig-applied");
+    std::fs::write(&nft_applied, "").unwrap();
+    write_nft_tracking_stub(&nft_stub, &fx.tmp.join("nft-stalemig-calls"), &nft_applied);
+    unsafe { std::env::set_var("DXP4800_NFT_BIN", &nft_stub) };
+    let conntrack = fx.tmp.join("conntrack-stalemig");
+    std::fs::write(&conntrack, "").unwrap();
+    unsafe { std::env::set_var("DXP4800_CONNTRACK_FILE", &conntrack) };
+    let sys_log = fx.tmp.join("sys-stalemig.log");
+    let pod_log = fx.tmp.join("pod-stalemig.log");
+    let flag = fx.tmp.join("stalemig-dns-flag");
+    std::fs::write(&flag, "true").unwrap();
+    let containers_dir = fx.run.join("containers/systemd");
+    std::fs::create_dir_all(&containers_dir).unwrap();
+    let live_net = containers_dir.join("dxp4800-net.network");
+    let stale = "[Network]\nDriver=bridge\nNetworkName=dxp4800-net\n";
+    std::fs::write(&live_net, stale).unwrap();
+    let sys_stub = fx.bin.join("systemctl-stalemig");
+    let pod_stub = fx.bin.join("podman-stalemig");
+    // Reload succeeds, but the manager keeps the stale unit: show never
+    // carries --disable-dns, so the recreate would rebuild a legacy
+    // network and must be refused before anything is touched.
+    write_stub(
+        &sys_stub,
+        &format!(
+            "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == show ]]; then echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=dxp4800-net }}\"; exit 0; fi\nexit 0\n",
+            log = sys_log.to_string_lossy(),
+        ),
+    );
+    write_stub(
+        &pod_stub,
+        &format!(
+            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == exists ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then cat \"{flag}\"; exit 0; fi\nexit 0\n",
+            log = pod_log.to_string_lossy(),
+            flag = flag.display()
+        ),
+    );
+    let old_gen = fx.tmp.join("stalemig-old");
+    std::fs::create_dir_all(old_gen.join("quadlets")).unwrap();
+    std::fs::write(
+        old_gen.join("quadlets/dxp4800-app-stalemigapp-aaaa1111.container"),
+        "ContainerName=dxp4800-app-stalemigapp-aaaa1111\nNetwork=dxp4800-net:ip=10.89.9.9\n",
+    )
+    .unwrap();
+    let store = dxp4800_site::app_contract::ContractStore::local(&cdir);
+    let image = format!("ghcr.io/chalharu/dxp4800-stalemigapp@sha256:{DIGEST_A}");
+    let app = json!({"name": "stalemigapp", "image": image, "enabled": true});
+    let decl = store.resolve_diag("stalemigapp", &image).unwrap().decl;
+    let dns = vec!["203.0.113.1".to_string()];
+    let inst = dxp4800_site::entry::instance_id_with_dns(&app, &decl, &dns);
+    let new_gen = fx.tmp.join("stalemig-new");
+    std::fs::create_dir_all(new_gen.join("quadlets")).unwrap();
+    std::fs::create_dir_all(new_gen.join("entry")).unwrap();
+    std::fs::write(
+        new_gen.join(format!("quadlets/dxp4800-app-stalemigapp-{inst}.container")),
+        format!("ContainerName=dxp4800-app-stalemigapp-{inst}\nNetwork=dxp4800-net:ip=10.89.9.8\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        new_gen.join("quadlets/dxp4800-net.network"),
+        dxp4800_site::entry::bridge_network_unit_bytes(),
+    )
+    .unwrap();
+    std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
+    let data = json!({
+        "system": {"network": {"interfaces": {"enp6s0": {
+            "address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]
+        }}}},
+        "apps": [app],
+    });
+    let state_dir = fx.tmp.join("stalemig-state");
+    let system_persist = fx.tmp.join("stalemig-system");
+    let user_persist = fx.tmp.join("stalemig-user");
+    for d in [&state_dir, &system_persist, &user_persist] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut receipt = serde_json::Map::new();
+    let errors = dxp4800_site::lifecycle::start_enabled_apps(
+        &sys_stub.to_string_lossy(),
+        &pod_stub.to_string_lossy(),
+        &state_dir,
+        &system_persist,
+        &data,
+        &user_persist,
+        &fx.run,
+        &[],
+        &["stalemigapp".to_string()],
+        &mut receipt,
+        Some(&old_gen),
+        &new_gen,
+        false,
+    );
+    match saved_contract {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONTRACT_DIR") },
+    }
+    match saved_nft {
+        Some(v) => unsafe { std::env::set_var("DXP4800_NFT_BIN", v) },
+        None => unsafe { std::env::remove_var("DXP4800_NFT_BIN") },
+    }
+    match saved_conntrack {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONNTRACK_FILE", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONNTRACK_FILE") },
+    }
+    match saved_allow {
+        Some(v) => unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) },
+        None => unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") },
+    }
+    let joined = errors.join("\n");
+    assert!(
+        joined.contains("lacks --disable-dns"),
+        "stale loaded unit must fail loud with the ExecStart proof: {joined}"
+    );
+    assert!(
+        !receipt.contains_key("bridge_dns_migration"),
+        "a refused migration records no success"
+    );
+    let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+    assert!(
+        !sys_calls.contains("stop dxp4800-app-stalemigapp-aaaa1111.service"),
+        "old serving must never stop on a stale unit: {sys_calls}"
+    );
+    let pod_calls = std::fs::read_to_string(&pod_log).unwrap();
+    assert!(
+        !pod_calls.contains("network rm"),
+        "live network must never be removed on a stale unit: {pod_calls}"
+    );
+    assert_eq!(std::fs::read_to_string(&live_net).unwrap(), stale);
+    assert_eq!(std::fs::read_to_string(&flag).unwrap().trim(), "true");
 }
 
 #[test]
@@ -17456,22 +17900,36 @@ fn nas38_fresh_boot_creates_bridge_with_dns_disabled() {
     let sys_log = fx.tmp.join("sys-fresh.log");
     let pod_log = fx.tmp.join("pod-fresh.log");
     let net_flag = fx.tmp.join("fresh-net-exists");
+    let dns_flag = fx.tmp.join("fresh-dns-flag");
+    std::fs::write(&dns_flag, "true").unwrap();
+    // Fresh tmpfs: no .network link staged yet (first boot). The create
+    // path must prove the loaded unit fresh (new definition placed,
+    // reloaded, ExecStart read back) before the unit starts, or the
+    // stale unit would create a legacy dns_enabled network.
+    let containers_dir = fx.run.join("containers/systemd");
+    std::fs::create_dir_all(&containers_dir).unwrap();
+    let live_net = containers_dir.join("dxp4800-net.network");
+    let reload_flag = fx.tmp.join("fresh-reloaded");
     let sys_stub = fx.bin.join("systemctl-fresh");
     let pod_stub = fx.bin.join("podman-fresh");
     write_stub(
         &sys_stub,
         &format!(
-            "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == start && \"$2\" == dxp4800-net-network.service ]]; then touch \"{flag}\"; fi\nexit 0\n",
+            "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == daemon-reload ]]; then touch \"{rel}\"; exit 0; fi\nif [[ \"$1\" == show ]]; then if [[ -f \"{rel}\" && -f \"{live}\" && \"$(cat \"{live}\")\" == *DisableDNS=true* ]]; then echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=--disable-dns argv[]=dxp4800-net }}\"; else echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=dxp4800-net }}\"; fi; exit 0; fi\nif [[ \"$1\" == start && \"$2\" == dxp4800-net-network.service ]]; then touch \"{flag}\"; if [[ -f \"{rel}\" && -f \"{live}\" && \"$(cat \"{live}\")\" == *DisableDNS=true* ]]; then echo false > \"{dns}\"; else echo true > \"{dns}\"; fi; fi\nexit 0\n",
             log = sys_log.to_string_lossy(),
-            flag = net_flag.display()
+            rel = reload_flag.display(),
+            live = live_net.display(),
+            flag = net_flag.display(),
+            dns = dns_flag.display(),
         ),
     );
     write_stub(
         &pod_stub,
         &format!(
-            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == exists ]]; then [[ -f \"{flag}\" ]] && exit 0 || exit 1; fi\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then echo false; exit 0; fi\nexit 0\n",
+            "echo \"podman $*\" >> \"{log}\"\nif [[ \"$1\" == network && \"$2\" == exists ]]; then [[ -f \"{flag}\" ]] && exit 0 || exit 1; fi\nif [[ \"$1\" == network && \"$2\" == inspect && \"$*\" == *DNSEnabled* ]]; then cat \"{dns}\"; exit 0; fi\nexit 0\n",
             log = pod_log.to_string_lossy(),
-            flag = net_flag.display()
+            flag = net_flag.display(),
+            dns = dns_flag.display(),
         ),
     );
     let nft_stub = fx.tmp.join("nft-fresh");
@@ -17498,6 +17956,11 @@ fn nas38_fresh_boot_creates_bridge_with_dns_disabled() {
         format!("ContainerName=dxp4800-app-freshapp-{inst}\nNetwork=dxp4800-net:ip=10.89.9.7\n"),
     )
     .unwrap();
+    std::fs::write(
+        new_gen.join("quadlets/dxp4800-net.network"),
+        dxp4800_site::entry::bridge_network_unit_bytes(),
+    )
+    .unwrap();
     std::fs::write(new_gen.join("entry/plan.json"), "{}").unwrap();
     let data = json!({
         "system": {"network": {"interfaces": {"enp6s0": {
@@ -17519,6 +17982,7 @@ fn nas38_fresh_boot_creates_bridge_with_dns_disabled() {
         &system_persist,
         &data,
         &user_persist,
+        &fx.run,
         &[],
         &["freshapp".to_string()],
         &mut receipt,
@@ -17565,7 +18029,196 @@ fn nas38_fresh_boot_creates_bridge_with_dns_disabled() {
         "{sys_calls}"
     );
     assert!(
+        sys_calls.contains("daemon-reload"),
+        "create path must reload the fresh unit before starting it: {sys_calls}"
+    );
+    assert!(
+        sys_calls.find("daemon-reload").unwrap()
+            < sys_calls.find("start dxp4800-net-network.service").unwrap(),
+        "reload must precede the unit start: {sys_calls}"
+    );
+    assert!(
+        std::fs::read_to_string(&live_net)
+            .unwrap()
+            .contains("DisableDNS=true"),
+        "the new definition must be staged before the create"
+    );
+    assert!(
         sys_calls.contains(&format!("start dxp4800-app-freshapp-{inst}.service")),
         "new generation must start once DNSEnabled=false reads back: {sys_calls}"
     );
+}
+
+fn write_test_secrets_contract(dir: &Path, app: &str, uid: u32) -> String {
+    // Minimal service contract with a required secrets file (NAS-39
+    // contract guard shape + render-time envelope bytes). The uid is the
+    // test runner's own euid so staging chown succeeds without root.
+    let rel = format!("contracts-{app}-secrets");
+    let cdir = dir.join(&rel);
+    std::fs::create_dir_all(&cdir).unwrap();
+    std::fs::write(
+        cdir.join(format!("dxp4800-{app}.app.yaml")),
+        format!(
+            r#"contract_schema: 1
+app: {app}
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-{app}:0.1.0-p0
+containerfile: dxp4800-{app}.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params: []
+smoke: {{run: --version, expect: {app}}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.77
+  ip_octet: 77
+  switch: single-writer
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 1777, scope: lan}}
+  probe:
+    kind: command
+    port: 1777
+    command: 'echo probe-{app}={{host}}:{{port}}'
+secrets:
+  file: {app}.env
+  uid: {uid}
+  keys: [TEST_SECRET_KEY]
+  require_keys: true
+  required: true
+environment_file: /run/dxp4800/secrets/{app}.env
+"#
+        ),
+    )
+    .unwrap();
+    cdir.to_string_lossy().into_owned()
+}
+
+fn secrets_fixture(app: &str) -> (Fixture, HashMap<String, String>, Value) {
+    // Converge-level harness for the 指摘2 cells: one bridge service app
+    // with a required secrets file (uid = runner euid, no root needed)
+    // plus a faithful sops stub (missing envelope fails the decrypt like
+    // real sops; a present one yields the required key alongside the
+    // standard notify dotenv).
+    let fx = Fixture::new();
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(&fx.tmp).unwrap().uid();
+    let b = write_test_secrets_contract(&fx.tmp, app, uid);
+    let all = fx.tmp.join(format!("secrets-all-{app}"));
+    collect_contract_files(&fx, &[b], &all);
+    let applied = fx.tmp.join(format!("secrets-applied-{app}.nft"));
+    std::fs::write(&applied, "").unwrap();
+    let env = chain_env(&fx, &all, &applied);
+    fx.stub(
+        "sops",
+        &format!(
+            "if [[ ! -f \"$4\" ]]; then echo \"sops: file does not exist: $4\" >&2; exit 1; fi\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}TEST_SECRET_KEY=k9\nDOTENV_EOF\n"
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([{
+        "name": app,
+        "image": format!("ghcr.io/chalharu/dxp4800-{app}@sha256:{DIGEST_A}"),
+        "enabled": true,
+        "secrets_ref": format!("secrets/{app}.sops.yaml"),
+    }]);
+    (fx, env, doc)
+}
+
+#[test]
+fn secrets_reuse_repairs_vanished_secret_end_to_end() {
+    // 指摘2 再現セル: a generation that lost its secrets file after a
+    // degraded converge self-recovers on the next converge — the fresh
+    // render re-stages it and the swap succeeds (receipt notes the
+    // repair). Fails on the pre-fix code with "generation swap failed
+    // (... expected secrets file ... missing ...)".
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (fx, env, doc) = secrets_fixture("secrepair");
+    std::fs::write(fx.user.join("secrets/secrepair.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let (code0, stdout0, stderr0) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code0, 0, "{stdout0}{stderr0}");
+    let current0 =
+        std::fs::read_link(fx.system.join("current")).expect("healthy baseline must flip current");
+    let gen0 = fx.system.join(current0.clone());
+    let secret = gen0.join("secrets/secrepair.env");
+    assert!(secret.is_file(), "baseline must stage the secret");
+    // The field state: the file vanished after the degraded converge.
+    std::fs::remove_file(&secret).unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert_eq!(
+        code, 0,
+        "reuse must self-recover, not refuse the swap: {combined}"
+    );
+    assert!(secret.is_file(), "the secret must be re-staged");
+    assert_eq!(
+        std::fs::read_to_string(&secret).unwrap(),
+        "TEST_SECRET_KEY=k9\n",
+        "re-staged bytes come from this run's envelope decrypt"
+    );
+    let current1 = std::fs::read_link(fx.system.join("current")).unwrap();
+    assert_eq!(current0, current1);
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    let body = std::fs::read_to_string(newest).unwrap();
+    assert!(
+        body.contains("re-staged"),
+        "receipt must record the self-recovery: {body}"
+    );
+    drop(env);
+}
+
+#[test]
+fn secrets_missing_envelope_fails_loud_and_keeps_old_generation() {
+    // 指摘2 負テスト: a newly enabled app whose sops envelope itself is
+    // missing fails LOUD and the serving old generation is kept
+    // (current link untouched). The leak path under test: the render
+    // skips the app's secret+quadlet (collect_app_errors) while the app
+    // still enters apps_start, so the render/preserve skew gate refuses
+    // the whole switch instead of starting over an unverified
+    // generation. (An app that served before is instead preserved with
+    // its last-good artifacts — a different, deliberate semantic.)
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (fx, env, doc) = secrets_fixture("secrepair");
+    // Baseline without the app: healthy, current flips.
+    let mut bare = base_doc();
+    bare["apps"] = json!([]);
+    let bare_config = fx.write_config(&bare);
+    let (code0, stdout0, stderr0) = fx.run_converge_env(&bare_config, &[], &env);
+    assert_eq!(code0, 0, "{stdout0}{stderr0}");
+    let current0 =
+        std::fs::read_link(fx.system.join("current")).expect("healthy baseline must flip current");
+    // Enable the app with a MISSING envelope file.
+    assert!(!fx.user.join("secrets/secrepair.sops.yaml").exists());
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(
+        code, 0,
+        "missing envelope must fail loud, never silent: {combined}"
+    );
+    assert!(
+        combined.contains("secrepair") && combined.contains("candidate quadlet"),
+        "refusal must name the app and the skew gate: {combined}"
+    );
+    let current1 =
+        std::fs::read_link(fx.system.join("current")).expect("old generation must keep serving");
+    assert_eq!(
+        current0, current1,
+        "the refused switch must not flip current away from the old generation"
+    );
+    drop(env);
 }

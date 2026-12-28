@@ -265,6 +265,101 @@ pub(crate) fn stop_unit_checked(systemctl: &str, name: &str, unit: &str) -> Resu
     })
 }
 
+/// Alpha.16.8 (NAS-30 direction, newcomer churn): degrade a TRUE newcomer
+/// failure without rolling back the healthy apps that already switched.
+///
+/// A newcomer is an app with no old entry spec and no ACTIVE old unit —
+/// nothing is serving it, so there is no old serving to restore and no
+/// old DNAT to keep. (The old quadlet may exist from a previous degraded
+/// converge that closed the app; what matters is that it never served:
+/// no entry spec, old unit down.) When such an app fails BEFORE its own
+/// production commit (volume revalidation, start, direct probe),
+/// stopping its own new unit and closing its entry is sufficient:
+/// dependents skip via the failed set, the final commit closes the
+/// newcomer, and healthy switches stand — including on the retry, when
+/// the closed quadlet is already in the current generation. Returns
+/// false when old serving exists (or the own unit could not be stopped)
+/// — the caller then takes the existing full rollback path.
+#[allow(clippy::too_many_arguments)]
+fn degrade_newcomer_without_rollback(
+    systemctl: &str,
+    plan: &AppPlan,
+    old_units: &BTreeMap<String, OldUnit>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    started: &mut Vec<(String, String)>,
+    failed: &mut BTreeSet<String>,
+    soft_failed: &mut BTreeSet<String>,
+    closed_apps: &mut BTreeSet<String>,
+    entry_dirty: &mut bool,
+    old_gen: Option<&Path>,
+    data: &Value,
+    state_dir: &Path,
+    old_nft_path: Option<&Path>,
+    old_app_names: &BTreeSet<String>,
+    rollback_old_nft: &mut Option<PathBuf>,
+    errors: &mut Vec<String>,
+    receipt: &mut serde_json::Map<String, Value>,
+) -> bool {
+    let name = plan.name.clone();
+    // Old serving exists when the old generation has an entry spec for
+    // the app (it carried traffic) or its old unit is active right now.
+    // A present-but-down old quadlet with no spec is a previously closed
+    // newcomer, not serving — the retry stays soft.
+    let old_active = old_units
+        .get(&name)
+        .is_some_and(|o| unit_is_active(systemctl, &o.unit));
+    if old_specs.contains_key(&name) || old_active {
+        return false;
+    }
+    if let Some(pos) = started.iter().position(|(n, _)| n == &name) {
+        let unit = started[pos].1.clone();
+        if let Err(e) = stop_unit_checked(systemctl, &name, &unit) {
+            errors.push(format!(
+                "app {name}: failed newcomer {unit} could not be stopped ({e}); falling back to full rollback"
+            ));
+            return false;
+        }
+        started.remove(pos);
+    }
+    failed.insert(name.clone());
+    soft_failed.insert(name.clone());
+    // The newcomer was never committed, so it must be closed (never
+    // DNATed to the unstarted IP) — same as every other failed app.
+    closed_apps.insert(name.clone());
+    *entry_dirty = old_gen.is_some();
+    match build_rollback_old_nft(
+        old_nft_path,
+        old_specs,
+        old_app_names,
+        closed_apps,
+        data,
+        state_dir,
+    ) {
+        Ok(v) => {
+            *rollback_old_nft = v;
+        }
+        Err(e) => {
+            errors.push(format!(
+                "app {name}: rollback table rebuild failed after newcomer failure ({e}); falling back to full rollback"
+            ));
+            return false;
+        }
+    }
+    push_switch_trace(
+        receipt,
+        &name,
+        "NewcomerDegrade",
+        Some(serde_json::json!({"no_old_serving": true, "healthy_switches_kept": true})),
+    );
+    note_receipt(
+        receipt,
+        &format!(
+            "lifecycle: app {name} is a newcomer failure (nothing served it before); degraded alone, healthy apps keep their switches (no rollback churn)"
+        ),
+    );
+    true
+}
+
 pub(crate) fn apply_old_production_nft(old_nft: Option<&Path>) -> Result<(), String> {
     if let Some(old) = old_nft {
         crate::entry::apply_nft_file(old)
@@ -281,6 +376,7 @@ pub fn start_enabled_apps(
     system_persist: &Path,
     data: &Value,
     user_persist: &Path,
+    run_dir: &Path,
     _changed: &[String],
     want_enabled: &[String],
     receipt: &mut serde_json::Map<String, Value>,
@@ -309,15 +405,28 @@ pub fn start_enabled_apps(
         .map(|p| p.name.clone())
         .collect();
     let old_units = old_app_units(old_gen, &plans);
+    let mut bridge_refused: BTreeSet<String> = BTreeSet::new();
     if !needs_bridge.is_empty() {
         // NAS-38 A案: existence first (creates the network on a fresh
         // boot), then the effective dns_enabled readback. A legacy
-        // dns_enabled bridge migrates once (stop old bridge units,
-        // recreate, verify false); anything unverifiable or unmigrated
-        // blocks bridge apps loudly instead of starting them over a
-        // dead aardvark-pointing resolv.conf.
+        // dns_enabled bridge migrates once (prove the loaded generated
+        // service fresh, stop old bridge units, recreate, verify false);
+        // anything unverifiable or unmigrated blocks bridge apps loudly
+        // instead of starting them over a dead aardvark-pointing
+        // resolv.conf.
+        //
+        // Alpha.16.8: both the create path and the migration path prove
+        // the loaded unit fresh first. The transition candidate never
+        // stages the shared `.network` over an existing production link
+        // and converge runs the manager reload with the old quadlet
+        // stale-kept, so without this proof the recreate would silently
+        // rebuild a legacy dns_enabled network (alpha.16.7 field
+        // failure).
+        let containers_dir = super::network_containers_dir(run_dir);
+        let new_network_src = new_gen.join("quadlets/dxp4800-net.network");
+        let new_network: Option<&Path> = new_network_src.is_file().then_some(&new_network_src);
         let bridge_gate: Result<(), String> = (|| {
-            super::ensure_bridge_network(podman, systemctl)?;
+            super::ensure_bridge_network(podman, systemctl, new_network, &containers_dir)?;
             // Fixture mode (podman stubbed) cannot answer the flag:
             // skip the migration decision, exactly like the live
             // interface-name fallback below.
@@ -335,16 +444,32 @@ pub fn start_enabled_apps(
                         podman,
                         systemctl,
                         &old_bridge_units,
+                        new_network,
+                        &containers_dir,
                         receipt,
                     )
                 }
             }
         })();
+        // Alpha.16.8: apps blocked ONLY by the refused bridge gate keep
+        // their old serving and their old entry (see below). The refusal
+        // stopped and removed nothing — the legacy network is intact —
+        // so stopping the old units here would turn a degraded-but-
+        // serving host into an outage while the next converge retries
+        // the same refused migration.
         if let Err(e) = bridge_gate {
             eprintln!("site-converge: error: {e}");
             errors.push(e.clone());
             for name in &needs_bridge {
                 blocked.entry(name.clone()).or_default().push(e.clone());
+            }
+            for name in &needs_bridge {
+                if blocked
+                    .get(name)
+                    .is_some_and(|rs| rs.len() == 1 && rs[0] == e)
+                {
+                    bridge_refused.insert(name.clone());
+                }
             }
         }
     }
@@ -503,6 +628,11 @@ pub fn start_enabled_apps(
         .map(|g| g.join("nftables/dxp4800-entry.nft"))
         .filter(|p| p.is_file());
     let mut failed: BTreeSet<String> = unresolved.clone();
+    // Alpha.16.8: true newcomers that fail before any production commit
+    // degrade alone instead of rolling back healthy apps (no rollback
+    // churn). Membership here exempts the degraded terminal's rollback
+    // ONLY when every failure is such a newcomer (or its dependent).
+    let mut soft_failed: BTreeSet<String> = BTreeSet::new();
     // Thirteenth-review finding 5: the start-loop settle below and the
     // old-down prune/solo/clear loop deliberately avoid failed.insert on
     // some paths (cascade / already-failed). This set records only what
@@ -531,7 +661,23 @@ pub fn start_enabled_apps(
     // running. They stay OUT of closed_apps (the old target keeps
     // serving) and the final commit keeps their old spec instead of
     // DNATing to the unstarted new IP.
+    //
+    // Alpha.16.8: apps blocked ONLY by the refused bridge gate join
+    // keep-old for the same reason — the legacy network is intact and
+    // the old units keep serving it, degraded-loud, until the next
+    // converge retries the migration. (First deploy has no old spec to
+    // keep, so the final commit still closes them there.)
     let mut keep_old_apps: BTreeSet<String> = BTreeSet::new();
+    for name in &bridge_refused {
+        closed_apps.remove(name);
+        keep_old_apps.insert(name.clone());
+        note_receipt(
+            receipt,
+            &format!(
+                "lifecycle: app {name} blocked only by the refused bridge migration; old serving and old entry kept (legacy network intact), next converge retries"
+            ),
+        );
+    }
     let mut started: Vec<(String, String)> = Vec::new();
     let mut old_restarts: Vec<StoppedOld> = Vec::new();
     // Thirteenth-review finding 3: names whose old generation this converge
@@ -578,6 +724,11 @@ pub fn start_enabled_apps(
         if blocked.contains_key(name)
             && let Some(plan) = plan_map.get(name.as_str())
         {
+            // Bridge-refused apps keep serving (see above); stopping
+            // their old units would strand a healthy legacy serving.
+            if bridge_refused.contains(name) {
+                continue;
+            }
             stop_blocked_app(
                 systemctl,
                 plan,
@@ -665,6 +816,12 @@ pub fn start_enabled_apps(
             eprintln!("site-converge: error: {msg}");
             errors.push(msg);
             failed.insert(name.clone());
+            // A dependent skipped only because a soft newcomer failed
+            // stays soft too: it never started, so there is nothing to
+            // roll back for it either.
+            if soft_failed.contains(dep) {
+                soft_failed.insert(name.clone());
+            }
             closed_apps.insert(name.clone());
             entry_dirty = old_gen.is_some();
             match build_rollback_old_nft(
@@ -722,7 +879,13 @@ pub fn start_enabled_apps(
         if blocked.contains_key(name) || !plan.service {
             if blocked.contains_key(name) {
                 failed.insert(name.clone());
-                closed_apps.insert(name.clone());
+                // Bridge-refused apps stay keep-old (never re-closed):
+                // the old entry keeps serving the intact legacy network.
+                if bridge_refused.contains(name) {
+                    keep_old_apps.insert(name.clone());
+                } else {
+                    closed_apps.insert(name.clone());
+                }
                 entry_dirty = old_gen.is_some();
             }
             continue;
@@ -1139,6 +1302,27 @@ pub fn start_enabled_apps(
             eprintln!("site-converge: error: {msg}");
             errors.push(msg);
             failed.insert(name.clone());
+            if degrade_newcomer_without_rollback(
+                systemctl,
+                plan,
+                &old_units,
+                &old_specs,
+                &mut started,
+                &mut failed,
+                &mut soft_failed,
+                &mut closed_apps,
+                &mut entry_dirty,
+                old_gen,
+                data,
+                state_dir,
+                old_nft_path.as_deref(),
+                &old_app_names,
+                &mut rollback_old_nft,
+                &mut errors,
+                receipt,
+            ) {
+                continue;
+            }
             rollback_switch(
                 systemctl,
                 podman,
@@ -1225,6 +1409,27 @@ pub fn start_enabled_apps(
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
+                if degrade_newcomer_without_rollback(
+                    systemctl,
+                    plan,
+                    &old_units,
+                    &old_specs,
+                    &mut started,
+                    &mut failed,
+                    &mut soft_failed,
+                    &mut closed_apps,
+                    &mut entry_dirty,
+                    old_gen,
+                    data,
+                    state_dir,
+                    old_nft_path.as_deref(),
+                    &old_app_names,
+                    &mut rollback_old_nft,
+                    &mut errors,
+                    receipt,
+                ) {
+                    continue;
+                }
                 rollback_switch(
                     systemctl,
                     podman,
@@ -1287,6 +1492,27 @@ pub fn start_enabled_apps(
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
+                if degrade_newcomer_without_rollback(
+                    systemctl,
+                    plan,
+                    &old_units,
+                    &old_specs,
+                    &mut started,
+                    &mut failed,
+                    &mut soft_failed,
+                    &mut closed_apps,
+                    &mut entry_dirty,
+                    old_gen,
+                    data,
+                    state_dir,
+                    old_nft_path.as_deref(),
+                    &old_app_names,
+                    &mut rollback_old_nft,
+                    &mut errors,
+                    receipt,
+                ) {
+                    continue;
+                }
                 rollback_switch(
                     systemctl,
                     podman,
@@ -1356,6 +1582,27 @@ pub fn start_enabled_apps(
                     "app {name}: direct probe (new IP {direct_ip}) failed: {e}"
                 ));
                 failed.insert(name.clone());
+                if degrade_newcomer_without_rollback(
+                    systemctl,
+                    plan,
+                    &old_units,
+                    &old_specs,
+                    &mut started,
+                    &mut failed,
+                    &mut soft_failed,
+                    &mut closed_apps,
+                    &mut entry_dirty,
+                    old_gen,
+                    data,
+                    state_dir,
+                    old_nft_path.as_deref(),
+                    &old_app_names,
+                    &mut rollback_old_nft,
+                    &mut errors,
+                    receipt,
+                ) {
+                    continue;
+                }
                 rollback_switch(
                     systemctl,
                     podman,
@@ -1474,6 +1721,27 @@ pub fn start_enabled_apps(
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
+                if degrade_newcomer_without_rollback(
+                    systemctl,
+                    plan,
+                    &old_units,
+                    &old_specs,
+                    &mut started,
+                    &mut failed,
+                    &mut soft_failed,
+                    &mut closed_apps,
+                    &mut entry_dirty,
+                    old_gen,
+                    data,
+                    state_dir,
+                    old_nft_path.as_deref(),
+                    &old_app_names,
+                    &mut rollback_old_nft,
+                    &mut errors,
+                    receipt,
+                ) {
+                    continue;
+                }
                 rollback_switch(
                     systemctl,
                     podman,
@@ -1745,8 +2013,24 @@ pub fn start_enabled_apps(
     // last-good-unflipped state. A first-deployment degraded run keeps the
     // healthy new apps serving (no old generation to restore), flips current
     // for boot replay, and never writes last-good.
+    //
+    // Alpha.16.8: when EVERY failure is a true-newcomer degrade (or a
+    // skip rooted in one), the healthy switches stand — there is no old
+    // serving to restore and nothing to un-commit, so rolling back would
+    // only churn serving apps (alpha.16.7 field: a newcomer probe
+    // failure rolled back healthy apps every converge). The flow falls
+    // through to the success path below with errors non-empty: the final
+    // commit already closed the newcomers, links still flip, and the run
+    // stays degraded-loud for the retry.
     if !errors.is_empty() {
-        if old_gen.is_some() {
+        let newcomer_only = !failed.is_empty() && failed.iter().all(|n| soft_failed.contains(n));
+        if newcomer_only && old_gen.is_some() {
+            note_receipt(
+                receipt,
+                "lifecycle: newcomer-only failures — healthy switches kept, no rollback churn; degraded loud, next converge retries the newcomers",
+            );
+        }
+        if old_gen.is_some() && !newcomer_only {
             let before = errors.len();
             let (rb_live_held, rb_close_set) = rollback_switch(
                 systemctl,
@@ -1812,10 +2096,17 @@ pub fn start_enabled_apps(
                 "degraded terminal: switched healthy apps rolled back to old generation; blocked/closed apps have no DNAT entry"
                     .to_string(),
             );
-        } else if let Err(e) = flip_current_link(system_persist, new_gen) {
-            errors.push(format!("degraded first-deploy current flip failed: {e}"));
+            return errors;
         }
-        return errors;
+        if old_gen.is_none() {
+            if let Err(e) = flip_current_link(system_persist, new_gen) {
+                errors.push(format!("degraded first-deploy current flip failed: {e}"));
+            }
+            return errors;
+        }
+        // newcomer_only with an old generation: fall through to the
+        // success path below (links flip, olds drain) with errors
+        // non-empty, so the run stays degraded-loud for the retry.
     }
 
     // Success: current + last-good flip AFTER the entry probe succeeded,
