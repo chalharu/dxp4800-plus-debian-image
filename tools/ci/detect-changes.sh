@@ -17,7 +17,9 @@
 #   run_app_verify  (0/1) build+smoke+scan the tool images, no push
 #   run_app_publish (0/1) push verified images to GHCR (needs verify)
 #   run_os          (0/1) OS image build + verify + QEMU cells
-#   reason          short human-readable cause (single line)
+#   run_pebble      (0/1) Pebble ACME E2E (lego issuance + LDAPS trust)
+#   reason          short human-readable cause, pebble basis included
+#                   (single line)
 #
 # Rules (first match wins per file):
 #   docs    docs/**, *.md, LICENSE, NOTICE, deploy/README.md -> nothing
@@ -42,6 +44,14 @@
 # Detection errors (git failure, unreadable input) also yield 1/1/1 with
 # a loud reason and exit 0, so the pipeline runs everything instead of
 # skipping on a broken detector. Usage errors exit 2.
+#
+# run_pebble is orthogonal to the three verdicts above (their meaning and
+# values never change): 1 when a changed file is a Pebble E2E input --
+# the five proven images (lego/ldap/heimdal/samba/discovery sources),
+# wrappers/, the image builder, tools/pebble/, the LDAP schema, the
+# samba shares template, or a base-image pin -- or when the change is
+# wf/unknown/fail-open (never silently skip the E2E). docs/static-only,
+# non-pebble apps (smart/versitygw/...), site/common/os-only yield 0.
 set -euo pipefail
 
 BASE=""
@@ -122,12 +132,30 @@ class_of() {
     esac
 }
 
-VERIFY=0; PUBLISH=0; OS=0
-SEEN_WF=""; SEEN_UNKNOWN=""
+# is_pebble_path <path>: the Pebble E2E proves these bytes (it builds the
+# lego/ldap/heimdal/samba/discovery images from the tree and issues
+# through them), so a change here must run it. Base pins are inputs:
+# the build asserts FROM == pin, and the LDAP schema plus the samba
+# shares template are COPY'd into the proven images.
+is_pebble_path() {
+    case "$1" in
+        tools/tool-images/dxp4800-lego.*|tools/tool-images/dxp4800-ldap.*|tools/tool-images/dxp4800-heimdal.*|tools/tool-images/dxp4800-samba.*|tools/tool-images/dxp4800-discovery.*) return 0 ;;
+        tools/tool-images/wrappers/*) return 0 ;;
+        tools/build-tool-images.sh) return 0 ;;
+        tools/pebble/*) return 0 ;;
+        */ldap-schema/*) return 0 ;;
+        tools/tool-images/shares.conf.tmpl) return 0 ;;
+        tools/tool-images/base.pin|tools/tool-images/base-forky.pin|tools/tool-images/base-distroless.pin) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+VERIFY=0; PUBLISH=0; OS=0; PEBBLE=0
+SEEN_WF=""; SEEN_UNKNOWN=""; SEEN_PEBBLE=""
 declare -a SEEN_CLASSES=()
 
 if [[ -n "${DETECT_ERROR}" ]]; then
-    VERIFY=1; PUBLISH=1; OS=1
+    VERIFY=1; PUBLISH=1; OS=1; PEBBLE=1
 elif [[ "${#CHANGED[@]}" -gt 0 ]]; then
     for f in "${CHANGED[@]}"; do
         cls="$(class_of "${f}")"
@@ -136,9 +164,12 @@ elif [[ "${#CHANGED[@]}" -gt 0 ]]; then
             app) VERIFY=1; PUBLISH=1 ;;
             site|common) VERIFY=1; OS=1 ;;
             os) OS=1 ;;
-            wf) VERIFY=1; PUBLISH=1; OS=1; SEEN_WF="${SEEN_WF} ${f}" ;;
-            unknown) VERIFY=1; PUBLISH=1; OS=1; SEEN_UNKNOWN="${SEEN_UNKNOWN} ${f}" ;;
+            wf) VERIFY=1; PUBLISH=1; OS=1; PEBBLE=1; SEEN_WF="${SEEN_WF} ${f}" ;;
+            unknown) VERIFY=1; PUBLISH=1; OS=1; PEBBLE=1; SEEN_UNKNOWN="${SEEN_UNKNOWN} ${f}" ;;
         esac
+        if is_pebble_path "${f}"; then
+            PEBBLE=1; SEEN_PEBBLE="${SEEN_PEBBLE} ${f}"
+        fi
         case " ${SEEN_CLASSES[*]:-} " in
             *" ${cls} "*) ;;
             *) SEEN_CLASSES+=("${cls}") ;;
@@ -147,17 +178,19 @@ elif [[ "${#CHANGED[@]}" -gt 0 ]]; then
 fi
 
 if [[ -n "${DETECT_ERROR}" ]]; then
-    REASON="detect-error: ${DETECT_ERROR} (fail open: running everything)"
+    REASON="detect-error: ${DETECT_ERROR} (fail open: running everything; pebble=1)"
 elif [[ "${#CHANGED[@]}" -eq 0 ]]; then
-    REASON="no changes detected (static+gate only)"
+    REASON="no changes detected (static+gate only; pebble=0)"
 elif [[ "${VERIFY}" == "0" && "${OS}" == "0" ]]; then
-    REASON="docs/static-only (${#CHANGED[@]} files; heavy jobs skip)"
+    REASON="docs/static-only (${#CHANGED[@]} files; heavy jobs skip; pebble=0)"
 elif [[ -n "${SEEN_UNKNOWN}" ]]; then
-    REASON="unknown paths:${SEEN_UNKNOWN} (fail open: running everything)"
+    REASON="unknown paths:${SEEN_UNKNOWN} (fail open: running everything; pebble=1)"
 elif [[ -n "${SEEN_WF}" ]]; then
-    REASON="workflow/ci paths:${SEEN_WF} (fail open: running everything)"
+    REASON="workflow/ci paths:${SEEN_WF} (fail open: running everything; pebble=1)"
+elif [[ "${PEBBLE}" == "1" ]]; then
+    REASON="classes: ${SEEN_CLASSES[*]} (${#CHANGED[@]} files; pebble=1 via:${SEEN_PEBBLE})"
 else
-    REASON="classes: ${SEEN_CLASSES[*]} (${#CHANGED[@]} files)"
+    REASON="classes: ${SEEN_CLASSES[*]} (${#CHANGED[@]} files; pebble=0: no pebble paths)"
 fi
 
 # Single-line reason (filenames could contain anything; flatten).
@@ -166,4 +199,5 @@ REASON="$(printf '%s' "${REASON}" | tr '\n' ' ' | head -c 500)"
 printf 'run_app_verify=%s\n' "${VERIFY}"
 printf 'run_app_publish=%s\n' "${PUBLISH}"
 printf 'run_os=%s\n' "${OS}"
+printf 'run_pebble=%s\n' "${PEBBLE}"
 printf 'reason=%s\n' "${REASON}"
