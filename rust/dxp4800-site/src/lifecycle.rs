@@ -641,12 +641,27 @@ fn old_app_units(old_gen: Option<&Path>, plans: &[AppPlan]) -> BTreeMap<String, 
 /// create reports success (network name on stdout) yet nothing lands in
 /// `podman network ls`. Read the definition back with
 /// `podman network exists` first (steady state needs no unit churn);
-/// only when it is missing, (re)start the network unit and read back
+/// only when it is missing, refresh the loaded unit definition to the
+/// new generation, (re)start the network unit and read back
 /// again. Remaining absence is a loud refusal to start bridge apps,
 /// never a silent green.
-pub(crate) fn ensure_bridge_network(podman: &str, systemctl: &str) -> Result<(), String> {
+pub(crate) fn ensure_bridge_network(
+    podman: &str,
+    systemctl: &str,
+    new_network: Option<&Path>,
+    containers_dir: &Path,
+) -> Result<(), String> {
     if network_exists(podman) {
         return Ok(());
+    }
+    // Alpha.16.8 (NAS-38 follow-up): the loaded generated service may be
+    // stale (pre-DisableDNS .network). Starting it as-is would create a
+    // legacy dns_enabled network; refresh to the new definition first so
+    // the create path carries the same guarantee as the migration path.
+    if let Some(src) = new_network {
+        refresh_network_unit_definition(systemctl, src, containers_dir).map_err(|e| {
+            format!("bridge network: cannot refresh stale network unit before create ({e})")
+        })?;
     }
     let out = std::process::Command::new(systemctl)
         .args(["start", "dxp4800-net-network.service"])
@@ -669,6 +684,120 @@ pub(crate) fn ensure_bridge_network(podman: &str, systemctl: &str) -> Result<(),
         "bridge network: dxp4800-net missing after network unit start (definition not persisted; refusing bridge app startup)"
             .to_string(),
     )
+}
+
+/// Live containers dir carrying the `.network` link the podman quadlet
+/// generator reads (production: `/run/containers/systemd`).
+pub(crate) fn network_containers_dir(run_dir: &Path) -> PathBuf {
+    run_dir.join("containers/systemd")
+}
+
+/// Read back the generated `dxp4800-net-network.service` definition the
+/// manager currently holds. The podman quadlet generator turns
+/// `DisableDNS=true` into a `--disable-dns` create flag in `ExecStart`;
+/// a generated service without it is stale (pre-DisableDNS `.network`)
+/// no matter what the on-disk file says.
+pub(crate) fn read_network_service_execstart(systemctl: &str) -> Result<String, String> {
+    let out = std::process::Command::new(systemctl)
+        .args(["show", "-p", "ExecStart", "--", "dxp4800-net-network.service"])
+        .output()
+        .map_err(|e| {
+            format!("bridge network migration: cannot read back dxp4800-net-network.service ExecStart ({e})")
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "bridge network migration: systemctl show dxp4800-net-network.service failed ({}); refusing to recreate the network over an unverified unit",
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Place the new generation's `.network` definition where the quadlet
+/// generator reads it, reload the manager, and prove the loaded generated
+/// service carries `--disable-dns` — BEFORE the old units stop or the
+/// live network is removed. Any failure here leaves the old network and
+/// the old serving untouched (the previous definition is restored when
+/// it was overwritten).
+pub(crate) fn refresh_network_unit_definition(
+    systemctl: &str,
+    new_network: &Path,
+    containers_dir: &Path,
+) -> Result<(), String> {
+    let want = std::fs::read(new_network).map_err(|e| {
+        format!(
+            "bridge network migration: new generation carries no readable dxp4800-net.network ({}: {e}); refusing migration over an unverified unit",
+            new_network.display()
+        )
+    })?;
+    if !String::from_utf8_lossy(&want).contains("DisableDNS=true") {
+        return Err(
+            "bridge network migration: new dxp4800-net.network lacks DisableDNS=true; refusing to recreate the network from a legacy definition"
+                .to_string(),
+        );
+    }
+    std::fs::create_dir_all(containers_dir).map_err(|e| {
+        format!(
+            "bridge network migration: cannot stage the new network definition ({}: {e})",
+            containers_dir.display()
+        )
+    })?;
+    let live = containers_dir.join("dxp4800-net.network");
+    let previous = std::fs::read(&live).ok();
+    if previous.as_deref() != Some(want.as_slice()) {
+        std::fs::write(&live, &want).map_err(|e| {
+            format!(
+                "bridge network migration: cannot place the new network definition ({}: {e})",
+                live.display()
+            )
+        })?;
+    }
+    let restore_previous = |reason: String| -> String {
+        // Best-effort restore of the previous on-disk definition so a
+        // failed refresh never leaves a half-placed unit behind.
+        if let Some(prev) = previous.as_deref() {
+            let _ = std::fs::write(&live, prev);
+        } else {
+            let _ = std::fs::remove_file(&live);
+        }
+        let _ = std::process::Command::new(systemctl)
+            .args(["daemon-reload"])
+            .output();
+        reason
+    };
+    if let Err(e) = std::process::Command::new(systemctl)
+        .args(["daemon-reload"])
+        .output()
+        .map_err(|e| format!("bridge network migration: daemon-reload failed ({e})"))
+        .and_then(|o| {
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "bridge network migration: daemon-reload failed ({}); refusing to recreate the network over a stale unit",
+                    String::from_utf8_lossy(&o.stderr)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                ))
+            }
+        })
+    {
+        return Err(restore_previous(e));
+    }
+    match read_network_service_execstart(systemctl) {
+        Ok(exec) if exec.contains("--disable-dns") => Ok(()),
+        Ok(exec) => Err(restore_previous(format!(
+            "bridge network migration: loaded dxp4800-net-network.service ExecStart lacks --disable-dns (stale generated unit still loaded after daemon-reload: {}); refusing to recreate the network before the old definition stops serving",
+            exec.trim().chars().take(200).collect::<String>()
+        ))),
+        Err(e) => Err(restore_previous(e)),
+    }
 }
 
 fn network_exists(podman: &str) -> bool {
@@ -752,24 +881,42 @@ pub(crate) fn parse_dns_enabled_output(out: &str) -> Option<bool> {
 /// One-shot migration from a legacy dns_enabled bridge to the declared
 /// `DisableDNS=true` definition (NAS-38 A案). Podman does not update an
 /// existing network's parameters, and recreating the network drops every
-/// attached container endpoint — so this stops the old generation's
-/// bridge units first, removes the network, recreates it through the
-/// quadlet-generated `dxp4800-net-network.service`, and reads back
+/// attached container endpoint — so this first proves the loaded
+/// generated service is fresh (new `.network` placed, manager reloaded,
+/// `ExecStart` carries `--disable-dns`), and only then stops the old
+/// generation's bridge units, removes the network, recreates it through
+/// the quadlet-generated `dxp4800-net-network.service`, and reads back
 /// `dns_enabled=false`. It runs at most once: after a successful
 /// migration the readback is false and this function is never entered
 /// again, so steady-state converges never churn the network.
 ///
-/// On any failure the run degrades loudly and the stopped old units are
-/// started again (old generation serving is restored; the network is
-/// never left removed). The migration attempt and its outcome are
-/// recorded in the receipt.
+/// The freshness gate runs before any stop or removal: a stale generated
+/// service (pre-DisableDNS `.network` still loaded — the alpha.16.7
+/// field failure, where the recreate silently rebuilt a dns_enabled
+/// network) fails loud while the old network and the old serving are
+/// still intact. On any later failure the run degrades loudly and the
+/// stopped old units are started again (old generation serving is
+/// restored; the network is never left removed). The migration attempt
+/// and its outcome are recorded in the receipt.
 pub(crate) fn migrate_bridge_network_for_dns(
     podman: &str,
     systemctl: &str,
     old_bridge_units: &[String],
+    new_network: Option<&Path>,
+    containers_dir: &Path,
     receipt: &mut serde_json::Map<String, Value>,
 ) -> Result<(), String> {
     use serde_json::json;
+    // Alpha.16.8: prove the loaded unit is fresh BEFORE touching the old
+    // serving or the live network. Without the new definition on disk
+    // there is nothing safe to recreate from.
+    let Some(src) = new_network else {
+        return Err(
+            "bridge network migration: new generation carries no dxp4800-net.network definition; refusing to recreate the network over an unverified unit (old generation serving kept)"
+                .to_string(),
+        );
+    };
+    refresh_network_unit_definition(systemctl, src, containers_dir)?;
     let mut stopped: Vec<String> = Vec::new();
     for unit in old_bridge_units {
         if let Err(e) = state::run_systemctl_ok(systemctl, &["stop", unit]) {
@@ -846,6 +993,7 @@ pub(crate) fn migrate_bridge_network_for_dns(
             "to_dns_enabled": false,
             "stopped_units": stopped,
             "recreated": true,
+            "unit_freshness": "new quadlets/dxp4800-net.network placed, daemon-reload applied, ExecStart --disable-dns read back before any stop or removal",
         }),
     );
     Ok(())
@@ -935,7 +1083,7 @@ mod tests {
             "podman-missing",
             "if [[ \"$1\" == \"network\" && \"$2\" == \"exists\" ]]; then exit 1; fi\nexit 0",
         );
-        let err = ensure_bridge_network(&missing, &systemctl)
+        let err = ensure_bridge_network(&missing, &systemctl, None, &root)
             .expect_err("absent definition after unit start must fail loud");
         assert!(
             err.contains("missing after network unit start"),
@@ -943,7 +1091,7 @@ mod tests {
         );
         // Loud service failure stays loud.
         let failing = stub_bin(&root, "systemctl-fail", "echo boom >&2\nexit 1");
-        let err = ensure_bridge_network(&missing, &failing)
+        let err = ensure_bridge_network(&missing, &failing, None, &root)
             .expect_err("failed network unit start must fail loud");
         assert!(
             err.contains("dxp4800-net-network.service failed to start"),
@@ -951,7 +1099,7 @@ mod tests {
         );
         // Healthy path: definition already present, no unit churn needed.
         let live = stub_bin(&root, "podman-ok", "exit 0");
-        assert!(ensure_bridge_network(&live, &systemctl).is_ok());
+        assert!(ensure_bridge_network(&live, &systemctl, None, &root).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1009,6 +1157,32 @@ mod tests {
         assert!(err.contains("cannot inspect"), "{err}");
     }
 
+    /// Freshness-modeling systemctl stub: `daemon-reload` arms freshness,
+    /// `show -p ExecStart` answers from the armed state plus the live
+    /// `.network` file (stale until a reload after the new definition
+    /// lands), and `restart` recreates the network with DNSEnabled
+    /// following the LOADED unit, never the `rm` alone.
+    fn freshness_systemctl(
+        root: &std::path::Path,
+        name: &str,
+        sys_log: &std::path::Path,
+        live_net: &std::path::Path,
+        dns_flag: &std::path::Path,
+        reload_flag: &std::path::Path,
+    ) -> String {
+        stub_bin(
+            root,
+            name,
+            &format!(
+                "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == daemon-reload ]]; then touch \"{rel}\"; exit 0; fi\nif [[ \"$1\" == show ]]; then if [[ -f \"{rel}\" && \"$(cat \"{live}\")\" == *DisableDNS=true* ]]; then echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=--disable-dns argv[]=dxp4800-net }}\"; else echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=dxp4800-net }}\"; fi; exit 0; fi\nif [[ \"$2\" == dxp4800-net-network.service ]]; then if [[ -f \"{rel}\" && -f \"{live}\" && \"$(cat \"{live}\")\" == *DisableDNS=true* ]]; then echo false > \"{dns}\"; else echo true > \"{dns}\"; fi; fi\nexit 0",
+                log = sys_log.display(),
+                rel = reload_flag.display(),
+                live = live_net.display(),
+                dns = dns_flag.display(),
+            ),
+        )
+    }
+
     #[test]
     fn bridge_dns_migration_recreates_and_records_receipt() {
         let root = net_root("migrate");
@@ -1018,23 +1192,42 @@ mod tests {
             &root,
             "podman",
             &format!(
-                "if [[ \"$1\" == network && \"$2\" == inspect ]]; then cat \"{f}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then echo \"false\" > \"{f}\"; exit 0; fi\nexit 0",
+                "if [[ \"$1\" == network && \"$2\" == inspect ]]; then cat \"{f}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then exit 0; fi\nexit 0",
                 f = flag.display(),
             ),
         );
         let sys_log = root.join("sys.log");
-        let systemctl = stub_bin(
-            &root,
-            "systemctl",
-            &format!(
-                "echo \"systemctl $*\" >> \"{l}\"\nexit 0",
-                l = sys_log.display()
-            ),
-        );
+        // Stale on-disk link (pre-DisableDNS .network) models the
+        // alpha.16.7 field state: the loaded unit is stale until the
+        // migration places the new definition and reloads.
+        let containers = root.join("containers");
+        std::fs::create_dir_all(&containers).unwrap();
+        let live_net = containers.join("dxp4800-net.network");
+        std::fs::write(
+            &live_net,
+            "[Network]\nDriver=bridge\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
+        let reload_flag = root.join("reloaded");
+        let systemctl =
+            freshness_systemctl(&root, "systemctl", &sys_log, &live_net, &flag, &reload_flag);
+        let new_net = root.join("new-net.network");
+        std::fs::write(
+            &new_net,
+            "[Network]\nDriver=bridge\nDisableDNS=true\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
         let mut receipt = serde_json::Map::new();
         let old_units = vec!["dxp4800-app-dnsapp-aaaa1111.service".to_string()];
-        migrate_bridge_network_for_dns(&podman, &systemctl, &old_units, &mut receipt)
-            .expect("migration must succeed");
+        migrate_bridge_network_for_dns(
+            &podman,
+            &systemctl,
+            &old_units,
+            Some(new_net.as_path()),
+            &containers,
+            &mut receipt,
+        )
+        .expect("migration must succeed");
         let mig = receipt
             .get("bridge_dns_migration")
             .expect("migration must be recorded in the receipt");
@@ -1079,18 +1272,37 @@ mod tests {
             "if [[ \"$1\" == network && \"$2\" == rm ]]; then echo rm-boom >&2; exit 1; fi\nexit 0",
         );
         let sys_log = root.join("sys.log");
-        let systemctl = stub_bin(
+        let containers = root.join("containers");
+        std::fs::create_dir_all(&containers).unwrap();
+        let live_net = containers.join("dxp4800-net.network");
+        let dns_flag = root.join("dns-flag");
+        std::fs::write(&dns_flag, "true").unwrap();
+        let reload_flag = root.join("reloaded");
+        let systemctl = freshness_systemctl(
             &root,
             "systemctl",
-            &format!(
-                "echo \"systemctl $*\" >> \"{l}\"\nexit 0",
-                l = sys_log.display()
-            ),
+            &sys_log,
+            &live_net,
+            &dns_flag,
+            &reload_flag,
         );
+        let new_net = root.join("new-net.network");
+        std::fs::write(
+            &new_net,
+            "[Network]\nDriver=bridge\nDisableDNS=true\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
         let mut receipt = serde_json::Map::new();
         let old_units = vec!["dxp4800-app-dnsapp-aaaa1111.service".to_string()];
-        let err = migrate_bridge_network_for_dns(&podman, &systemctl, &old_units, &mut receipt)
-            .expect_err("failed removal must degrade loud");
+        let err = migrate_bridge_network_for_dns(
+            &podman,
+            &systemctl,
+            &old_units,
+            Some(new_net.as_path()),
+            &containers,
+            &mut receipt,
+        )
+        .expect_err("failed removal must degrade loud");
         assert!(
             err.contains("podman network rm") && err.contains("serving restored"),
             "{err}"
@@ -1111,7 +1323,7 @@ mod tests {
             &root,
             "systemctl-fail",
             &format!(
-                "echo \"systemctl $*\" >> \"{l}\"\nif [[ \"$2\" == dxp4800-app-dnsapp-aaaa1111.service ]]; then exit 1; fi\nexit 0",
+                "echo \"systemctl $*\" >> \"{l}\"\nif [[ \"$1\" == daemon-reload ]]; then exit 0; fi\nif [[ \"$1\" == show ]]; then echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=--disable-dns }}\"; exit 0; fi\nif [[ \"$2\" == dxp4800-app-dnsapp-aaaa1111.service ]]; then exit 1; fi\nexit 0",
                 l = sys_log2.display()
             ),
         );
@@ -1125,9 +1337,15 @@ mod tests {
             ),
         );
         let mut receipt2 = serde_json::Map::new();
-        let err =
-            migrate_bridge_network_for_dns(&podman_log, &systemctl_fail, &old_units, &mut receipt2)
-                .expect_err("failed stop must abort migration");
+        let err = migrate_bridge_network_for_dns(
+            &podman_log,
+            &systemctl_fail,
+            &old_units,
+            Some(new_net.as_path()),
+            &containers,
+            &mut receipt2,
+        )
+        .expect_err("failed stop must abort migration");
         assert!(err.contains("cannot stop old"), "{err}");
         assert!(
             !std::fs::read_to_string(&pod_log)
@@ -1135,6 +1353,78 @@ mod tests {
                 .contains("network rm"),
             "no removal after a stop failure"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_dns_migration_stale_unit_fails_before_any_removal() {
+        // Alpha.16.8 negative cell: the loaded generated service stays
+        // stale (no --disable-dns after reload) — the migration must fail
+        // loud BEFORE stopping old units or removing the network, leaving
+        // the old network and the old serving intact.
+        let root = net_root("migrate-stale");
+        let flag = root.join("dns-flag");
+        std::fs::write(&flag, "true").unwrap();
+        let podman = stub_bin(
+            &root,
+            "podman",
+            &format!(
+                "echo \"podman $*\" >> \"{l}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then cat \"{f}\"; exit 0; fi\nexit 0",
+                l = root.join("pod.log").display(),
+                f = flag.display(),
+            ),
+        );
+        let sys_log = root.join("sys.log");
+        let containers = root.join("containers");
+        std::fs::create_dir_all(&containers).unwrap();
+        let live_net = containers.join("dxp4800-net.network");
+        let stale = "[Network]\nDriver=bridge\nNetworkName=dxp4800-net\n";
+        std::fs::write(&live_net, stale).unwrap();
+        // Reload succeeds, but the manager keeps serving the stale unit:
+        // show never carries --disable-dns.
+        let systemctl = stub_bin(
+            &root,
+            "systemctl",
+            &format!(
+                "echo \"systemctl $*\" >> \"{l}\"\nif [[ \"$1\" == show ]]; then echo \"ExecStart={{ path=/usr/bin/podman ; argv[]=podman argv[]=network argv[]=create argv[]=dxp4800-net }}\"; exit 0; fi\nexit 0",
+                l = sys_log.display()
+            ),
+        );
+        let new_net = root.join("new-net.network");
+        std::fs::write(
+            &new_net,
+            "[Network]\nDriver=bridge\nDisableDNS=true\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
+        let mut receipt = serde_json::Map::new();
+        let old_units = vec!["dxp4800-app-dnsapp-aaaa1111.service".to_string()];
+        let err = migrate_bridge_network_for_dns(
+            &podman,
+            &systemctl,
+            &old_units,
+            Some(new_net.as_path()),
+            &containers,
+            &mut receipt,
+        )
+        .expect_err("stale loaded unit must fail loud before any removal");
+        assert!(
+            err.contains("lacks --disable-dns"),
+            "stale ExecStart must be named: {err}"
+        );
+        assert!(!receipt.contains_key("bridge_dns_migration"));
+        let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+        assert!(
+            !sys_calls.contains("stop dxp4800-app-dnsapp-aaaa1111.service"),
+            "old serving must never stop on a stale unit: {sys_calls}"
+        );
+        let pod_calls = std::fs::read_to_string(root.join("pod.log")).unwrap_or_default();
+        assert!(
+            !pod_calls.contains("network rm"),
+            "live network must never be removed on a stale unit: {pod_calls}"
+        );
+        // The failed refresh restores the previous on-disk definition.
+        assert_eq!(std::fs::read_to_string(&live_net).unwrap(), stale);
+        assert_eq!(std::fs::read_to_string(&flag).unwrap().trim(), "true");
         let _ = std::fs::remove_dir_all(&root);
     }
 
