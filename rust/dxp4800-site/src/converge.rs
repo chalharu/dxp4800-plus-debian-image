@@ -629,15 +629,25 @@ fn quarantine_declaration(
 /// start. Uses the old `apps-manifest.json` plus a filename fallback, and
 /// records the preserved manifest entry in the new generation so repeated
 /// degraded converges keep the app intact across generations.
+///
+/// Returns receipt notes for preserved secrets that end up with no staged
+/// bytes in this generation (neither the fresh render — stripped as part
+/// of the preserve — nor the old generation provides them). Callers must
+/// record these notes loud: the app stays degraded on old serving, and the
+/// reason (which secret, blocked vs contract-failed) must never be silent.
+/// The matching `secret-owners.json` entries are dropped together with the
+/// missing bytes so the baked generation never carries an owner without a
+/// secret (that skew wedged the next same-fingerprint converge at the
+/// generation-reuse gate, one run after the real cause).
 fn preserve_failed_app_artifacts(
     paths: &Paths,
     preserve_apps: &BTreeSet<String>,
     entry_closed_apps: &BTreeSet<String>,
     files: &mut crate::generate::GenFiles,
     data: &Value,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     if preserve_apps.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let old_gen = current_generation(paths);
     let old_snap = old_gen
@@ -662,6 +672,24 @@ fn preserve_failed_app_artifacts(
             .unwrap_or_default(),
         None => Map::new(),
     };
+    // Fresh-rendered secrets owned by a preserved app: the strip below
+    // removes their bytes, so remember them now. Any of these the old
+    // generation cannot restore either must lose its secret-owners entry
+    // as well (owners-without-bytes skew), with a loud receipt note.
+    let mut fresh_owned_secrets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for app in preserve_apps {
+        if let Some(Value::Array(list)) = new_manifest.get(app) {
+            let owned: Vec<String> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|rel| rel.starts_with("secrets/"))
+                .map(str::to_string)
+                .collect();
+            if !owned.is_empty() {
+                fresh_owned_secrets.insert(app.clone(), owned);
+            }
+        }
+    }
     for app in preserve_apps {
         if let Some(Value::Array(list)) = new_manifest.remove(app) {
             for rel in list.iter().filter_map(Value::as_str) {
@@ -771,6 +799,53 @@ fn preserve_failed_app_artifacts(
             );
         }
     }
+    // Owners/render invariant: every secret-owners entry must have staged
+    // bytes in this generation. The strip above removed the preserved apps'
+    // fresh secret bytes; when the old generation could not restore one
+    // either, drop its owners entry too (keeping it would bake an
+    // owner-without-secret skew that wedges the next same-fingerprint
+    // converge at the reuse gate) and report it loud with the reason.
+    let mut preserve_notes: Vec<String> = Vec::new();
+    {
+        let mut owners = files
+            .get("secret-owners.json")
+            .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut dropped_any = false;
+        for (app, rels) in &fresh_owned_secrets {
+            let blocked = entry_closed_apps.contains(app);
+            for rel in rels {
+                if files.contains_key(rel) {
+                    continue;
+                }
+                if owners.remove(rel).is_some() {
+                    dropped_any = true;
+                }
+                preserve_notes.push(format!(
+                    "preserved {app} from the old generation: {rel} has no staged bytes in this generation (fresh render stripped, old generation lacks it; app stays {})",
+                    if blocked {
+                        "blocked on its mount/host-path/hold — see the blocked notes, old serving kept"
+                    } else {
+                        "contract-failed — see apps_contract_failed, old serving kept"
+                    }
+                ));
+            }
+        }
+        if dropped_any {
+            if owners.is_empty() {
+                files.remove("secret-owners.json");
+            } else {
+                files.insert(
+                    "secret-owners.json".to_string(),
+                    (
+                        dxp4800_core::json_sorted_string(&Value::Object(owners)).into_bytes(),
+                        0o644,
+                    ),
+                );
+            }
+        }
+    }
     // Merge the preserved app's old entry spec back into the new entry plan
     // and re-render nftables so DNAT for the still-running old generation is
     // preserved (and the new-generation IP is never committed for it).
@@ -856,7 +931,7 @@ fn preserve_failed_app_artifacts(
             );
         }
     }
-    Ok(())
+    Ok(preserve_notes)
 }
 
 fn converge(
@@ -1902,22 +1977,33 @@ fn converge(
                     .collect(),
             ),
         );
-        if let Err(e) = preserve_failed_app_artifacts(
+        match preserve_failed_app_artifacts(
             paths,
             &preserve_apps,
             &lifecycle_blocked,
             &mut files,
             &data,
         ) {
-            err(&format!(
-                "failed to preserve old app artifacts: {e} (old generation kept)"
-            ));
-            refuse(receipt, &format!("preserve failed app artifacts: {e}"));
-            if dry_run {
+            Ok(preserve_notes) => {
+                // A preserved app whose secret ends up with no staged
+                // bytes in this generation must say so with its reason —
+                // never a silent per-secret drop (alpha.16.8 field: the
+                // missing service secret had no app_errors/notes entry).
+                for n in preserve_notes {
+                    note(receipt, &n);
+                }
+            }
+            Err(e) => {
+                err(&format!(
+                    "failed to preserve old app artifacts: {e} (old generation kept)"
+                ));
+                refuse(receipt, &format!("preserve failed app artifacts: {e}"));
+                if dry_run {
+                    return 1;
+                }
+                write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
                 return 1;
             }
-            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
-            return 1;
         }
     }
     let mut fingerprint = crate::generate::generation_fingerprint(&files);
@@ -2813,8 +2899,13 @@ mod tests {
         });
         let mut preserve: BTreeSet<String> = BTreeSet::new();
         preserve.insert("dnsapp".to_string());
-        preserve_failed_app_artifacts(&paths, &preserve, &BTreeSet::new(), &mut files, &data)
-            .expect("preserve must succeed");
+        let preserve_notes =
+            preserve_failed_app_artifacts(&paths, &preserve, &BTreeSet::new(), &mut files, &data)
+                .expect("preserve must succeed");
+        assert!(
+            preserve_notes.is_empty(),
+            "no secret lost its bytes here: {preserve_notes:?}"
+        );
         let (net, _) = files
             .get("quadlets/dxp4800-net.network")
             .expect("preserve must render the bridge network unit");
@@ -2833,6 +2924,91 @@ mod tests {
         assert!(
             plan.get("dnsapp").is_some(),
             "old entry spec must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Alpha.16.9 指摘1: preserving a blocked app must never bake an
+    /// owner-without-secret skew. Fresh files carry the app's secret,
+    /// quadlet, manifest and owners entries (the healthy render — the
+    /// envelope decrypted fine); the old generation has nothing to
+    /// restore (the field state: the previous skewed write never
+    /// contained it). The preserve must drop the orphan owners entry
+    /// and report the loss loud with its reason. Pre-fix this cell
+    /// fails: the bytes are stripped while secret-owners.json keeps
+    /// the entry, and the next same-fingerprint converge would wedge
+    /// at the reuse gate.
+    #[test]
+    fn preserve_blocked_app_without_secret_syncs_owners_and_reports_loud() {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-preserve-skew-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // No `current` generation: the old snapshot is empty, so the
+        // preserve cannot restore anything (field state).
+        let paths = test_paths(&root);
+        let mut files: crate::generate::GenFiles = BTreeMap::new();
+        files.insert(
+            "apps-manifest.json".to_string(),
+            (
+                dxp4800_core::json_sorted_string(&serde_json::json!({
+                    "svc": ["quadlets/dxp4800-app-svc-inst.container", "secrets/svc.env", "contracts/svc.json"],
+                }))
+                .into_bytes(),
+                0o644,
+            ),
+        );
+        files.insert(
+            "quadlets/dxp4800-app-svc-inst.container".to_string(),
+            (b"ContainerName=dxp4800-app-svc-inst\n".to_vec(), 0o644),
+        );
+        files.insert(
+            "secrets/svc.env".to_string(),
+            (b"SVC_KEY=s3cr3t\n".to_vec(), 0o600),
+        );
+        files.insert("contracts/svc.json".to_string(), (b"{}".to_vec(), 0o600));
+        files.insert(
+            crate::generate::SECRET_OWNERS_FILE.to_string(),
+            (b"{\"secrets/svc.env\": 1732}".to_vec(), 0o644),
+        );
+        let data = serde_json::json!({
+            "system": {"network": {"interfaces": {
+                "enp6s0": {"address": "203.0.113.12/24"},
+            }}},
+        });
+        let mut preserve: BTreeSet<String> = BTreeSet::new();
+        preserve.insert("svc".to_string());
+        // Blocked (mount/host-path/hold), not contract-failed.
+        let mut blocked: BTreeSet<String> = BTreeSet::new();
+        blocked.insert("svc".to_string());
+        let notes = preserve_failed_app_artifacts(&paths, &preserve, &blocked, &mut files, &data)
+            .expect("preserve must succeed");
+        assert!(
+            !files.contains_key("secrets/svc.env"),
+            "stripped secret must not come back without an old generation"
+        );
+        assert!(
+            !files.contains_key("quadlets/dxp4800-app-svc-inst.container"),
+            "stripped quadlet must not come back without an old generation"
+        );
+        let owners: Value = files
+            .get(crate::generate::SECRET_OWNERS_FILE)
+            .map(|(b, _)| serde_json::from_slice(b).unwrap())
+            .unwrap_or(Value::Null);
+        assert!(
+            owners.get("secrets/svc.env").is_none(),
+            "orphan owners entry must go with the missing bytes: {owners}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("secrets/svc.env")
+                && n.contains("svc")
+                && n.contains("blocked")),
+            "loss must be loud with app, secret and blocked reason: {notes:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

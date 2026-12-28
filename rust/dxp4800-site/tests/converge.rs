@@ -5215,6 +5215,184 @@ fn versitygw_without_secrets_fails_closed() {
 }
 
 #[test]
+fn blocked_versitygw_stays_loud_without_owner_secret_skew_or_reuse_wedge() {
+    // Alpha.16.9 指摘1 field repro (nas102 alpha.16.8): the versitygw
+    // envelope decrypts fine (both required keys present) but the app is
+    // lifecycle-blocked (its host paths are absent until the datasets
+    // mount / the lego bundle lands). The preserve used to strip the
+    // freshly-rendered secret bytes while keeping the secret-owners
+    // entry, baking an owner-without-secret generation; the NEXT
+    // same-declaration converge then wedged at the reuse gate with
+    // "expected secrets file secrets/versitygw.env missing" (phase 0,
+    // before datasets mount), degrading every counted boot until the
+    // declaration was quarantined and fetch refused it. Fixed behavior:
+    // the orphan owners entry is dropped with a loud per-secret receipt
+    // note, and the retry converges the same degraded way (no wedge).
+    // Pre-fix this cell fails twice: the receipt names no per-secret
+    // reason, and the retry dies at the reuse gate.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.bin.join("sops"),
+        format!(
+            "#!/usr/bin/env bash\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}ROOT_ACCESS_KEY_ID=root-user-9\nROOT_SECRET_ACCESS_KEY=root-pass-9\nDOTENV_EOF\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "versitygw",
+        "image": format!("ghcr.io/chalharu/dxp4800-versitygw@sha256:{DIGEST_B}"),
+        "enabled": true,
+        "secrets_ref": "secrets/versitygw.sops.yaml",
+    }));
+    std::fs::write(fx.user.join("secrets/versitygw.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    let (_code1, stdout1, stderr1) = fx.run_converge_env(&config, &[], &env);
+    let combined1 = format!("{stdout1}{stderr1}");
+    let rec1 = latest_receipt(&fx.state, "converge-*.json");
+    let blocked = rec1["apps_blocked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        blocked.iter().any(|v| v.as_str() == Some("versitygw")),
+        "versitygw must be reported blocked: {combined1}"
+    );
+    let notes1 = serde_json::to_string(&rec1["notes"]).unwrap_or_default();
+    assert!(
+        notes1.contains("secrets/versitygw.env") && notes1.contains("has no staged bytes"),
+        "preserved secret loss must be loud with its reason: {notes1}"
+    );
+    // The baked generation must not carry the skew in either direction.
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    let fp = rec1["generation_fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!fp.is_empty(), "fingerprint must be recorded: {combined1}");
+    let gen_dir = fx.system.join(format!("gen-{}-{}", &sha[..12], &fp[..12]));
+    assert!(gen_dir.is_dir(), "generation must be staged: {combined1}");
+    assert!(
+        !gen_dir.join("secrets/versitygw.env").is_file(),
+        "blocked app keeps old serving; its secret must not be fabricated"
+    );
+    if let Ok(owners_raw) = std::fs::read_to_string(gen_dir.join("secret-owners.json")) {
+        let owners: Value = serde_json::from_str(&owners_raw).unwrap();
+        assert!(
+            owners.get("secrets/versitygw.env").is_none(),
+            "owners must not list a secret with no bytes: {owners_raw}"
+        );
+    }
+    // Same declaration again: the retry must converge the same degraded
+    // way, never wedge at the reuse gate one run later.
+    let (_code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        !combined2.contains("expected secrets file"),
+        "retry must not wedge at the reuse gate: {combined2}"
+    );
+}
+
+#[test]
+fn healthy_versitygw_stages_quadlet_and_secret_together() {
+    // Alpha.16.9 指摘1 normal path: with a healthy envelope and no
+    // lifecycle block, the versitygw quadlet AND secrets/versitygw.env
+    // are both staged, and the owners/manifest entries agree with the
+    // bytes on disk.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.bin.join("sops"),
+        format!(
+            "#!/usr/bin/env bash\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}ROOT_ACCESS_KEY_ID=root-user-9\nROOT_SECRET_ACCESS_KEY=root-pass-9\nDOTENV_EOF\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "versitygw",
+        "image": format!("ghcr.io/chalharu/dxp4800-versitygw@sha256:{DIGEST_B}"),
+        "enabled": true,
+        "secrets_ref": "secrets/versitygw.sops.yaml",
+    }));
+    std::fs::write(fx.user.join("secrets/versitygw.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    let combined = format!("{stdout}{stderr}");
+    if euid_root {
+        // Without the lego bundle the run fails loud at the versitygw-le
+        // cert monitor, but the candidate generation stays staged: both
+        // the quadlet and the secret must be in it, consistently owned.
+        let gen_name: String = match std::fs::read_link(fx.system.join("current")) {
+            Ok(p) => p.file_name().unwrap().to_string_lossy().into_owned(),
+            Err(_) => std::fs::read_dir(&fx.system)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|n| fx.system.join(n).join("secrets/versitygw.env").is_file())
+                .expect("candidate generation must keep the staged secret"),
+        };
+        let gen_dir = fx.system.join(&gen_name);
+        assert!(
+            gen_quadlet(&fx, &gen_name, "versitygw").is_file(),
+            "healthy versitygw must stage its quadlet"
+        );
+        let body = std::fs::read_to_string(gen_dir.join("secrets/versitygw.env")).unwrap();
+        assert!(
+            body.contains("ROOT_ACCESS_KEY_ID=") && body.contains("ROOT_SECRET_ACCESS_KEY="),
+            "staged secret must carry both required keys: {body:?}"
+        );
+        let owners: Value = serde_json::from_str(
+            &std::fs::read_to_string(gen_dir.join("secret-owners.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            owners.get("secrets/versitygw.env").is_some(),
+            "owners must list the staged secret: {owners}"
+        );
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(gen_dir.join("apps-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let owned = manifest["versitygw"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            owned
+                .iter()
+                .any(|v| v.as_str() == Some("secrets/versitygw.env")),
+            "manifest must own the staged secret: {manifest}"
+        );
+        assert!(
+            owned.iter().any(|v| v
+                .as_str()
+                .is_some_and(|s| s.starts_with("quadlets/dxp4800-app-versitygw-"))),
+            "manifest must own the staged quadlet: {manifest}"
+        );
+    } else {
+        assert_ne!(
+            code, 0,
+            "non-root staging without chown privilege must fail loud: {combined}"
+        );
+        assert!(
+            combined.contains("chown") && combined.contains("1732"),
+            "refusal must name the failed chown and the wanted uid: {combined}"
+        );
+    }
+}
+
+#[test]
 fn fast_path_probes_instance_suffixed_service_unit() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
@@ -17261,6 +17439,46 @@ fn lift_stale_quarantines_matrix() {
     let kept2 = dxp4800_site::converge_support::lift_stale_quarantines(&root, Some(""));
     assert!(kept2.is_empty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn old_base_quarantine_lifts_for_one_retry_on_new_base() {
+    // Alpha.16.9: the nas102 alpha.16.8 declaration was quarantined by a
+    // counted-boot rejection recorded under the OLD running base. The
+    // fixed OS image carries a new IMAGE_VERSION (hence a new running
+    // base), so both fetch and converge must lift that marker for
+    // exactly one loud retry — the same declaration is re-evaluated
+    // instead of refused forever as a quarantined declaration
+    // generation (NAS-30/33).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"smart","image":format!("ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    // Counted-boot-rejection marker recorded under the previous base.
+    std::fs::write(
+        fx.state.join(format!("quarantine-decl-{}.json", &sha[..12])),
+        json!({"sha": sha, "reason": "counted boot rollback / gate rejected the declared base generation", "quarantined_at": "t", "base": "0.1.0-alpha.12"}).to_string(),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.state
+            .join(format!("quarantine-decl-{}.json", &sha[..12]))
+            .exists(),
+        "quarantine recorded under the old base must lift for one retry on the new base"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let notes = serde_json::to_string(&rec["notes"]).unwrap_or_default();
+    assert!(
+        notes.contains("quarantine lifted"),
+        "the lift must be loud in the receipt: {notes}"
+    );
 }
 
 // ================= NAS-38 A案: DisableDNS + site宣言DNS =================

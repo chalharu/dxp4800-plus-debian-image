@@ -112,6 +112,22 @@ pub fn write_generation(
     meta: &Map<String, Value>,
     repairs: &mut Vec<String>,
 ) -> Result<PathBuf, String> {
+    // Alpha.16.9 owners/render invariant: every secret-owners.json entry
+    // must have staged bytes in this render. A skew here (owner without a
+    // secret — baked e.g. by preserving a blocked app whose fresh secret
+    // was stripped while the old generation could not restore it either)
+    // used to be written to disk silently and wedge only the NEXT
+    // same-fingerprint converge at the reuse gate ("expected secrets file
+    // ... missing"), one run after the real cause and past any chance to
+    // name it. Fail loud BEFORE any generation bytes are written instead;
+    // the old generation stays serving.
+    for (rel, _) in crate::generate::secret_ownership_plan(files) {
+        if !files.contains_key(&rel) {
+            return Err(format!(
+                "generation staging failed: secret owner without staged secret {rel} (render/preserve skew: {rel} is owned but has no bytes in this generation; refusing to write a corrupt generation — see the receipt app_errors/blocked/preserved notes for which app lost it)"
+            ));
+        }
+    }
     let fingerprint = meta
         .get("fingerprint")
         .and_then(Value::as_str)
@@ -2984,7 +3000,19 @@ mod tests {
 
     fn euid() -> u32 {
         use std::os::unix::fs::MetadataExt as _;
-        let probe = std::env::temp_dir().join(format!("dxp4800-euid-probe-{}", std::process::id()));
+        // Unique probe per call: parallel tests share the process id,
+        // and a shared probe name lets one test's cleanup win the
+        // write/stat race, pushing the other onto the unwrap_or(0)
+        // fallback (spurious uid 0, chown failure).
+        let probe = std::env::temp_dir().join(format!(
+            "dxp4800-euid-probe-{}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::thread::current().id()
+        ));
         std::fs::write(&probe, b"x").unwrap();
         let uid = std::fs::metadata(&probe).map(|m| m.uid()).unwrap_or(0);
         let _ = std::fs::remove_file(&probe);
@@ -3070,9 +3098,13 @@ mod tests {
 
     #[test]
     fn generation_reuse_missing_envelope_secret_still_fails_loud() {
-        // Alpha.16.8 指摘2 negative: a secret the fresh render does not
-        // carry either (envelope itself unavailable; owners/file skew)
-        // still fails loud, and the old generation dir is untouched.
+        // Alpha.16.8 指摘2 negative, hardened in alpha.16.9: a secret the
+        // fresh render does not carry either (envelope itself unavailable;
+        // owners/file skew) still fails loud, and the old generation dir
+        // is untouched. Since alpha.16.9 the owners/render skew is caught
+        // by the staging gate BEFORE any generation bytes are written
+        // (never carried into the swap/reuse path), so this shape now
+        // fails at staging with the skew named.
         let root = std::env::temp_dir().join(format!(
             "dxp4800-gen-noenv-{}-{}",
             std::process::id(),
@@ -3113,7 +3145,7 @@ mod tests {
         let err = write_generation(&paths, &files, &meta, &mut repairs)
             .expect_err("missing-from-render secret must fail loud");
         assert!(
-            err.contains("expected secrets file secrets/gone.env missing"),
+            err.contains("secret owner without staged secret secrets/gone.env"),
             "{err}"
         );
         assert!(repairs.is_empty());
@@ -3127,6 +3159,57 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(before, after, "old generation must be untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_gate_rejects_owner_without_secret_before_any_write() {
+        // Alpha.16.9 指摘1 negative: an owners/render skew must fail
+        // loud at staging, BEFORE any generation bytes hit the disk —
+        // never baked silently for the next same-fingerprint converge
+        // to trip over at the reuse gate. Pre-fix this cell fails: the
+        // fresh write succeeds and the skewed generation lands on disk.
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-gen-stagegate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = test_paths(&root);
+        let uid = euid();
+        // Healthy service secret plus one skewed entry (owner, no bytes).
+        let mut files = files_with_secret(uid, b"SVC_KEY=repair-gate-1\n");
+        files.insert(
+            crate::generate::SECRET_OWNERS_FILE.to_string(),
+            (
+                format!("{{\"secrets/svc.env\": {uid}, \"secrets/ghost.env\": {uid}}}")
+                    .into_bytes(),
+                0o644,
+            ),
+        );
+        let meta = meta_for(&files);
+        let mut repairs = Vec::new();
+        let err = write_generation(&paths, &files, &meta, &mut repairs)
+            .expect_err("owner without staged secret must fail loud at staging");
+        assert!(
+            err.contains("secret owner without staged secret secrets/ghost.env"),
+            "{err}"
+        );
+        assert!(repairs.is_empty());
+        let staged: Vec<String> = std::fs::read_dir(&paths.system_persist)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            staged.is_empty(),
+            "skewed generation must not be written at all: {staged:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
