@@ -639,10 +639,16 @@ fn publish_bundle(out_dir: &str, svc: &str, staging: &str) -> Result<(), String>
         return Ok(());
     }
     let prev = format!("{svc_dir}.prev");
-    if Path::new(&svc_dir).is_dir() {
+    // ensure_service pre-creates the (empty) live dir before issuance,
+    // so "directory exists" is not proof of a previous generation: only
+    // rotate when a live bundle (at least its leaf) is actually there.
+    // A fresh publish onto an empty dir must leave no .prev behind.
+    if Path::new(&svc_dir).join("cert.pem").is_file() {
         let _ = fs::remove_dir_all(&prev);
         fs::rename(&svc_dir, &prev)
             .map_err(|e| format!("cannot rotate the live bundle to {prev}: {e}"))?;
+    } else {
+        let _ = fs::remove_dir_all(&svc_dir);
     }
     fs::rename(staging, &svc_dir)
         .map_err(|e| format!("cannot publish the staged bundle for {svc}: {e}"))?;
@@ -1405,6 +1411,9 @@ mod tests {
         // publish_bundle takes the parent out dir (svc_dir = out/svc).
         fs::create_dir_all(&base).unwrap();
         let out = base.clone();
+        // ensure_service pre-creates the (empty) live dir before
+        // issuance: a fresh publish onto it must still leave no .prev.
+        fs::create_dir_all(format!("{out}/svc")).unwrap();
         publish_bundle(&out, "svc", &staging).unwrap();
         assert!(!Path::new(&format!("{out}/svc.prev")).exists());
         // Identical re-publish: no churn, no .prev created.
