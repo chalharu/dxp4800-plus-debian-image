@@ -4528,7 +4528,7 @@ fn newcomer_probe_failure_keeps_healthy_switches_without_churn() {
         "keepapp",
         &format!("ghcr.io/chalharu/dxp4800-keepapp@sha256:{DIGEST_A}"),
         &keep_old_ip,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"] = json!([
         {"name":"keepapp","image":format!("ghcr.io/chalharu/dxp4800-keepapp@sha256:{keep_b}"),"enabled":true},
@@ -6802,13 +6802,15 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         }
         let quad = dxp4800_site::generate::render_app_quadlet(
             &app,
-            &dxp4800_site::entry::container_dns_servers(&doc),
+            &dxp4800_site::entry::container_dns_servers(&doc)
+                .expect("site DNS fixture must be valid"),
         )
         .unwrap_or_else(|e| panic!("render {name}: {e}"));
         let instance = dxp4800_site::entry::instance_id_with_dns(
             &app,
             &decl,
-            &dxp4800_site::entry::container_dns_servers(&doc),
+            &dxp4800_site::entry::container_dns_servers(&doc)
+                .expect("site DNS fixture must be valid"),
         );
         std::fs::write(
             units.join(format!("dxp4800-app-{name}-{instance}.container")),
@@ -6899,7 +6901,8 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         let instance = dxp4800_site::entry::instance_id_with_dns(
             &app,
             &decl,
-            &dxp4800_site::entry::container_dns_servers(&doc),
+            &dxp4800_site::entry::container_dns_servers(&doc)
+                .expect("site DNS fixture must be valid"),
         );
         let unit = out.join(format!("dxp4800-app-{name}-{instance}.service"));
         assert!(
@@ -8152,7 +8155,7 @@ fn blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_an
         "blueapp",
         &format!("ghcr.io/chalharu/dxp4800-blueapp@sha256:{DIGEST_A}"),
         &ip1,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-blueapp@sha256:{blueapp_b}"
@@ -8245,7 +8248,7 @@ fn blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_
         "rbdirect",
         &format!("ghcr.io/chalharu/dxp4800-rbdirect@sha256:{DIGEST_A}"),
         &old_ip,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-rbdirect@sha256:{rbdirect_b}"
@@ -8380,7 +8383,7 @@ fn blue_green_entry_probe_failure_restores_old_dnat_stops_new_and_keeps_old() {
         "rbentry",
         &format!("ghcr.io/chalharu/dxp4800-rbentry@sha256:{DIGEST_A}"),
         &old_ip,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-rbentry@sha256:{rbentry_b}"
@@ -8597,7 +8600,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -8969,7 +8972,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{ctdbapp_b}"
@@ -13142,14 +13145,14 @@ fn degraded_terminal_discriminates_keep_old_refusal_from_closed_unrestorable() {
         "refb",
         &format!("ghcr.io/chalharu/dxp4800-refb@sha256:{DIGEST_A}"),
         &refb_ip,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     let rstb_b = pick_noncolliding_digest(
         &cdir.join("contracts-rstb/dxp4800-rstb.app.yaml"),
         "rstb",
         &format!("ghcr.io/chalharu/dxp4800-rstb@sha256:{DIGEST_A}"),
         &rstb_ip,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     // Second run: refb's old unit stays active after the switch stops it
     // (returned old → pre-start refusal + closed classification); every
@@ -14664,11 +14667,15 @@ fn rollback_restore_failure_applies_closed_view_live_pre_commit() {
         } else {
             "echo apply-failed >&2; exit 1".to_string()
         };
+        // A1/NAS-43: expand the tail BEFORE substituting paths — the
+        // tail itself carries an `__APPLIED__` placeholder, and expanding
+        // it after the path substitution leaves a literal relative
+        // `__APPLIED__` in the stub that pollutes the working tree.
         let nft_body = "echo \"nft $*\" >> \"__CALLS__\"\nif [[ \"$1\" == -f ]]; then\n  if [[ \"$2\" == *rollback* ]]; then echo restore-failed >&2; exit 1; fi\n  __APPLY_TAIL__\nfi\nif [[ \"$1\" == delete ]]; then : > \"__APPLIED__\"; exit 0; fi\nexit 0\n"
             .to_string()
+        .replace("__APPLY_TAIL__", &apply_tail)
         .replace("__CALLS__", &fx.calls.to_string_lossy())
-        .replace("__APPLIED__", &applied.to_string_lossy())
-        .replace("__APPLY_TAIL__", &apply_tail);
+        .replace("__APPLIED__", &applied.to_string_lossy());
         write_stub(&fx.tmp.join("nft"), &nft_body);
         std::fs::write(&fx.calls, "").unwrap();
         let config2 = fx.write_config(&doc);
@@ -14847,7 +14854,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -15593,7 +15600,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -15814,7 +15821,7 @@ entry:
         "ctdbapp",
         &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
         &ip_a,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
@@ -16036,7 +16043,7 @@ entry:
         "ctdbretry",
         &format!("ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{DIGEST_A}"),
         &ip_a,
-        &dxp4800_site::entry::container_dns_servers(&doc),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
     );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{digest_b}"
@@ -17541,7 +17548,8 @@ fn nas38_bridge_quadlets_render_site_dns_in_order() {
     // servers first (wlan0 repeats 172.17.10.41), then wlan0's 1.1.1.1 —
     // including the dhcp interface's declaration.
     let doc = nas38_dns_doc();
-    let dns = dxp4800_site::entry::container_dns_servers(&doc);
+    let dns =
+        dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid");
     assert_eq!(dns, vec!["172.17.10.41", "2001:db8::1", "1.1.1.1"]);
     let user = std::env::temp_dir().join(format!(
         "nas38-user-{}-{}",
@@ -17653,6 +17661,37 @@ fn nas38_no_bridge_apps_needs_no_dns() {
         let res = dxp4800_site::generate::render_app_quadlet(&app, &[v.to_string()]);
         assert!(res.is_err(), "DNS value {v:?} must be refused");
     }
+    nas38_contract_restore(saved_contract);
+}
+
+#[test]
+fn nas38_partial_invalid_dns_fails_render_loud() {
+    // A3 negative: one bad server among good ones must fail the render
+    // loud (never a silent partial drop). Pre-fix this cell fails: the
+    // bad value is skipped and both renders succeed without it.
+    let (_lock, saved_contract) = nas38_contract_guard();
+    let mut doc = nas38_dns_doc();
+    doc["system"]["network"]["interfaces"]["eth0"]["dns"] = json!(["172.17.10.41", "not-an-ip"]);
+    let user = std::env::temp_dir();
+    let err = dxp4800_site::generate::gen_apps(&doc, &user.to_string_lossy())
+        .expect_err("partial invalid DNS must fail the app render loud");
+    assert!(
+        err.contains("not-an-ip"),
+        "render error must name the bad value: {err}"
+    );
+    // The entry path withholds every spec loudly as well.
+    let store = dxp4800_site::app_contract::ContractStore::default();
+    let (files, errors) = dxp4800_site::generate::gen_entry_with_store(&doc, &store)
+        .expect("entry render reports per-app errors in-band");
+    assert!(
+        files.is_empty(),
+        "no entry files may render over unverified DNS: {:?}",
+        files.keys()
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("not-an-ip")),
+        "entry errors must name the bad value: {errors:?}"
+    );
     nas38_contract_restore(saved_contract);
 }
 
@@ -18039,9 +18078,18 @@ fn nas38_dns_migration_stale_loaded_unit_blocks_bridge_apps_loud() {
         joined.contains("lacks --disable-dns"),
         "stale loaded unit must fail loud with the ExecStart proof: {joined}"
     );
+    // A4: a refused migration records its attempt (stage + reason),
+    // told apart from "no migration attempted".
+    let mig = receipt
+        .get("bridge_dns_migration")
+        .expect("refused migration must record its attempt in the receipt");
+    assert_eq!(mig.pointer("/ok"), Some(&json!(false)));
+    assert_eq!(mig.pointer("/stage"), Some(&json!("freshness-gate")));
     assert!(
-        !receipt.contains_key("bridge_dns_migration"),
-        "a refused migration records no success"
+        mig.pointer("/error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("lacks --disable-dns")),
+        "attempt record must carry the failure reason: {mig}"
     );
     let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
     assert!(

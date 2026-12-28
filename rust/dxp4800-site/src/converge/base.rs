@@ -877,16 +877,27 @@ fn adopt_healed_render(
     *files = new_files;
     let mut new_preserve: BTreeSet<String> = new_failed.clone();
     new_preserve.extend(new_blocked.iter().cloned());
-    if !new_preserve.is_empty()
-        && let Err(e) =
-            super::preserve_failed_app_artifacts(paths, &new_preserve, &new_blocked, files, data)
-    {
-        return Err((
-            format!(
-                "{context} re-render preserve failed ({e}); refusing to switch on a half-preserved candidate"
-            ),
-            "dxp4800 converge failed (preserve)".to_string(),
-        ));
+    if !new_preserve.is_empty() {
+        match super::preserve_failed_app_artifacts(paths, &new_preserve, &new_blocked, files, data)
+        {
+            Ok(preserve_notes) => {
+                // NAS-44: the heal path must propagate per-secret preserve
+                // notes exactly like the normal path (converge.rs): a
+                // secret that ends up with no staged bytes here must say
+                // so with its reason, never drop silently.
+                for n in preserve_notes {
+                    note(receipt, &n);
+                }
+            }
+            Err(e) => {
+                return Err((
+                    format!(
+                        "{context} re-render preserve failed ({e}); refusing to switch on a half-preserved candidate"
+                    ),
+                    "dxp4800 converge failed (preserve)".to_string(),
+                ));
+            }
+        }
     }
     degraded_errors.retain(|e| {
         heal_error_owner(e)
@@ -1728,11 +1739,23 @@ pub(super) fn phase_zero(
                 if !healed.is_empty() {
                     let mut healed_list: Vec<String> = healed.iter().cloned().collect();
                     healed_list.sort();
-                    let reblocked = crate::lifecycle::blocked_app_names(
+                    // A3: invalid DNS fails the heal loud (never healed
+                    // onto silently replanned units).
+                    let reblocked = match crate::lifecycle::blocked_app_names(
                         data,
                         &paths.user_persist,
                         &paths.state_dir,
-                    );
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            fail!(
+                                &format!(
+                                    "post-pull blocked refresh failed ({e}); refusing heal on unverified DNS"
+                                ),
+                                "dxp4800 converge failed (heal)"
+                            );
+                        }
+                    };
                     match adopt_healed_render(
                         paths,
                         data,
@@ -1798,8 +1821,23 @@ pub(super) fn phase_zero(
     // contract failure appears, so the candidate self-recovers in the
     // same run instead of failing the pre-start gate on every boot.
     {
-        let post_blocked =
-            crate::lifecycle::blocked_app_names(data, &paths.user_persist, &paths.state_dir);
+        // A3: invalid DNS fails the heal loud (never healed onto
+        // silently replanned units).
+        let post_blocked = match crate::lifecycle::blocked_app_names(
+            data,
+            &paths.user_persist,
+            &paths.state_dir,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                fail!(
+                    &format!(
+                        "post-datasets blocked refresh failed ({e}); refusing heal on unverified DNS"
+                    ),
+                    "dxp4800 converge failed (heal)"
+                );
+            }
+        };
         if post_blocked.len() < cur_blocked.len()
             && post_blocked.iter().all(|n| cur_blocked.contains(n))
         {
@@ -3159,6 +3197,121 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(before, after, "old generation must be untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_healed_render_propagates_preserve_notes_to_receipt() {
+        // NAS-44: the heal path must propagate per-secret preserve notes
+        // exactly like the normal path. The re-render heals nothing for
+        // svc (still blocked); its fresh secret bytes are stripped by the
+        // preserve and the old generation cannot restore them, so the
+        // receipt must carry the per-secret reason. Pre-fix this cell
+        // fails: the notes are dropped and the receipt stays silent.
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-heal-notes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut paths = test_paths(&root);
+        // No old generation: nothing can restore the stripped secret
+        // (the field state). /bin/true stands in for early-config replay
+        // (args ignored, exit 0) so no fixture env is needed.
+        paths.early_config = "/bin/true".to_string();
+        let mut new_files: crate::generate::GenFiles = BTreeMap::new();
+        new_files.insert(
+            "apps-manifest.json".to_string(),
+            (
+                dxp4800_core::json_sorted_string(&serde_json::json!({
+                    "svc": ["quadlets/dxp4800-app-svc-inst.container", "secrets/svc.env"],
+                }))
+                .into_bytes(),
+                0o644,
+            ),
+        );
+        new_files.insert(
+            "quadlets/dxp4800-app-svc-inst.container".to_string(),
+            (b"ContainerName=dxp4800-app-svc-inst\n".to_vec(), 0o644),
+        );
+        new_files.insert(
+            "secrets/svc.env".to_string(),
+            (b"SVC_KEY=s3cr3t\n".to_vec(), 0o600),
+        );
+        new_files.insert(
+            crate::generate::SECRET_OWNERS_FILE.to_string(),
+            (b"{\"secrets/svc.env\": 1732}".to_vec(), 0o644),
+        );
+        let data = serde_json::json!({
+            "system": {"network": {"interfaces": {
+                "enp6s0": {"address": "203.0.113.12/24"},
+            }}},
+        });
+        let mut receipt = serde_json::Map::new();
+        receipt.insert("notes".to_string(), Value::Array(vec![]));
+        let mut meta = meta_for(&new_files);
+        let mut files: crate::generate::GenFiles = BTreeMap::new();
+        let mut fingerprint = String::new();
+        let mut changed: Vec<String> = Vec::new();
+        let mut gen_dir = PathBuf::new();
+        let mut degraded_errors = vec!["app svc: stale blocked error".to_string()];
+        let mut fail_candidate_root: Option<PathBuf> = None;
+        let mut production_guard: Option<CandidateProductionGuard> = None;
+        let mut new_failed = BTreeSet::new();
+        new_failed.insert("svc".to_string());
+        let mut new_blocked = BTreeSet::new();
+        new_blocked.insert("svc".to_string());
+        let mut healed_contract = BTreeSet::new();
+        healed_contract.insert("svc".to_string());
+        let adopted = adopt_healed_render(
+            &paths,
+            &data,
+            &mut receipt,
+            &mut meta,
+            &mut files,
+            new_files,
+            &["app svc: fresh blocked error".to_string()],
+            new_failed,
+            new_blocked,
+            &healed_contract,
+            vec!["svc".to_string()],
+            "test-heal",
+            &mut fingerprint,
+            &mut changed,
+            &mut gen_dir,
+            None,
+            &mut degraded_errors,
+            None,
+            &mut fail_candidate_root,
+            &mut production_guard,
+        )
+        .expect("heal adopt must succeed");
+        assert_eq!(
+            adopted.failed,
+            BTreeSet::from(["svc".to_string()]),
+            "still-failing set must survive the heal"
+        );
+        assert_eq!(
+            degraded_errors,
+            vec!["app svc: fresh blocked error".to_string()],
+            "healed-contract errors must be replaced by the re-render report"
+        );
+        let notes = receipt
+            .get("notes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            notes.iter().any(|n| {
+                let s = n.as_str().unwrap_or("");
+                s.contains("secrets/svc.env") && s.contains("svc") && s.contains("blocked")
+            }),
+            "receipt must carry the per-secret preserve reason: {notes:?}"
+        );
+        assert!(gen_dir.is_dir(), "healed generation must be written");
         let _ = std::fs::remove_dir_all(&root);
     }
 

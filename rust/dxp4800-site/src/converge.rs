@@ -1940,11 +1940,30 @@ fn converge(
             ),
         );
     }
+    // A3: lifecycle planning fails loud on invalid container DNS (never
+    // silently planned without it). Schema validation already rejects bad
+    // DNS earlier; this is the second defense for direct callers.
     let lifecycle_blocked: BTreeSet<String> = if forward_base_only {
         BTreeSet::new()
     } else {
-        let reasons =
-            crate::lifecycle::blocked_app_reasons(&data, &paths.user_persist, &paths.state_dir);
+        let reasons = match crate::lifecycle::blocked_app_reasons(
+            &data,
+            &paths.user_persist,
+            &paths.state_dir,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                err(&format!(
+                    "lifecycle planning failed: {e} (old generation kept)"
+                ));
+                refuse(receipt, &format!("lifecycle planning: {e}"));
+                if dry_run {
+                    return 1;
+                }
+                write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+                return 1;
+            }
+        };
         // Alpha.16.5: keep mount/host-path/held reasons (and their subject
         // datasets) readable in the receipt. The alpha.16.4 incident
         // receipt named only preserved apps, so the hold that pinned the
@@ -2206,12 +2225,6 @@ fn converge_apply(
                 .collect()
         })
         .unwrap_or_default();
-    let plan_units: BTreeMap<String, String> = crate::lifecycle::resolve_plans(data)
-        .into_iter()
-        .map(|p| (p.name, p.unit))
-        .collect();
-    let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
-
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
             err($note);
@@ -2232,6 +2245,19 @@ fn converge_apply(
             return 1;
         }};
     }
+
+    // A3: lifecycle planning fails loud on invalid container DNS (second
+    // defense; the schema gate already rejects bad DNS before render).
+    let plan_units: BTreeMap<String, String> = match crate::lifecycle::resolve_plans(data) {
+        Ok(plans) => plans.into_iter().map(|p| (p.name, p.unit)).collect(),
+        Err(e) => {
+            fail!(
+                &format!("lifecycle planning failed: {e} (old generation kept)"),
+                "dxp4800 converge failed (lifecycle planning)"
+            );
+        }
+    };
+    let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
 
     let tz_link_ok = || -> bool {
         let Ok(link) = std::fs::read_link(&tz_etc_link) else {
