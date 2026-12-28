@@ -237,15 +237,18 @@ pub fn instance_id(app: &Value, contract: &Value) -> String {
 /// must change the unit/container/IP so the new generation does not
 /// collide with the running old one. Host/none/pasta apps ignore DNS —
 /// their instance is unchanged by a DNS declaration edit.
+///
+/// `dns` is materialized in derivation order (interface-name order,
+/// declaration order within): a DNS reorder changes `resolv.conf`
+/// precedence, so it rotates the instance too. Callers pass
+/// `container_dns_servers` output, which is already IP-validated and
+/// duplicate-free — no re-normalization here.
 pub fn instance_id_with_dns(app: &Value, contract: &Value, dns: &[String]) -> String {
-    let mut ordered: Vec<String> = dns.to_vec();
-    ordered.sort();
-    ordered.dedup();
     let blob = if contract_is_bridge(contract) {
         dxp4800_core::json_sorted_string(&serde_json::json!({
             "app": app,
             "contract": contract,
-            "dns": ordered,
+            "dns": dns,
         }))
     } else {
         dxp4800_core::json_sorted_string(&serde_json::json!({

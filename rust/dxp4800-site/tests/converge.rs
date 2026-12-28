@@ -17230,6 +17230,27 @@ fn nas38_dns_only_change_rotates_bridge_instances() {
 }
 
 #[test]
+fn nas38_dns_order_change_rotates_bridge_instances() {
+    let (_lock, saved_contract) = nas38_contract_guard();
+    // Review finding 2: DNS is materialized in derivation order (no
+    // sort) because a reorder changes resolv.conf precedence. The
+    // bridge instance must rotate on reorder; host apps stay put.
+    let samba = dxp4800_site::app_contract::load_declaration("samba").unwrap();
+    let discovery = dxp4800_site::app_contract::load_declaration("discovery").unwrap();
+    let app_samba = json!({"name": "samba", "image": "img", "enabled": true});
+    let app_disc = json!({"name": "discovery", "image": "img", "enabled": true});
+    let dns_ab = vec!["172.17.10.41".to_string(), "172.17.10.42".to_string()];
+    let dns_ba = vec!["172.17.10.42".to_string(), "172.17.10.41".to_string()];
+    let b_ab = dxp4800_site::entry::instance_id_with_dns(&app_samba, &samba, &dns_ab);
+    let b_ba = dxp4800_site::entry::instance_id_with_dns(&app_samba, &samba, &dns_ba);
+    assert_ne!(b_ab, b_ba, "bridge instance must rotate on DNS reorder");
+    let h_ab = dxp4800_site::entry::instance_id_with_dns(&app_disc, &discovery, &dns_ab);
+    let h_ba = dxp4800_site::entry::instance_id_with_dns(&app_disc, &discovery, &dns_ba);
+    assert_eq!(h_ab, h_ba, "host instance must not move on DNS reorder");
+    nas38_contract_restore(saved_contract);
+}
+
+#[test]
 fn nas38_dns_migration_moves_serving_generation_unmanned() {
     // 指摘4 移行セル: a legacy dns_enabled bridge with a running old
     // generation migrates unmanned — old bridge units stop, the network

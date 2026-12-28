@@ -1225,16 +1225,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -1567,16 +1573,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -1986,16 +1998,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -2342,16 +2360,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -2543,16 +2567,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -2605,16 +2635,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -2674,16 +2710,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers
@@ -3609,16 +3651,22 @@ def sha(s):
 def site_dns_servers(work):
     # NAS-38 A案: bridge instance ids fold in the site-declared DNS
     # (system.network.interfaces.*.dns), exactly as the Rust generator
-    # derives it (sorted, deduped; the E2E site declares a single
-    # interface). Read from the live site.yaml so predictions track
-    # declaration edits; a missing declaration fails loud (bridge
-    # converge refuses without it, too).
+    # derives it (derivation order, duplicate-free; the E2E site declares
+    # a single interface). Read from the live site.yaml so predictions
+    # track declaration edits; a missing declaration fails loud (bridge
+    # converge refuses without it, too). A DNS reorder rotates the bridge
+    # instance, so the order here must not be sorted.
     import re
     text = open(os.path.join(work, "user", "site.yaml")).read()
     found = re.findall(r"dns:\s*\[(.*?)\]", text)
     if not found:
         raise SystemExit("site.yaml declares no interfaces.*.dns (required for bridge predictions)")
-    servers = sorted({s.strip().strip("'\"") for group in found for s in group.split(",") if s.strip().strip("'\"")})
+    servers = []
+    for group in found:
+        for s in group.split(","):
+            s = s.strip().strip("'\"")
+            if s and s not in servers:
+                servers.append(s)
     if not servers:
         raise SystemExit("site.yaml dns lists are empty (required for bridge predictions)")
     return servers

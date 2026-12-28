@@ -133,11 +133,8 @@ smoke:
   expect: "SMOKE-OK"
 healthcheck: none
 privileges:
-  - grant: bridge network outbound HTTPS + site-declared DNS queries
-    reason: >-
-      DNS-01 needs Let's Encrypt + Cloudflare APIs and DNS pre-checks;
-      nothing listens; the bridge carries no resolver (DisableDNS=true) so
-      the container resolv.conf uses system.network.interfaces.*.dns directly
+  - grant: host network outbound HTTPS + DNS queries (no bound ports)
+    reason: DNS-01 needs Let's Encrypt + Cloudflare APIs and DNS pre-checks; nothing listens
   - grant: the lego state volume (accounts + renewal clocks)
     reason: ACME identity; 0700 on the host, snapshotted, never rendered by converge
   - grant: the published bundle directory (write)
