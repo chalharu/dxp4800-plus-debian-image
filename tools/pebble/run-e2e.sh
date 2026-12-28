@@ -604,7 +604,7 @@ log "P2g: a fresh bundle is reused with no ACME traffic"
     "${LEGO_BASE_ENV[@]}" -e "services=ldap versitygw" \
     localhost/dxp4800-lego:1 >/dev/null \
     || die "P2g: container failed to start"
-if ! wait_log e2e-lego-reuse "reusing" 120; then
+if ! wait_log e2e-lego-reuse "reused bundle" 120; then
     "${BUILDER}" logs e2e-lego-reuse 2>&1 | tail -20 >&2 || true
     die "P2g: fresh bundles were not reused (entrypoint log above)"
 fi
