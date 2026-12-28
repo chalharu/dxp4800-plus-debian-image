@@ -121,8 +121,39 @@ jobs:
     # toolchain; the gate fails loud if cargo is absent.
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       # Action versions are locked by .github/workflows/actions.lock
       # (generated with `gh actions-lock`); keep tag refs here readable.
       - uses: actions/checkout@v7.0.1
@@ -278,8 +309,39 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -583,8 +645,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1165,8 +1258,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1280,8 +1404,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1387,8 +1542,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1502,8 +1688,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1612,8 +1829,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1720,8 +1968,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1810,8 +2089,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1907,8 +2217,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - name: Probe acceleration (pre-rule KVM state for the record)
         # Runs BEFORE the QEMU install below (no qemu binary needed) and
         # before the 99-kvm4all rule: records the stock /dev/kvm ownership
@@ -2357,8 +2698,39 @@ jobs:
       || needs.detect.result != 'success')
       && needs.build.result == 'success'
     permissions:
+      actions: read
       contents: read
     steps:
+      - name: Fail fast if superseded by a newer run
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WORKFLOW_FILE: ci.yml
+          HEAD_BRANCH: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A newer push makes this run stale, but the workflow-level
+          # cancel-in-progress does not reliably stop superseded runs
+          # (observed 2026-12-28: stale jobs kept starting and succeeding
+          # after the newer push while the newer run waited behind the
+          # group). Fail loud at the first step so the stale run drains
+          # instead of burning runners. detect is intentionally unchecked:
+          # its failure fails the detector open (runs everything).
+          # publish-release is untouched (release semantics); gate only
+          # aggregates. Read-only: this step lists runs, never cancels;
+          # the loud failure is what frees the group for the newer run.
+          newer="$(gh run list --repo "${REPO}" --workflow "${WORKFLOW_FILE}" \
+            --branch "${HEAD_BRANCH}" --limit 50 --json databaseId --jq '.[].databaseId')"
+          while IFS= read -r rid; do
+            [[ -n "${rid}" ]] || continue
+            if [[ "${rid}" -gt "${RUN_ID}" ]]; then
+              echo "superseded by newer run ${rid} on ${HEAD_BRANCH}; failing fast" >&2
+              exit 1
+            fi
+          done <<< "${newer}"
+          echo "no newer run on ${HEAD_BRANCH}; proceeding"
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
           ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
