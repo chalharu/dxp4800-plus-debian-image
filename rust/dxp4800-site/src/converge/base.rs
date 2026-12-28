@@ -2443,7 +2443,7 @@ pub(super) fn recover_incomplete_rollback(paths: &Paths) -> Result<(), String> {
     }
     let mut receipt = Map::new();
     run_restore_early_config(paths, &mut receipt)?;
-    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    let gen_script = paths.site_generator.as_str();
     if gen_script_executable(gen_script) {
         run_cmd(
             &[gen_script, "/run/systemd/system"],
@@ -2539,6 +2539,23 @@ fn recover_orphaned_candidate_units(paths: &Paths) -> Result<(), String> {
     cleanup_candidate_links(paths, &cand_prefix);
     let mut receipt = Map::new();
     run_restore_early_config(paths, &mut receipt)?;
+    // Marker-path parity (alpha.16.9 field: the same converge then failed
+    // to start a unit with "unit not found"): regenerate the production
+    // runtime units from `current` before the reload re-reads them. The
+    // reload alone re-reads a surface with the candidate links gone and
+    // nothing re-linked yet, so a start in the same converge misses.
+    let gen_script = paths.site_generator.as_str();
+    if gen_script_executable(gen_script) {
+        run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "orphan recovery runtime unit restore",
+            None,
+        )?;
+    } else if !allow_env() {
+        return Err(format!(
+            "orphan candidate recovery failed: runtime unit restore unavailable ({gen_script} missing or not executable)"
+        ));
+    }
     run_cmd(
         &[&paths.systemctl, "daemon-reload"],
         "orphan recovery daemon-reload",
@@ -2581,7 +2598,7 @@ pub(super) fn phase_three(
     apply_entry: bool,
 ) -> Result<(), String> {
     let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
-    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    let gen_script = paths.site_generator.as_str();
     let gen_changed = changed.iter().any(|p| {
         p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
     });
@@ -3028,6 +3045,7 @@ mod tests {
             systemctl: String::new(),
             timedatectl: String::new(),
             early_config: String::new(),
+            site_generator: String::new(),
             release_base: String::new(),
             running_override: None,
             notify_override: None,

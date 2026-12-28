@@ -532,19 +532,28 @@ pub fn render_app_quadlet_with_vips_instance(
                     return Err(format!("apps[{name}].params: bad list {key:?}"));
                 }
                 let flat: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-                env_lines.push_str(&format!("Environment={key}={}\n", flat.join(" ")));
+                env_lines.push_str(&crate::quadlet_util::env_assignment_line(
+                    key,
+                    &flat.join(" "),
+                ));
             }
             Value::Bool(b) => {
-                env_lines.push_str(&format!(
-                    "Environment={key}={}\n",
-                    if *b { "true" } else { "false" }
+                env_lines.push_str(&crate::quadlet_util::env_assignment_line(
+                    key,
+                    if *b { "true" } else { "false" },
                 ));
             }
             Value::Number(n) => {
-                env_lines.push_str(&format!("Environment={key}={n}\n"));
+                env_lines.push_str(&crate::quadlet_util::env_assignment_line(
+                    key,
+                    &n.to_string(),
+                ));
             }
             _ => {
-                env_lines.push_str(&format!("Environment={key}={}\n", py_scalar_str(value)));
+                env_lines.push_str(&crate::quadlet_util::env_assignment_line(
+                    key,
+                    &py_scalar_str(value),
+                ));
             }
         }
     }
@@ -553,12 +562,18 @@ pub fn render_app_quadlet_with_vips_instance(
             .lines()
             .find_map(|l| l.strip_prefix("Network=dxp4800-net:ip="))
     {
-        env_lines.push_str(&format!("Environment=DXP4800_CTDB_SELF_IP={}\n", ip.trim()));
+        env_lines.push_str(&crate::quadlet_util::env_assignment_line(
+            "DXP4800_CTDB_SELF_IP",
+            ip.trim(),
+        ));
         // Per-generation CTDB state namespace (both generations run on the
         // same host/state volume: TDB/state/volatile/private dirs must be
         // separated per generation; the container IP is unique per
         // generation and stable across restarts of that generation).
-        env_lines.push_str(&format!("Environment=DXP4800_CTDB_GEN_ID={}\n", ip.trim()));
+        env_lines.push_str(&crate::quadlet_util::env_assignment_line(
+            "DXP4800_CTDB_GEN_ID",
+            ip.trim(),
+        ));
     }
     let container_name = format!("dxp4800-app-{name}-{instance}");
     let image_ref = app.get("image").and_then(Value::as_str).unwrap_or("");
