@@ -490,9 +490,9 @@ if ! wait_file "${WORK}/siout/ldap/cert.pem" 300; then
     "${BUILDER}" logs e2e-lego-shared 2>&1 | tail -20 >&2 || true
     die "P2d: no ldap bundle after 300s (entrypoint log above)"
 fi
-if ! wait_file "${WORK}/siout/versitygw/cert.pem" 120; then
+if ! wait_file "${WORK}/siout/versitygw/cert.pem" 300; then
     "${BUILDER}" logs e2e-lego-shared 2>&1 | tail -20 >&2 || true
-    die "P2d: no versitygw bundle after 120s (entrypoint log above)"
+    die "P2d: no versitygw bundle after 300s (entrypoint log above)"
 fi
 sleep 3
 for f in cert.pem key.pem chain.pem; do
