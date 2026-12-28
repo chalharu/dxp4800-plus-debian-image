@@ -12,6 +12,13 @@ use std::path::PathBuf;
 
 use dxp4800_site::schema;
 
+// Process-global stub-bin env vars (SOPS_BIN/DXP4800_ZPOOL_BIN/...) are
+// shared by every thread in this test binary: serialize the mutating
+// cells, exactly like ENV_LOCK in converge.rs, or a failing stub from a
+// sibling test leaks into a success-path cell (flaky
+// `imported_pool_is_still_mounted_not_trusted` failure in CI).
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn valid_doc() -> Value {
     serde_json::from_str(r#"{"schema_version":1,"pause":false,"system":{"hostname":"nas102","timezone":"Asia/Tokyo","admin":{"user":"siteadmin","ssh_key_ref":"admin.pub"},"network":{"interfaces":{"enp6s0":{"address":"203.0.113.12/24","gateway":"203.0.113.1","dns":["203.0.113.1"]}}},"zfs_arc_max":2147483648,"zram_size_mb":4096},"storage":{"pools":["tank"],"mountpoints":["/mnt/tank"]},"base_image":{"release":"v0.1.0-alpha.13"},"healthchecks_url":"https://hc-ping.com/00000000-0000-0000-0000-000000000000","reboot_policy":"manual","fetch":{"repo":"example/dxp4800-plus-homelab","ref":"main","on_calendar":"hourly","installation_id":42},"apps":[],"maintenance":{"disk":{"on_calendar":"daily","on_boot":true,"warn_pending":16,"warn_reallocated":8,"warn_uncorrectable":1},"scrub":{"on_calendar":"Sun *-*-1..7 02:00:00"},"backup":{"on_calendar":"daily"},"tempmon":{"interval":"5min","drive_warn_c":50,"cpu_warn_c":85},"fan_min_rpm":0},"notify":{"secrets_ref":"secrets/notify.sops.yaml"},"prune":{"disk_pressure_threshold_percent":85}}"#).unwrap()
 }
@@ -115,6 +122,7 @@ fn write_fake_sops(dir: &std::path::Path, dotenv: &str) -> PathBuf {
 
 #[test]
 fn deadman_resolves_from_sops_ref_and_rejects_plaintext() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("alpha161-hc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -230,6 +238,7 @@ fn write_fake_zfs(dir: &std::path::Path, rc: i32) -> PathBuf {
 
 #[test]
 fn unimported_pool_is_imported_and_mounted() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("alpha161-pool-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -258,6 +267,7 @@ fn unimported_pool_is_imported_and_mounted() {
 
 #[test]
 fn imported_pool_is_still_mounted_not_trusted() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Third-round item 4: an already-imported pool used to return Ok
     // without mounting. Now mount -a runs even when the import is
     // skipped — and must not attempt a redundant import.
@@ -289,6 +299,7 @@ fn imported_pool_is_still_mounted_not_trusted() {
 
 #[test]
 fn mount_failure_is_loud_even_when_imported() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("alpha161-mntfail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -310,6 +321,7 @@ fn mount_failure_is_loud_even_when_imported() {
 
 #[test]
 fn import_failure_is_loud_and_names_the_pool() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("alpha161-poolfail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
