@@ -813,7 +813,7 @@ if (( ok == 0 )); then
     die "P3c: ldaps never answered on the superset bundle (ldap log above)"
 fi
 [[ "${FP_C6_GOT}" == "${FP_C6_WANT}" ]] || die "P3c: presented [${FP_C6_GOT}] != superset [${FP_C6_WANT}]"
-"${BUILDER}" logs e2e-ldap-super 2>&1 | grep -qF "lacks required SANs" \
+grep -qF "lacks required SANs" <<<"$("${BUILDER}" logs e2e-ldap-super 2>&1)" \
     && die "P3c: superset bundle was SAN-complained about"
 log "P3c proven: superset bundle starts (coverage, not equality)"
 "${BUILDER}" rm -f e2e-ldap-super >/dev/null 2>&1 || true
@@ -829,7 +829,7 @@ GOT_M9="$(leaf_dns "${WORK}/m9out/ldap/cert.pem")"
 start_ldap e2e-ldap-missing "${WORK}/m9out"
 REFUSED=0
 for _ in $(seq 1 60); do
-    if "${BUILDER}" logs e2e-ldap-missing 2>&1 | grep -qF "lacks required SANs"; then
+    if grep -qF "lacks required SANs" <<<"$("${BUILDER}" logs e2e-ldap-missing 2>&1)"; then
         REFUSED=1
         break
     fi

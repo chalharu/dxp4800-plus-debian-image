@@ -534,11 +534,14 @@ fn inspect_bundle(svc_dir: &str, sans: &[String]) -> BundleState {
             };
         }
     }
-    if cert::parse_pem_cert(&chain_pem).is_err() {
-        return BundleState::Unusable {
-            reason: "chain unreadable".to_string(),
-        };
-    }
+    let chain = match cert::parse_pem_cert_any(&chain_pem) {
+        Ok(c) => c,
+        Err(_) => {
+            return BundleState::Unusable {
+                reason: "chain unreadable".to_string(),
+            };
+        }
+    };
     let now = match cert::now_unix() {
         Ok(n) => n,
         Err(e) => {
@@ -550,6 +553,11 @@ fn inspect_bundle(svc_dir: &str, sans: &[String]) -> BundleState {
     if info.not_after <= now {
         return BundleState::Unusable {
             reason: "leaf expired".to_string(),
+        };
+    }
+    if chain.not_after <= now {
+        return BundleState::Unusable {
+            reason: "chain expired".to_string(),
         };
     }
     if !lifetime_ok(info.not_before, info.not_after, now) {
@@ -594,10 +602,20 @@ fn verify_staged(staging: &str, svc: &str, sans: &[String]) -> Result<cert::Cert
     }
     let chain_pem = fs::read(Path::new(staging).join("chain.pem"))
         .map_err(|e| format!("cannot read staged chain.pem: {e}"))?;
-    cert::parse_pem_cert(&chain_pem).map_err(|e| format!("{svc}: staged chain unreadable: {e}"))?;
+    // The chain is a CA/intermediate certificate: it legitimately
+    // carries no SANs, so it parses without the leaf SAN requirement
+    // (the E2E caught the old check rejecting Pebble's chain). The
+    // chain-of-trust proof itself happens at the consumer via TLS
+    // verification; here the chain must be structurally valid and
+    // unexpired.
+    let chain = cert::parse_pem_cert_any(&chain_pem)
+        .map_err(|e| format!("{svc}: staged chain unreadable: {e}"))?;
     let now = cert::now_unix().map_err(|e| format!("{svc}: cannot read the clock: {e}"))?;
     if info.not_after <= now {
         return Err(format!("{svc}: staged cert expired"));
+    }
+    if chain.not_after <= now {
+        return Err(format!("{svc}: staged chain expired"));
     }
     Ok(info)
 }
@@ -1249,6 +1267,10 @@ mod tests {
     const P256_KEY: &str = include_str!("testdata/p256-sec1.pem");
     const EXPIRED_LEAF: &str = include_str!("testdata/lego-test-leaf-expired.pem");
     const SOON_LEAF: &str = include_str!("testdata/lego-test-leaf-soon.pem");
+    // A CA certificate with no SAN extension at all: the chain file in
+    // every bundle looks like this (the E2E caught the old check
+    // demanding SANs from it).
+    const CA_NO_SAN: &str = include_str!("testdata/lego-test-ca-no-san.pem");
 
     #[test]
     fn lifetime_gate_keeps_more_than_a_third() {
@@ -1270,13 +1292,27 @@ mod tests {
 
     #[test]
     fn inspect_bundle_reuses_matching_fresh_material() {
+        // The chain is a SAN-less CA certificate (the real bundle
+        // shape): reuse must accept it.
         let dir = unit_dir("reuse");
-        stage_bundle(&dir, LEAF.as_bytes(), KEY.as_bytes(), LEAF.as_bytes());
+        stage_bundle(&dir, LEAF.as_bytes(), KEY.as_bytes(), CA_NO_SAN.as_bytes());
         assert_eq!(
             inspect_bundle(&dir, &["smoke.test".to_string()]),
             BundleState::Reusable
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_without_sans_parses_as_chain_not_as_leaf() {
+        // The leaf parser must keep demanding SANs; the chain parser
+        // must accept a SAN-less CA (E2E regression: Pebble's chain
+        // was rejected by the leaf check).
+        assert!(cert::parse_pem_cert(CA_NO_SAN.as_bytes()).is_err());
+        let chain = cert::parse_pem_cert_any(CA_NO_SAN.as_bytes())
+            .expect("SAN-less CA must parse as a chain");
+        assert!(chain.sans.is_empty());
+        assert!(chain.not_after > chain.not_before);
     }
 
     #[test]
@@ -1342,7 +1378,12 @@ mod tests {
         let staging = format!("{base}.staging");
         fs::create_dir_all(&staging).unwrap();
         // Wrong SANs never distribute.
-        stage_bundle(&staging, LEAF.as_bytes(), KEY.as_bytes(), LEAF.as_bytes());
+        stage_bundle(
+            &staging,
+            LEAF.as_bytes(),
+            KEY.as_bytes(),
+            CA_NO_SAN.as_bytes(),
+        );
         let err = verify_staged(&staging, "svc", &["other.test".to_string()]).unwrap_err();
         assert!(err.contains("differs"), "{err}");
         // Wrong key never distributes.
@@ -1354,7 +1395,12 @@ mod tests {
         );
         assert!(verify_staged(&staging, "svc", &["smoke.test".to_string()]).is_err());
         // Good staging on a fresh dir: published, no previous.
-        stage_bundle(&staging, LEAF.as_bytes(), KEY.as_bytes(), LEAF.as_bytes());
+        stage_bundle(
+            &staging,
+            LEAF.as_bytes(),
+            KEY.as_bytes(),
+            CA_NO_SAN.as_bytes(),
+        );
         verify_staged(&staging, "svc", &["smoke.test".to_string()]).unwrap();
         // publish_bundle takes the parent out dir (svc_dir = out/svc).
         fs::create_dir_all(&base).unwrap();
@@ -1364,7 +1410,12 @@ mod tests {
         // Identical re-publish: no churn, no .prev created.
         let staging2 = format!("{base}.staging2");
         fs::create_dir_all(&staging2).unwrap();
-        stage_bundle(&staging2, LEAF.as_bytes(), KEY.as_bytes(), LEAF.as_bytes());
+        stage_bundle(
+            &staging2,
+            LEAF.as_bytes(),
+            KEY.as_bytes(),
+            CA_NO_SAN.as_bytes(),
+        );
         publish_bundle(&out, "svc", &staging2).unwrap();
         assert!(!Path::new(&format!("{out}/svc.prev")).exists());
         assert!(!Path::new(&staging2).exists());
@@ -1375,7 +1426,7 @@ mod tests {
             &staging3,
             SOON_LEAF.as_bytes(),
             KEY.as_bytes(),
-            LEAF.as_bytes(),
+            CA_NO_SAN.as_bytes(),
         );
         publish_bundle(&out, "svc", &staging3).unwrap();
         let prev_cert = fs::read(format!("{out}/svc.prev/cert.pem")).unwrap();

@@ -72,6 +72,9 @@ run_matrix() { # [<locale>]: 0 iff the whole matrix behaves
             (
                 # shellcheck disable=SC1091
                 source "${WORK}/funcs.sh"
+                # Invoked indirectly by the sourced assert_san_set on
+                # failure (not visible to static analysis).
+                # shellcheck disable=SC2329
                 die() { echo "DIE: $*" >&2; exit 1; }
                 # Inputs to the sourced expected_sans (indirect use).
                 export server_fqdn="nas102.example.test"

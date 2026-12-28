@@ -108,7 +108,6 @@ def find_probe_block(text):
             break
     if start is None:
         return (None, "container", None)
-    block = []
     # `probe:` children are more indented; `command: >-` continuations
     # are still more indented than `command:` itself.
     cmd_indent = None
@@ -306,9 +305,10 @@ def extract_tools(command):
     text = re.sub(r"\d*>&\d*", " ", text)
     outer, inners = pull_cmdsubs(text)
     tools = set()
-    for segment in split_shell(outer) + sum(
-        (split_shell(s) for s in inners), []
-    ):
+    segments = split_shell(outer)
+    for inner in inners:
+        segments.extend(split_shell(inner))
+    for segment in segments:
         try:
             tokens = shlex.split(segment, posix=True)
         except ValueError:
@@ -322,13 +322,13 @@ def containerfile_apt_packages(path):
     text = re.sub(r"\\\n", " ", read_text(path))
     pkgs = set()
     for line in text.splitlines():
-        for seg in re.split(r"apt-get install\b", line)[1:]:
-            seg = re.split(r"&&|\|\||[;|]", seg)[0]
-            for tok in seg.split():
-                tok = tok.strip()
-                if not tok or tok.startswith("-") or "/" in tok or tok.endswith(".deb"):
+        for chunk in re.split(r"apt-get install\b", line)[1:]:
+            first = re.split(r"&&|\|\||[;|]", chunk)[0]
+            for raw in first.split():
+                word = raw.strip()
+                if not word or word.startswith("-") or "/" in word or word.endswith(".deb"):
                     continue
-                pkgs.add(tok.split("=")[0])
+                pkgs.add(word.split("=")[0])
     return pkgs
 
 
@@ -348,9 +348,9 @@ def check_host_evidence(root):
     except OSError as e:
         return [f"cannot read builder/mkosi.conf: {e}"]
     problems = []
-    if not re.search(r"^\s*openssl,\s*$", text, re.M):
+    if not re.search(r"^\s*openssl,\s*$", text, re.MULTILINE):
         problems.append("builder/mkosi.conf no longer ships openssl (host probes need it)")
-    if not re.search(r"^\s*ca-certificates,\s*$", text, re.M):
+    if not re.search(r"^\s*ca-certificates,\s*$", text, re.MULTILINE):
         problems.append("builder/mkosi.conf no longer ships ca-certificates (host probes need the system bundle)")
     return problems
 
@@ -421,12 +421,11 @@ def self_test():
     failures = []
 
     def run(contracts, skeleton):
-        r = subprocess.run(
+        return subprocess.run(
             [sys.executable, os.path.abspath(__file__),
              "--contracts", contracts, "--skeleton", skeleton],
-            capture_output=True, text=True,
+            capture_output=True, text=True, check=False,
         )
-        return r
 
     # Fixture A: distroless image + container-located command probe
     # (the exact nas102 field shape) must FAIL.

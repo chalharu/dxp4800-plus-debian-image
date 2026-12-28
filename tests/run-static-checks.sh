@@ -2920,6 +2920,10 @@ if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitle
 else
     ok "gitleaks scans scripts (no blanket path exemptions)"
 fi
+# Throwaway EC keys for the wrapper parser unit tests are allowlisted by
+# exact testdata path (same precedent as p384-sec1): the CI gitleaks step
+# enforces it, this pins the intent next to the exemption.
+check_grep .gitleaks.toml 'lego-test-other-key' "gitleaks allowlists the lego key-mismatch fixture by exact testdata path"
 
 echo "== it87 sensor module =="
 if [[ -f builder/it87-driver.conf ]]; then

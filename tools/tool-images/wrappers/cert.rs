@@ -226,7 +226,24 @@ fn parse_time(tag: u8, v: &[u8]) -> Result<i64, String> {
 /// validity window and subject public point.
 pub fn parse_pem_cert(pem: &[u8]) -> Result<CertInfo, String> {
     let der = pem_block(pem, "CERTIFICATE")?;
-    let mut top = Cursor::new(&der);
+    parse_der_cert(&der, true)
+}
+
+/// Parse any X.509 certificate PEM — leaf or CA/intermediate — without
+/// requiring SAN dNSNames. CA certificates legitimately carry no SANs
+/// (the field caught a chain check wrongly demanding them); the SAN
+/// requirement is leaf-specific (see [`parse_pem_cert`]). The real
+/// chain-of-trust proof happens at the consumer via TLS verification;
+/// this check only establishes that the staged chain file is a
+/// structurally valid, unexpired certificate.
+#[allow(dead_code)] // lego-only: per-bin dead-code analysis flags shared helpers
+pub fn parse_pem_cert_any(pem: &[u8]) -> Result<CertInfo, String> {
+    let der = pem_block(pem, "CERTIFICATE")?;
+    parse_der_cert(&der, false)
+}
+
+fn parse_der_cert(der: &[u8], require_sans: bool) -> Result<CertInfo, String> {
+    let mut top = Cursor::new(der);
     let mut cert = top.seq()?;
     let mut tbs = cert.seq()?;
     // Optional [0] EXPLICIT version.
@@ -281,7 +298,7 @@ pub fn parse_pem_cert(pem: &[u8]) -> Result<CertInfo, String> {
             }
         }
     }
-    if sans.is_empty() {
+    if sans.is_empty() && require_sans {
         return Err("X.509: leaf carries no SAN dNSName".to_string());
     }
     Ok(CertInfo {
