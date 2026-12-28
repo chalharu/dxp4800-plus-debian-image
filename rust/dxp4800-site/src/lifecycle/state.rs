@@ -2017,8 +2017,8 @@ pub fn start_enabled_apps(
     // Alpha.16.8: when EVERY failure is a true-newcomer degrade (or a
     // skip rooted in one), the healthy switches stand — there is no old
     // serving to restore and nothing to un-commit, so rolling back would
-    // only churn serving apps (alpha.16.7 field: a versitygw probe
-    // failure rolled back ldap/heimdal every converge). The flow falls
+    // only churn serving apps (alpha.16.7 field: a newcomer probe
+    // failure rolled back healthy apps every converge). The flow falls
     // through to the success path below with errors non-empty: the final
     // commit already closed the newcomers, links still flip, and the run
     // stays degraded-loud for the retry.
