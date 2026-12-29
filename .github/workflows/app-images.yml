@@ -20,16 +20,17 @@ on:
         default: all
 permissions:
   contents: read
-# NAS-47: same superseded-run cancellation as ci.yml — only pull_request
-# runs cancel, so push to main, workflow_dispatch publishes, and unrelated
-# (fork) refs never cancel each other. The app publish legs
-# (publish/publish-samba) keep release semantics and are excluded by
-# construction: they require a non-PR event, where this expression is
-# false. The group keys on the PR number so same-named fork branches never
-# share a group.
+# NAS-47: same superseded-run cancellation as ci.yml — PR runs share one
+# group per PR number with a literal cancel-in-progress: true, so only the
+# same PR's stale runs cancel. Non-PR runs (push to main, workflow_dispatch
+# publishes) fall back to the unique run_id, so each owns a solitary group
+# and is never cancelled. The app publish legs (publish/publish-samba) keep
+# release semantics and are excluded by construction: they run only on
+# non-PR events, whose groups are always solitary. Never keys on the branch
+# name, so same-named fork branches never share a group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true  # NAS-47 diagnostic: testing literal vs expression 
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true 
 env:
   TRIVY_VERSION: "0.69.3"
   TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"

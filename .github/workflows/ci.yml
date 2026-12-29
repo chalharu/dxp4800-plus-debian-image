@@ -23,17 +23,18 @@ on:
 permissions:
   contents: read
 # NAS-47: a newer push on the same PR cancels the stale run, so superseded
-# long jobs (QEMU harnesses) die instead of burning runner minutes. Only
-# pull_request runs cancel (cancel-in-progress is false otherwise), so push
-# to main, tag pushes, and workflow_dispatch runs never cancel each other:
-# the tag-only publish-release job keeps release semantics and is excluded
-# from cancellation by construction (it runs only on refs/tags/v*, where
-# this expression is false). The group keys on the PR number, not the
-# branch name, so two forks pushing the same branch name never cancel each
-# other; each PR cancels only its own stale runs.
+# long jobs (QEMU harnesses) die instead of burning runner minutes.
+# PR runs share one group per PR number, so only the same PR's stale runs
+# cancel (cancel-in-progress is a literal true: no expression to
+# mis-evaluate). Non-PR runs (push to main, tags, workflow_dispatch) fall
+# back to the unique run_id, so each owns a solitary group: they can never
+# cancel, nor be cancelled by, any other run. The tag-only publish-release
+# job keeps release semantics and is excluded by construction (tag runs
+# never share a group). The group never keys on the branch name, so two
+# forks pushing the same branch name never cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true  # NAS-47 diagnostic: testing literal vs expression 
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true 
 env:
   # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
