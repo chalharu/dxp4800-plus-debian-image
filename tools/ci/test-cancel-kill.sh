@@ -80,13 +80,24 @@ if [[ "${rc}" -eq 2 ]]; then ok "missing -- fails with rc=2"; else bad "missing 
 
 echo "== cancel polling: self-kill switch =="
 # Probe fixtures live in per-run files (never one fixed path: parallel
-# runs must not observe each other).
-echo "completed cancelled" > "/tmp/poll-cancelled-${TAG}"
-echo "in_progress null" > "/tmp/poll-healthy-${TAG}"
+# runs must not observe each other). Our fake run id is 100 on branch-b.
+runs_json() { # $1 = extra run objects (or empty)
+    printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "in_progress", "conclusion": null}%s]}' "$1"
+}
+runs_json '' > "/tmp/poll-current-${TAG}.json"
+runs_json ', {"id": 101, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "queued", "conclusion": null}' \
+    > "/tmp/poll-superseded-${TAG}.json"
+runs_json ', {"id": 101, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "completed", "conclusion": "success"}' \
+    > "/tmp/poll-newer-done-${TAG}.json"
+printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "completed", "conclusion": "cancelled"}]}' \
+    > "/tmp/poll-self-cancelled-${TAG}.json"
+echo "not json at all" > "/tmp/poll-broken-${TAG}.json"
+POLL_ENV=(env GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b
+    CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml CANCEL_POLL_INTERVAL=1)
 
-# --- 5. two consecutive cancelled reads kill a TERM-ignoring child ---
-CANCEL_STATUS_CMD="cat /tmp/poll-cancelled-${TAG}" \
-CANCEL_POLL_INTERVAL=1 \
+# --- 5. a newer non-completed run kills a TERM-ignoring child ---
+CANCEL_RUNS_JSON="/tmp/poll-superseded-${TAG}.json" \
+"${POLL_ENV[@]}" \
     "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-pollkill' sleep 300" &
 WPID=$!
 START="${SECONDS}"
@@ -109,18 +120,20 @@ else
     ok "no pollkill child left behind"
 fi
 
-# --- 6. a single cancelled read never kills (flapping probe) ---
+# --- 6. a flapping supersede read never kills (2x then healthy) ---
 printf '0\n' > "/tmp/poll-flap-n-${TAG}"
 cat > "/tmp/poll-flap-${TAG}.sh" <<EOF
 #!/usr/bin/env bash
 n="\$(cat /tmp/poll-flap-n-${TAG})"
 echo "\$((n + 1))" > "/tmp/poll-flap-n-${TAG}"
-if [[ "\${n}" -lt 2 ]]; then echo "completed cancelled"; else echo "in_progress null"; fi
+if [[ "\${n}" -lt 2 ]]; then cat "/tmp/poll-superseded-${TAG}.json"; else cat "/tmp/poll-current-${TAG}.json"; fi
 EOF
 chmod +x "/tmp/poll-flap-${TAG}.sh"
-# Pattern is cancelled, cancelled, healthy, ... with CONSECUTIVE=3 the
+# Pattern is superseded, superseded, current, ... with CONSECUTIVE=3 the
 # third read resets the streak, so the 5s child must survive intact.
-CANCEL_STATUS_CMD="/tmp/poll-flap-${TAG}.sh" \
+CANCEL_RUNS_JSON="/tmp/poll-flap-${TAG}.sh" \
+CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml \
+GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b \
 CANCEL_POLL_INTERVAL=1 CANCEL_POLL_CONSECUTIVE=3 \
     "${WRAP}" -- sleep 5 &
 WPID=$!
@@ -138,19 +151,63 @@ else
     bad "flapping child ran ${ELAPSED}s (want 4-30s)"
 fi
 
-# --- 7. a failing probe is fail-safe (never kills) ---
-CANCEL_STATUS_CMD="exit 3" \
-CANCEL_POLL_INTERVAL=1 \
+# --- 7. a newer but already-completed run never kills ---
+CANCEL_RUNS_JSON="/tmp/poll-newer-done-${TAG}.json" \
+"${POLL_ENV[@]}" \
+    "${WRAP}" -- sleep 3 &
+WPID=$!
+rc=0; wait "${WPID}" || rc=$?
+if [[ "${rc}" -eq 0 ]]; then
+    ok "completed newer run never kills (rc=${rc})"
+else
+    bad "completed newer run broke completion (rc=${rc})"
+fi
+
+# --- 8. our own cancelled status kills too (manual-cancel path) ---
+CANCEL_RUNS_JSON="/tmp/poll-self-cancelled-${TAG}.json" \
+"${POLL_ENV[@]}" \
+    "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-selfkill' sleep 300" &
+WPID=$!
+rc=0; wait "${WPID}" || rc=$?
+if [[ "${rc}" -eq 143 ]]; then
+    ok "self-cancelled read kills with rc=143 (got ${rc})"
+else
+    bad "self-cancelled read exit: want 143, got ${rc}"
+fi
+if pgrep -f "${TAG}-selfkill" >/dev/null 2>&1; then
+    bad "selfkill child survived"
+    pkill -KILL -f "${TAG}-selfkill" 2>/dev/null || true
+else
+    ok "no selfkill child left behind"
+fi
+
+# --- 9. an unparseable probe payload is fail-safe (never kills) ---
+CANCEL_RUNS_JSON="/tmp/poll-broken-${TAG}.json" \
+"${POLL_ENV[@]}" \
     "${WRAP}" -- bash -c 'exit 5' &
 WPID=$!
 rc=0; wait "${WPID}" || rc=$?
 if [[ "${rc}" -eq 5 ]]; then
-    ok "failing probe keeps normal completion (rc=${rc})"
+    ok "broken payload keeps normal completion (rc=${rc})"
 else
-    bad "failing probe broke completion (rc=${rc})"
+    bad "broken payload broke completion (rc=${rc})"
 fi
 
-rm -f "/tmp/poll-cancelled-${TAG}" "/tmp/poll-healthy-${TAG}" \
+# --- 10. a missing probe file is fail-safe (never kills) ---
+CANCEL_RUNS_JSON="/tmp/poll-missing-${TAG}.json" \
+"${POLL_ENV[@]}" \
+    "${WRAP}" -- bash -c 'exit 6' &
+WPID=$!
+rc=0; wait "${WPID}" || rc=$?
+if [[ "${rc}" -eq 6 ]]; then
+    ok "missing probe file keeps normal completion (rc=${rc})"
+else
+    bad "missing probe file broke completion (rc=${rc})"
+fi
+
+rm -f "/tmp/poll-current-${TAG}.json" "/tmp/poll-superseded-${TAG}.json" \
+    "/tmp/poll-newer-done-${TAG}.json" "/tmp/poll-self-cancelled-${TAG}.json" \
+    "/tmp/poll-broken-${TAG}.json" \
     "/tmp/poll-flap-n-${TAG}" "/tmp/poll-flap-${TAG}.sh"
 
 echo "PASS=${PASS} FAIL=${FAIL}"

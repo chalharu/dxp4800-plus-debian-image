@@ -16,20 +16,26 @@
 #   invocation. A normally completing child propagates its exit code
 #   unchanged (0 stays 0, nonzero stays nonzero).
 #
-# Self-cancel polling: the GitHub runner does not always deliver SIGTERM
-# to a running step promptly when its run is superseded, so the wrapper
-# can also watch its own run status and stop the child tree itself.
+# Self-cancel polling: the GitHub runner does not reliably deliver
+# SIGTERM to a running step when its run is superseded, and a superseded
+# run's own status flips to cancelled only after its jobs settle — so the
+# wrapper instead watches for a NEWER run of the same workflow on the same
+# branch (which is exactly what supersedes this run) and stops the child
+# tree itself, still reporting cancelled (exit 143).
 # Polling is enabled automatically when GH_TOKEN (or GITHUB_TOKEN),
-# GITHUB_REPOSITORY and GITHUB_RUN_ID are all present, and skipped
-# otherwise (plain trap behavior, e.g. local runs). Knobs:
+# GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_HEAD_REF and CANCEL_WORKFLOW_PATH
+# (this workflow's own path, set once per workflow file) are all present,
+# and skipped otherwise (plain trap behavior, e.g. local runs). Knobs:
 #   CANCEL_POLL=1 forces polling on, =0/off forces it off;
 #   CANCEL_POLL_INTERVAL=N seconds between polls (default 60);
-#   CANCEL_POLL_CONSECUTIVE=N consecutive cancelled reads before killing
+#   CANCEL_POLL_CONSECUTIVE=N consecutive positive reads before killing
 #     (default 2; a single or flapping read never kills);
-#   CANCEL_STATUS_CMD="..." overrides the status probe for tests: it must
-#     print "<status> <conclusion>" (e.g. "completed cancelled").
-# Fail-safe by construction: only two consecutive "completed cancelled"
-# reads kill; API errors, other statuses, or a missing token never kill.
+#   CANCEL_RUNS_JSON=/path/to/file overrides the API probe for tests: it
+#     must contain a workflow-runs list payload ({"workflow_runs": [...]}),
+#     or be an executable printing one (lets tests flap the answer).
+# A poll kills only on two consecutive reads showing either our own run
+# cancelled or a newer non-completed run of the same workflow file on the
+# same branch. API errors, other shapes, or missing inputs never kill.
 # The kill reuses the SIGTERM trap path, so the exit code stays 143.
 set -euo pipefail
 
@@ -53,9 +59,14 @@ shift
 }
 
 # Self-cancel polling configuration. Auto mode enables polling only when
-# every probe input is present (token, repo, run id); explicit 1 forces it
-# on (and fails loud below if the token is missing), 0/off forces it off.
+# every probe input is present (token, repo, run id, head branch, workflow
+# path, or the test seam); explicit 1 forces it on (and fails loud below
+# if the token is missing), 0/off forces it off.
 CANCEL_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+CANCEL_REPO="${GITHUB_REPOSITORY:-}"
+CANCEL_RUN_ID="${GITHUB_RUN_ID:-}"
+CANCEL_BRANCH="${GITHUB_HEAD_REF:-}"
+CANCEL_PATH="${CANCEL_WORKFLOW_PATH:-}"
 POLL_INTERVAL="${CANCEL_POLL_INTERVAL:-60}"
 POLL_CONSECUTIVE="${CANCEL_POLL_CONSECUTIVE:-2}"
 [[ "${POLL_INTERVAL}" =~ ^[1-9][0-9]*$ ]] || {
@@ -71,11 +82,12 @@ case "${CANCEL_POLL:-auto}" in
     1|on|yes) POLL_ENABLED=1 ;;
     0|off|no) POLL_ENABLED=0 ;;
     auto)
-        # An explicit probe command is itself an opt-in (used by tests to
+        # An explicit probe payload is itself an opt-in (used by tests to
         # enable polling without a token).
-        if [[ -n "${CANCEL_STATUS_CMD:-}" ]]; then
+        if [[ -n "${CANCEL_RUNS_JSON:-}" ]]; then
             POLL_ENABLED=1
-        elif [[ -n "${CANCEL_TOKEN}" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_RUN_ID:-}" ]]; then
+        elif [[ -n "${CANCEL_TOKEN}" && -n "${CANCEL_REPO}" && -n "${CANCEL_RUN_ID}" \
+            && -n "${CANCEL_BRANCH}" && -n "${CANCEL_PATH}" ]]; then
             POLL_ENABLED=1
         fi
         ;;
@@ -84,9 +96,16 @@ case "${CANCEL_POLL:-auto}" in
         exit 2
         ;;
 esac
-if [[ "${POLL_ENABLED}" == "1" && -z "${CANCEL_STATUS_CMD:-}" && -z "${CANCEL_TOKEN}" ]]; then
-    echo "error: polling forced on but no GH_TOKEN/GITHUB_TOKEN is set" >&2
-    exit 2
+if [[ "${POLL_ENABLED}" == "1" ]]; then
+    if [[ -z "${CANCEL_RUNS_JSON:-}" && -z "${CANCEL_TOKEN}" ]]; then
+        echo "error: polling forced on but no GH_TOKEN/GITHUB_TOKEN is set" >&2
+        exit 2
+    fi
+    if [[ -z "${CANCEL_RUNS_JSON:-}" && ( -z "${CANCEL_REPO}" || -z "${CANCEL_RUN_ID}" \
+        || -z "${CANCEL_BRANCH}" || -z "${CANCEL_PATH}" ) ]]; then
+        echo "error: polling forced on but repo/run/branch/workflow-path inputs are missing" >&2
+        exit 2
+    fi
 fi
 WRAPPER_PID=$$
 
@@ -141,26 +160,49 @@ on_signal() {
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
-# cancel_observed: true iff our own run now reads "completed cancelled".
-# Any probe failure (no network, bad token, unparseable reply) reads as
-# not-cancelled: the poller only ever kills on positive evidence.
+# cancel_observed: true iff this run is stale — either it reads cancelled
+# itself, or a newer non-completed run of the same workflow file exists on
+# the same head branch (which is exactly what supersedes this run).
+# Any probe failure (no network, bad token, unparseable reply, our own run
+# missing from the list) reads as not-cancelled: the poller only ever kills
+# on positive evidence.
 cancel_observed() {
-    local out=""
-    if [[ -n "${CANCEL_STATUS_CMD:-}" ]]; then
-        out="$(bash -c "${CANCEL_STATUS_CMD}" 2>/dev/null)" || return 1
+    local payload=""
+    if [[ -n "${CANCEL_RUNS_JSON:-}" ]]; then
+        # An executable seam is run (lets tests flap the answer over
+        # time); anything else is read as a fixed payload.
+        if [[ -x "${CANCEL_RUNS_JSON}" ]]; then
+            payload="$("${CANCEL_RUNS_JSON}" 2>/dev/null)" || return 1
+        else
+            payload="$(cat "${CANCEL_RUNS_JSON}" 2>/dev/null)" || return 1
+        fi
     else
-        out="$(curl -fsSL --max-time 20 \
+        payload="$(curl -fsSL --max-time 20 -G \
+            --data-urlencode "event=pull_request" \
+            --data-urlencode "branch=${CANCEL_BRANCH}" \
+            --data-urlencode "per_page=20" \
             -H "Authorization: Bearer ${CANCEL_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            2>/dev/null | python3 -c 'import json,sys
+            "${GITHUB_API_URL:-https://api.github.com}/repos/${CANCEL_REPO}/actions/runs" \
+            2>/dev/null)" || return 1
+    fi
+    [[ "$(printf '%s' "${payload}" | python3 -c 'import json,sys
 try:
-    d = json.load(sys.stdin)
+    data = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-print((d.get("status") or ""), (d.get("conclusion") or ""))' 2>/dev/null)" || return 1
-    fi
-    [[ "${out}" == "completed cancelled" ]]
+runs = data.get("workflow_runs") or []
+me = [r for r in runs if str(r.get("id")) == sys.argv[1]]
+if me and me[0].get("status") == "completed" and me[0].get("conclusion") == "cancelled":
+    print("cancelled")
+    sys.exit(0)
+mine = [r for r in runs
+        if r.get("path") == sys.argv[2] and r.get("head_branch") == sys.argv[3]]
+newer = [r for r in mine
+         if int(r.get("id") or 0) > int(sys.argv[1] or 0) and r.get("status") != "completed"]
+print("superseded" if newer else "current")' \
+        "${CANCEL_RUN_ID}" "${CANCEL_PATH}" "${CANCEL_BRANCH}" 2>/dev/null)" \
+        != "current" ]]
 }
 
 # shellcheck disable=SC2329 # runs as the background poller subshell below
@@ -177,7 +219,7 @@ cancel_poller() {
             consecutive=0
         fi
         if [[ "${consecutive}" -ge "${POLL_CONSECUTIVE}" ]]; then
-            echo "run-with-cancel-kill: own run reads cancelled (${consecutive}x); stopping child group" >&2
+            echo "run-with-cancel-kill: superseded run detected (${consecutive}x); stopping child group" >&2
             kill -TERM "${WRAPPER_PID}" 2>/dev/null || true
             exit 0
         fi

@@ -36,6 +36,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 env:
+  # NAS-47: the wrapper's self-cancel poller matches same-workflow runs
+  # by file path (the runs API names the branch and path, not the PR).
+  CANCEL_WORKFLOW_PATH: .github/workflows/ci.yml
   # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
   MKOSI_VERSION: "27.1"
