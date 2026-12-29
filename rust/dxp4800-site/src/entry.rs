@@ -647,6 +647,14 @@ pub fn render_nft_table(
             }
         }
     }
+    // Host-originated entry (alpha.16.11 field fix): packets the NAS host
+    // itself sends to its own LAN address never traverse the prerouting
+    // hook — prerouting only sees packets arriving from the wire — so
+    // without an output-chain DNAT the host's own entry probe (and any
+    // operator read-back against the LAN address) hits nothing listening
+    // on the host and refuses, even with the production table committed.
+    // Mirror the prerouting LAN DNAT here so the host reaches the
+    // committed container through the same DNAT the entry probe asserts.
     out.push_str(&format!(
         "  }}\n  chain output {{\n    type nat hook output priority {priority}; policy accept;\n"
     ));
@@ -655,7 +663,14 @@ pub fn render_nft_table(
             continue;
         }
         for p in &spec.ports {
-            if p.scope == "internal" || p.scope == "loopback" {
+            if p.scope == "lan" {
+                for ip in &lan4 {
+                    out.push_str(&format!(
+                        "    ip daddr {ip} {} dport {} dnat to {}:{}\n",
+                        p.proto, p.port, spec.container_ip, p.port
+                    ));
+                }
+            } else if p.scope == "internal" || p.scope == "loopback" {
                 out.push_str(&format!(
                     "    ip daddr {} {} dport {} dnat to {}:{}\n",
                     spec.vip, p.proto, p.port, spec.container_ip, p.port

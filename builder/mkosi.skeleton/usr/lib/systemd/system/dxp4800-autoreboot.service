@@ -4,7 +4,11 @@ Documentation=file:/etc/dxp4800/README
 # Third-round item 1: an adoption hold stops the reboot even on a counted
 # failure (the gate touches /run/dxp4800/no-autoreboot before failing, so
 # the operator gets a real approval window instead of burning tries). The
-# flag is /run-scoped: it holds this boot only, never the next.
+# same flag records an explicit operator cancellation (the script's TERM
+# trap plants it on `systemctl stop`), so a stop during the grace stays
+# suppressing for the rest of the boot and a later gate failure cannot
+# re-arm the reboot from under triage. The flag is /run-scoped: it holds
+# this boot only, never the next.
 ConditionPathExists=!/run/dxp4800/no-autoreboot
 # Activated only via OnFailure= from dxp4800-boot-complete.service: the gate
 # judges (exit 1 on any failure), this unit acts. It re-checks counted-ness

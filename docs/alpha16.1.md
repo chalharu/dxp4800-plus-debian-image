@@ -38,7 +38,14 @@ declaration.
      OLD generation's credentials (early-config applied it — the new
      declaration never converged), `systemctl stop dxp4800-autoreboot`,
      fix the fetch transport/key, re-run fetch + converge live, then
-     reboot into the healed declaration.
+     reboot into the healed declaration. The stop is sticky for the
+     rest of this boot (alpha.16.11 field fix): the TERM trap records
+     `/run/dxp4800/no-autoreboot`, so a later gate failure in the same
+     boot cannot re-arm the reboot from under triage — the same
+     per-boot flag the adoption hold uses. To suppress before the unit
+     ever starts (stopping an inactive unit is a no-op), create the
+     flag directly: `mkdir -p /run/dxp4800 && touch
+     /run/dxp4800/no-autoreboot`.
    - Let it fall back, then reselect the new slot after fixing fetch
      off-box (`bootctl set-...` / loader menu on next maintenance).
    Either way the window is explicit — the old text implied a reboot was

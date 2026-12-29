@@ -1263,6 +1263,76 @@ else
     else
         ok "autoreboot with grace exits 1 (PID1 reboots via FailureAction)"
     fi
+    # Operator cancellation persists for the boot (alpha.16.11 field
+    # fix, nas102): stopping the grace sleep plants the per-boot hold,
+    # and a later start in the same boot exits 0 fast instead of
+    # re-arming a fresh grace from under triage.
+    printf 'AUTO_REBOOT=1\nREBOOT_GRACE=60\n' > "${GATE_TDIR}/cancel-gate.conf"
+    "${SUDO_G[@]}" mkdir -p /run/dxp4800
+    "${SUDO_G[@]}" chown "$(id -u)" /run/dxp4800
+    rm -f /run/dxp4800/no-autoreboot
+    DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/cancel-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot > "${GATE_TDIR}/cancel.log" 2>&1 &
+    CANCEL_PID=$!
+    sleep 2
+    kill -TERM "${CANCEL_PID}" 2>/dev/null || true
+    if wait "${CANCEL_PID}"; then
+        ok "operator stop cancels the pending autoreboot (exit 0)"
+    else
+        bad "operator stop did not cancel the pending autoreboot"
+    fi
+    if [[ -f /run/dxp4800/no-autoreboot ]]; then
+        ok "operator stop plants the per-boot hold (no re-arm this boot)"
+    else
+        bad "operator stop did not plant the per-boot hold (re-arm possible)"
+    fi
+    if grep -q "cancelled" "${GATE_TDIR}/cancel.log" \
+        && grep -q "operator hold recorded" "${GATE_TDIR}/cancel.log"; then
+        ok "operator cancellation is loud (cancel + hold recorded)"
+    else
+        bad "operator cancellation is not loud"
+    fi
+    # A later gate failure in the same boot must NOT re-arm: the second
+    # start exits 0 immediately (bounded well under the 60s grace) with
+    # the hold named loudly.
+    CANCEL_START="${SECONDS}"
+    if CANCEL2_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/cancel-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 2>&1)"; then
+        if (( SECONDS - CANCEL_START < 55 )) && grep -q "explicit hold" <<< "${CANCEL2_OUT}"; then
+            ok "cancelled boot stays suppressed on a later gate failure (exit 0, no re-arm)"
+        else
+            bad "later start in a cancelled boot did not stay suppressed loudly"
+        fi
+    else
+        bad "later start in a cancelled boot re-armed (exit 1)"
+    fi
+    # A blocked flag plant stays loud WITH its cause (forward-compat
+    # first-failure lesson: a bare warning hid the errno). Revoking
+    # write on the hold dir makes touch refuse for real — a directory
+    # AT the flag path would NOT fail touch (it updates times fine) —
+    # so block the directory itself. The warning must name the command
+    # and rc, and the stop itself still exits 0. Permissions are
+    # restored before asserting so a failure here cannot pollute the
+    # adoption-hold cell below.
+    rm -rf /run/dxp4800/no-autoreboot
+    chmod 555 /run/dxp4800
+    DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/cancel-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot > "${GATE_TDIR}/cancel-fail.log" 2>&1 &
+    CANCEL_FAIL_PID=$!
+    sleep 2
+    kill -TERM "${CANCEL_FAIL_PID}" 2>/dev/null || true
+    if wait "${CANCEL_FAIL_PID}"; then
+        ok "operator stop with a blocked flag path still cancels (exit 0)"
+    else
+        bad "operator stop with a blocked flag path did not cancel"
+    fi
+    chmod 755 /run/dxp4800
+    if grep -q "touch rc=" "${GATE_TDIR}/cancel-fail.log"; then
+        ok "blocked flag plant names its cause (touch rc + diagnostic)"
+    else
+        bad "blocked flag plant hid its cause"
+    fi
+    rm -rf /run/dxp4800/no-autoreboot
     # Adoption hold (third-round item 1): a degraded converge whose datasets
     # are held for approval fails the gate WITHOUT scheduling a reboot, and
     # plants the per-boot flag the autoreboot unit's ConditionPathExists
@@ -2736,6 +2806,8 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'record_gate
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'IMPORT_BUDGET_SECS' "boot-complete centralizes the import wait budget (U-10 owns the value)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'FailureAction=reboot-force' "autoreboot lets PID1 reboot (logind-free by construction)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'systemctl stop dxp4800-autoreboot' "autoreboot documents the standard cancel path"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'operator hold recorded' "operator stop plants the per-boot hold (no re-arm this boot)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'explicit hold for this boot' "a held boot stays suppressed loudly on a later start"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'FailureAction=reboot-force' "autoreboot unit reboots via PID1"
 # alpha.11 ordering-cycle fix (hardware 2026-12-09): boot-complete must NOT
 # carry After=multi-user.target — with a site unit's
@@ -3326,7 +3398,7 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'STATE_DIR}/ldap-trust-bundle.pe
 check_grep tools/tool-images/dxp4800-samba.sh 'STATE_DIR}/ldap-trust-bundle.pem' "samba trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
 check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
-check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p3' "lego pins the upstream release (5.10.3) with the p3 per-service issuance patch"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p4' "lego pins the upstream release (5.10.3) with the p4 stale-store reset patch"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn svc_home' "lego namespaces accounts+certs per service (no shared cert object)"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn inspect_bundle' "lego reuses only verified fresh bundles (rate-limit care)"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn verify_staged' "lego publishes only exact-SAN staged bundles"

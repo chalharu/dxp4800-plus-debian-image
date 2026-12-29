@@ -187,13 +187,20 @@ entry:
     # (default) keeps the old `podman exec sh -c` behavior for the
     # Debian-based images.
     location: host
-    # TLS-verified S3 read-back (no silent success): connect to the
-    # container IP, verify the leaf against s3_fqdn with the lego chain
-    # plus the system roots, then speak one unsigned S3 request and demand
-    # the S3 401/403 XML answer. A 200 would mean anonymous access (fail
-    # closed); no answer at all fails the probe and keeps the old
-    # generation serving (existing entry semantics: DNAT flips only after
-    # the new generation probes green).
+    # TLS-verified S3 read-back (no silent success): `{host}` is the new
+    # container IP for the direct probe (pre-DNAT: the newcomer must serve
+    # before any traffic moves) and the LAN entry address for the entry
+    # probe (post-commit: the committed DNAT end to end). The entry table
+    # carries the LAN DNAT in the output chain as well as prerouting, so
+    # the host's own entry connection actually traverses DNAT to the
+    # container (host-originated packets never cross prerouting; without
+    # output DNAT the LAN entry refuses from the host even when
+    # committed). Either way the probe verifies the leaf against s3_fqdn
+    # with the lego chain plus the system roots, then speaks one unsigned
+    # S3 request and demands the S3 401/403 XML answer. A 200 would mean
+    # anonymous access (fail closed); no answer at all fails the probe
+    # and keeps the old generation serving (existing entry semantics:
+    # DNAT flips only after the new generation probes green).
     # Host-path note: the script runs on the host, so the LE bundle is
     # addressed through the `{le_host_dir}` param (rendered to the host
     # directory, e.g. /mnt/tank/appdata/tls-le), never the in-container

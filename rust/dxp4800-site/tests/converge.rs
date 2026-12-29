@@ -8299,6 +8299,219 @@ fn blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_an
     );
 }
 
+fn write_host_probe_service_contract(dir: &Path, app: &str, switch: &str) -> String {
+    // Same shape as write_test_service_contract, but the ready probe runs
+    // on the NAS host (`location: host`, the distroless/versitygw shape):
+    // no `podman exec` is ever issued for it; the rendered script runs via
+    // the host sh stub (DXP4800_SH_BIN).
+    let rel = format!("contracts-{app}-{switch}-host");
+    let cdir = dir.join(&rel);
+    std::fs::create_dir_all(&cdir).unwrap();
+    std::fs::write(
+        cdir.join(format!("dxp4800-{app}.app.yaml")),
+        format!(
+            r#"contract_schema: 1
+app: {app}
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-{app}:0.1.0-p0
+containerfile: dxp4800-{app}.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params: []
+smoke: {{run: --version, expect: {app}}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.99
+  ip_octet: 99
+  switch: {switch}
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 1234, scope: lan}}
+  probe:
+    kind: command
+    port: 1234
+    location: host
+    command: 'probe-target={{host}}:{{port}}'
+"#
+        ),
+    )
+    .unwrap();
+    cdir.to_string_lossy().into_owned()
+}
+
+fn stub_host_sh(fx: &Fixture, body: &str) -> HashMap<String, String> {
+    let sh = fx.tmp.join("sh-probe");
+    write_stub(
+        &sh,
+        &format!(
+            "echo \"hostprobe $*\" >> \"{calls}\"\n{body}\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut env = HashMap::new();
+    env.insert("DXP4800_SH_BIN".into(), sh.to_string_lossy().into_owned());
+    env
+}
+
+#[test]
+fn host_probe_direct_targets_container_ip_entry_targets_lan_via_output_dnat() {
+    // Alpha.16.11 field shape (nas102 generation 33): a host-located ready
+    // probe must render `{host}` as the NEW container IP for the direct
+    // (pre-DNAT) probe — independent of the DNAT state — and as the LAN
+    // entry address for the entry (post-commit) probe. The committed table
+    // must carry that LAN DNAT in the output chain too, or the host's own
+    // entry connection refuses (host-originated packets never cross
+    // prerouting): the exact 16.11 refusal shape.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let contract_dir = write_host_probe_service_contract(&fx.tmp, "hostapp", "drain");
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"hostapp","image":format!("ghcr.io/chalharu/dxp4800-hostapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = switch_env(&fx, contract_dir.clone());
+    env.extend(stub_host_sh(&fx, "exit 0"));
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let first = std::fs::read_link(fx.system.join("current")).unwrap();
+    let q1 = gen_quadlet(&fx, first.to_str().unwrap(), "hostapp");
+    let ip1 = unit_ip(&q1);
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("podman exec"),
+        "host-located probe must never use podman exec: {calls}"
+    );
+    let probes: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.starts_with("hostprobe "))
+        .collect();
+    assert_eq!(
+        probes.len(),
+        2,
+        "direct + entry host probes expected: {calls}"
+    );
+    assert!(
+        probes[0].contains(&format!("probe-target={ip1}:")),
+        "direct probe must render the new container IP {ip1}: {}",
+        probes[0]
+    );
+    assert!(
+        !probes[0].contains("203.0.113.12"),
+        "direct probe must not render the LAN entry (DNAT-independent): {}",
+        probes[0]
+    );
+    assert!(
+        probes[1].contains("probe-target=203.0.113.12:"),
+        "entry probe must render the LAN entry address: {}",
+        probes[1]
+    );
+    let direct_pos = calls.find(probes[0]).unwrap();
+    let commit_pos = calls.find("nft -f").expect("single production nft commit");
+    let entry_pos = calls.find(probes[1]).unwrap();
+    assert!(
+        direct_pos < commit_pos && commit_pos < entry_pos,
+        "order must be direct probe -> commit -> entry probe:\n{calls}"
+    );
+    let nft =
+        std::fs::read_to_string(fx.system.join(&first).join("nftables/dxp4800-entry.nft")).unwrap();
+    let output = nft
+        .split("chain output")
+        .nth(1)
+        .expect("output chain renders");
+    assert!(
+        output.contains(&format!(
+            "ip daddr 203.0.113.12 tcp dport 1234 dnat to {ip1}:1234"
+        )),
+        "committed table must carry the LAN DNAT in the output chain so the host entry probe traverses it:\n{nft}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let traces = rec["switch_traces"].as_array().unwrap();
+    let target_of = |event: &str| {
+        traces
+            .iter()
+            .find(|t| t["app"] == "hostapp" && t["event"] == event)
+            .and_then(|t| t["detail"]["target"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(target_of("DirectProbe"), ip1, "{rec}");
+    assert_eq!(target_of("EntryProbe"), "203.0.113.12", "{rec}");
+}
+
+#[test]
+fn host_probe_entry_failure_against_dead_dnat_target_fails_loud_and_restores_old() {
+    // Negative half of the 16.11 contract: when the committed DNAT target
+    // stops answering (the field's dead-new-generation shape), the
+    // host-located entry probe must fail loud and restore the old
+    // production DNAT — never a silent success on a refused connection.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let contract_dir = write_host_probe_service_contract(&fx.tmp, "rbhost", "drain");
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"rbhost","image":format!("ghcr.io/chalharu/dxp4800-rbhost@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = switch_env(&fx, contract_dir.clone());
+    env.extend(stub_host_sh(&fx, "exit 0"));
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+    std::fs::write(&fx.calls, "").unwrap();
+    // Second generation: the direct probe (container IP) passes, but the
+    // entry probe (LAN entry) refuses — the DNAT target is dead.
+    write_stub(
+        &fx.tmp.join("sh-probe"),
+        &format!(
+            "echo \"hostprobe $*\" >> \"{calls}\"\ncase \"$*\" in *203.0.113.12*) echo dnat-target-dead >&2; exit 1 ;; *) exit 0 ;; esac\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let rbhost_b = pick_noncolliding_digest(
+        &Path::new(&contract_dir).join("dxp4800-rbhost.app.yaml"),
+        "rbhost",
+        &format!("ghcr.io/chalharu/dxp4800-rbhost@sha256:{DIGEST_A}"),
+        &unit_ip(&gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbhost")),
+        &dxp4800_site::entry::container_dns_servers(&doc).expect("site DNS fixture must be valid"),
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-rbhost@sha256:{rbhost_b}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "dead-DNAT-target entry probe must fail loud: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(combined2.contains("dnat-target-dead"), "{combined2}");
+    let calls = fx.calls();
+    let nft_calls: Vec<&str> = calls.lines().filter(|l| l.starts_with("nft ")).collect();
+    assert!(
+        nft_calls
+            .iter()
+            .any(|l| l.contains(&format!("nft -f {}", old_nft.display()))),
+        "entry probe failure must restore old production DNAT: {nft_calls:?}"
+    );
+    assert!(
+        !calls.contains("podman exec"),
+        "host-located probes must never use podman exec, even on failure: {calls}"
+    );
+}
+
 #[test]
 fn blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_to_new() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

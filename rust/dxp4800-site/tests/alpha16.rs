@@ -86,6 +86,26 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
     assert!(nft.contains("ip daddr 192.0.2.10 tcp dport 636 dnat to 10.89.171.10:636"));
     assert!(nft.contains("ip daddr 10.89.0.10 tcp dport 389 dnat to 10.89.171.10:389"));
     assert!(nft.contains("ip daddr 10.89.0.10 tcp dport 636 dnat to 10.89.171.10:636"));
+    // Alpha.16.11 field fix: the host's own entry connection (host probe
+    // against the LAN address) never crosses prerouting, so the output
+    // chain must mirror the prerouting LAN DNAT — otherwise the entry
+    // probe refuses from the host even with the table committed.
+    let prerouting = nft
+        .split("chain output")
+        .next()
+        .expect("prerouting section precedes output");
+    let output = nft
+        .split("chain output")
+        .nth(1)
+        .expect("output chain renders");
+    assert!(
+        prerouting.contains("ip daddr 192.0.2.10 tcp dport 636 dnat to 10.89.171.10:636"),
+        "prerouting must DNAT the LAN entry:\n{nft}"
+    );
+    assert!(
+        output.contains("ip daddr 192.0.2.10 tcp dport 636 dnat to 10.89.171.10:636"),
+        "output must mirror the LAN DNAT for host-originated entry:\n{nft}"
+    );
     assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 389"));
     assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 636"));
     assert!(!nft.contains("ip daddr 192.0.2.10 tcp dport 389"));

@@ -12,6 +12,20 @@ fn probe_timeout() -> Duration {
     Duration::from_secs(120)
 }
 
+/// `{host}` rendering contract (alpha.16.11 field fix): the caller — not
+/// this renderer — selects the target, and the two probe phases use
+/// different ones by meaning. The direct probe (pre-DNAT) renders the NEW
+/// generation container IP for bridge apps (host-network apps have no
+/// container IP and probe the LAN entry instead): it proves the newcomer
+/// serves before any traffic moves, independent of the DNAT state. The
+/// entry probe (post-commit) renders the LAN entry address and proves the
+/// committed production DNAT end to end; the entry table carries the LAN
+/// DNAT in the output chain too, so the host's own connection actually
+/// traverses it (prerouting never sees host-originated packets — probing
+/// the LAN address from the host without output DNAT refuses even when
+/// committed, the nas102 16.11 shape). Rendering a LAN address into a
+/// direct probe, or a container IP into an entry probe, inverts the
+/// cutover meaning and must fail review.
 pub fn render_probe_script(
     contract: &Value,
     params: &BTreeMap<String, Value>,

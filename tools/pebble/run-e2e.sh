@@ -52,6 +52,9 @@
 #       homes, and no shared certificates/ at the state root.
 #   P2e SAN-mismatch recovery: a bundle whose SAN set differs from the
 #       declaration is reissued; the old bundle is kept as .prev.
+#       The stale per-service store holds the full lego set (16.11
+#       field shape: crt/key/issuer.crt/.json) so the cell also proves
+#       the reset clears orphaned records instead of failing on them.
 #   P2f single-service runs publish only that service (no trace of the
 #       other service in output or state).
 #   P2g reuse: a fresh bundle is reused with no ACME traffic (serial
@@ -636,6 +639,31 @@ cp "${WORK}/meout/ldap/cert.pem" "${WORK}/meout/ldap/chain.pem"
 # read the squatting bundle to diagnose the SAN drift (the reissued
 # bundle still gets production 1736:1734:640 via the publish path).
 chmod 644 "${WORK}/meout/ldap/"*.pem
+# Alpha.16.11 field shape (nas102): the stale per-service store ALSO
+# holds the union-SAN leaf's full lego artifact set (crt/key/issuer.crt
+# plus the .json resource record the renewal path reads). Resetting only
+# the PEM trio orphans the .json and the next `lego run` dies on
+# `certificates/${PRIMARY_FQDN}.crt: no such file` instead of issuing
+# fresh — the exact 16.11 backoff-retry loop. Seed the whole set so the
+# cell proves the reset clears it.
+mkdir -p "${WORK}/mestate/ldap/certificates"
+chmod 777 "${WORK}/mestate" "${WORK}/mestate/ldap" "${WORK}/mestate/ldap/certificates"
+cp "${WORK}/meout/ldap/cert.pem" "${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}.crt"
+cp "${WORK}/meout/ldap/key.pem" "${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}.key"
+cp "${WORK}/meout/ldap/cert.pem" "${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}.issuer.crt"
+python3 - "${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}" "${WORK}/meout/ldap/cert.pem" "${WORK}/meout/ldap/key.pem" <<'PY'
+import base64, json, sys
+prefix, cert_pem, key_pem = sys.argv[1], open(sys.argv[2], 'rb').read(), open(sys.argv[3], 'rb').read()
+json.dump({"domain": prefix.rsplit('/', 1)[-1],
+           "certURL": "https://127.0.0.1:14000/my-order/seed",
+           "certStableURL": "https://127.0.0.1:14000/my-order/seed",
+           "privateKey": base64.b64encode(key_pem).decode(),
+           "certificate": base64.b64encode(cert_pem).decode(),
+           "issuerCertificate": base64.b64encode(cert_pem).decode(),
+           "csr": base64.b64encode(b"seed").decode()},
+          open(prefix + ".json", "w"))
+PY
+chmod 644 "${WORK}/mestate/ldap/certificates/"*
 S_ME_SEED="$(serial_of "${WORK}/meout/ldap/cert.pem")"
 "${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-mismatch" \
     --cap-drop ALL \
@@ -664,6 +692,22 @@ GOT_PREV="$(leaf_dns "${WORK}/meout/ldap.prev/cert.pem")"
     || die "P2e: the old generation was not kept as .prev (got [${GOT_PREV}])"
 OWNER_ME="$(stat -c '%u:%g:%a' "${WORK}/meout/ldap/key.pem")"
 [[ "${OWNER_ME}" == "1736:1734:640" ]] || die "P2e: reissued key.pem is ${OWNER_ME} (want production 1736:1734:640)"
+# Alpha.16.11: the stale stored set (including the .json record) must be
+# gone — replaced by the fresh issuance, not orphaned beside it. A
+# leftover would carry the seed serial; the live store must match the
+# published bundle instead.
+S_ME_STORED="$(serial_of "${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}.crt")"
+[[ "${S_ME_STORED}" == "$(serial_of "${WORK}/meout/ldap/cert.pem")" ]] \
+    || die "P2e: stored cert does not match the published reissue (stale set survived the reset)"
+[[ "${S_ME_STORED}" != "${S_ME_SEED}" ]] \
+    || die "P2e: stale stored cert survived the reset (seed serial still live)"
+# The seeded stale store held a .json resource record too: whatever .json
+# is live now must be the fresh issuance record (valid JSON), never the
+# orphaned seed the old reset left behind.
+if [[ -e "${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}.json" ]]; then
+    python3 -c "import json; json.load(open('${WORK}/mestate/ldap/certificates/${PRIMARY_FQDN}.json'))" \
+        || die "P2e: live .json record is not the fresh issuance (stale set survived the reset)"
+fi
 log "P2e proven: drift reissued, old generation kept as .prev"
 "${BUILDER}" rm -f e2e-lego-mismatch >/dev/null 2>&1 || true
 }
