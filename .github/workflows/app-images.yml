@@ -175,8 +175,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       # A 2-minute flake in one app must never cancel another leg: every
       # matrix job is a required check, so a failure still fails the run.
@@ -267,6 +265,8 @@ jobs:
           key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
       - name: Build, smoke and save (load-back proof)
         if: env.SKIP_APP != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
@@ -528,8 +528,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -593,6 +591,8 @@ jobs:
             echo "no podman layer cache to unpack (cold key)"
           fi
       - name: Build, minimal-smoke and save (handoff tarballs)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
@@ -819,8 +819,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -854,6 +852,8 @@ jobs:
           cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: Load verify-built stack and run E2E cell (no rebuild)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APP_VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
@@ -915,8 +915,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -935,6 +933,7 @@ jobs:
       - name: Build tiny apps with roundtrip under tamper, expect loud failure
         env:
           DXP4800_TEST_TAMPER_TARBALL: ${{ matrix.tamper }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
@@ -1016,8 +1015,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out the tree
         uses: actions/checkout@v7.0.1
@@ -1026,6 +1023,7 @@ jobs:
       - name: Pebble E2E group leg (isolated pod, no published ports)
         env:
           E2E_GROUP: ${{ matrix.group }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           command -v podman >/dev/null \

@@ -1180,8 +1180,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1238,6 +1236,7 @@ jobs:
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           raws=(artifacts/dxp4800-host_*.raw)
@@ -1254,6 +1253,7 @@ jobs:
         # copy; the download stays untouched.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           raws=(artifacts/dxp4800-host_*.raw)
@@ -1269,6 +1269,7 @@ jobs:
         # copies; the download stays untouched.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           raws=(artifacts/dxp4800-host_*.raw)
@@ -1310,8 +1311,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1387,6 +1386,7 @@ jobs:
         # stays untouched (re-verified by SHA256SUMS at publish time).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1420,8 +1420,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1505,6 +1503,7 @@ jobs:
         # publish time).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1538,8 +1537,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1615,6 +1612,7 @@ jobs:
         # the hermetic updater step in the build job.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1651,8 +1649,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1729,6 +1725,7 @@ jobs:
         # guest-driven.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1762,8 +1759,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1822,6 +1817,7 @@ jobs:
         # No gate runs here — the loader's own counter does the work.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1855,8 +1851,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1915,6 +1909,7 @@ jobs:
         # <ver>.g<gen>) and fall back unmanned on failure (hardware T1).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1955,8 +1950,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         # Runs BEFORE the QEMU install below (no qemu binary needed) and
@@ -2045,6 +2038,7 @@ jobs:
         # from a missing generation, degraded-boot gate fail + repair.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2085,8 +2079,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2150,6 +2142,7 @@ jobs:
       - name: QEMU GitOps recovery scenario 9a (gate fail + repair) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9a
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2207,8 +2200,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2272,6 +2263,7 @@ jobs:
       - name: QEMU GitOps recovery scenario 9b (counted fallback) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9b
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2312,8 +2304,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2377,6 +2367,7 @@ jobs:
       - name: QEMU GitOps 9c unattended fallback test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9c
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2417,8 +2408,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2482,6 +2471,7 @@ jobs:
       - name: QEMU forward-compat transition cell test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-fwd
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
