@@ -78,7 +78,14 @@ hold_this_boot() {
     log "operator hold recorded in ${NO_AUTOREBOOT_FLAG}: no autoreboot for the rest of this boot"
 }
 
-trap 'log "cancelled (systemctl stop during the grace); no reboot"; hold_this_boot; exit 0' TERM
+# A re-signal must never kill the flag plant: stopping an activating
+# oneshot can deliver a second SIGTERM to the cgroup while this handler
+# runs (observed in QEMU as `mkdir rc=143` with the hold never planted),
+# and a forked child resets caught traps to default. Ignoring TERM first
+# (a builtin, so it cannot itself be interrupted) makes the handler and
+# every child it forks immune to re-signals; the mkdir/touch diagnostics
+# below stay exactly as loud as before.
+trap 'trap "" TERM; log "cancelled (systemctl stop during the grace); no reboot"; hold_this_boot; exit 0' TERM
 
 boot_counted_active() {
     [[ -e "${BOOT_COUNT_EFIVAR}" ]]

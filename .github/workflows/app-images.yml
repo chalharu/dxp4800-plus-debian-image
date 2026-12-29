@@ -20,10 +20,21 @@ on:
         default: all
 permissions:
   contents: read
+# NAS-47: same superseded-run cancellation as ci.yml — PR runs share one
+# group per PR number with a literal cancel-in-progress: true, so only the
+# same PR's stale runs cancel. Non-PR runs (push to main, workflow_dispatch
+# publishes) fall back to the unique run_id, so each owns a solitary group
+# and is never cancelled. The app publish legs (publish/publish-samba) keep
+# release semantics and are excluded by construction: they run only on
+# non-PR events, whose groups are always solitary. Never keys on the branch
+# name, so same-named fork branches never share a group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 env:
+  # NAS-47: the wrapper's self-cancel poller matches same-workflow runs
+  # by file path (the runs API names the branch and path, not the PR).
+  CANCEL_WORKFLOW_PATH: .github/workflows/app-images.yml
   TRIVY_VERSION: "0.69.3"
   TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
 jobs:
@@ -163,6 +174,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read
     strategy:
       # A 2-minute flake in one app must never cancel another leg: every
       # matrix job is a required check, so a failure still fails the run.
@@ -253,6 +265,8 @@ jobs:
           key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
       - name: Build, smoke and save (load-back proof)
         if: env.SKIP_APP != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
@@ -271,7 +285,10 @@ jobs:
           # (image ID), metadata (USER/entrypoint), and minimal start
           # re-proven. PRs never publish (push steps stay skipped on
           # pull_request) but prove the same save path main publishes.
-          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # build tree instead of leaving podman children behind.
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
+          sudo -E ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only "${{ matrix.app }}" \
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
@@ -508,6 +525,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -571,6 +589,8 @@ jobs:
             echo "no podman layer cache to unpack (cold key)"
           fi
       - name: Build, minimal-smoke and save (handoff tarballs)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
@@ -587,8 +607,10 @@ jobs:
           # Minimal samba smoke only (pod three-point, no converge-switch
           # E2E — that coverage lives exclusively in samba-cells). ldap
           # and heimdal are handoff-only copies here.
-          sudo DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
-            ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+          # NAS-47: cancel-kill wrapper (see verify above).
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
+          sudo -E DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba,ldap,heimdal \
             --output-dir "${GITHUB_WORKSPACE}/out-samba" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-samba/"
@@ -794,6 +816,7 @@ jobs:
     needs: [validate-dispatch, detect, verify-samba]
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -827,6 +850,8 @@ jobs:
           cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: Load verify-built stack and run E2E cell (no rebuild)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APP_VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
@@ -844,9 +869,27 @@ jobs:
             sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
           }
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
-          sudo DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
-            ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # samba E2E cell tree instead of leaving podman children behind.
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
+          sudo -E DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba --cell "${{ matrix.cell }}"
+      # NAS-47: runs only when this job was cancelled (superseded run).
+      # Proves the cancel-kill wrapper left no orphan E2E pods behind:
+      # each runner hosts only this cell, so any remaining pod is ours.
+      # No live pipe into grep (SC2337): capture first, then test.
+      - name: Assert no orphan E2E pods after cancel
+        if: cancelled()
+        run: |
+          set -euo pipefail
+          pods="$(sudo podman pod ps -q)"
+          if [[ -n "${pods}" ]]; then
+            echo "error: orphan E2E pods remain after cancel:" >&2
+            sudo podman pod ps >&2 || true
+            exit 1
+          fi
+          echo "no orphan E2E pods"
   # CI A-cell (twelfth review): real-injection negatives for the load-back
   # proof. Each matrix value tampers the just-built tarballs AFTER the
   # honest build+save (byte flip, truncation to 5 %, or content swap with
@@ -869,6 +912,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -887,6 +931,7 @@ jobs:
       - name: Build tiny apps with roundtrip under tamper, expect loud failure
         env:
           DXP4800_TEST_TAMPER_TARBALL: ${{ matrix.tamper }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
@@ -903,7 +948,10 @@ jobs:
           # bash -e a bare `cmd; rc=$?` would die before capturing it.
           # tee, not a sudo redirect: sudo does not apply to `>` (SC2024),
           # and pipefail preserves the tampered build's nonzero status.
-          if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL ./tools/build-tool-images.sh --version 0.0.0-p0 \
+          # NAS-47: cancel-kill wrapper (see verify above).
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
+          if sudo -E --preserve-env=DXP4800_TEST_TAMPER_TARBALL \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \
             --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip 2>&1 | tee neg.log; then
             rc=0
@@ -964,6 +1012,7 @@ jobs:
         group: [issuance, field, linkage, update, accounts]
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Check out the tree
         uses: actions/checkout@v7.0.1
@@ -972,11 +1021,14 @@ jobs:
       - name: Pebble E2E group leg (isolated pod, no published ports)
         env:
           E2E_GROUP: ${{ matrix.group }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           command -v podman >/dev/null \
             || { sudo apt-get update; sudo apt-get install -y podman; }
-          sudo -E ./tools/pebble/run-e2e.sh --group "${E2E_GROUP}"
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # pebble E2E pod tree instead of leaving podman children behind.
+          sudo -E ./tools/ci/run-with-cancel-kill.sh -- ./tools/pebble/run-e2e.sh --group "${E2E_GROUP}"
   # NAS-8 aggregate gate: the single stable required check for this
   # workflow (branch protection needs only `app-images-gate`, never the
   # matrix legs, so job renames stop forcing protection updates). Runs

@@ -523,15 +523,68 @@ wait_fail_count 1 600 || exit 1
 echo "PASS: Phase A — gate failed the stale boot, slot not blessed"
 BOOT1_ID="$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)"
 [[ -n "${BOOT1_ID}" ]] || { echo "FAIL: Phase A — cannot read boot id (triage baseline)" >&2; exit 1; }
-for _ in 1 2 3; do
-    ssh_root "systemctl stop dxp4800-autoreboot" >/dev/null 2>&1 || true
+# OnFailure activation is asynchronous: the reboot unit may still be
+# loading when the gate failure is observed, and stopping it before its
+# main process exists is a documented no-op — the activation is cancelled,
+# no TERM is ever delivered, and the trap that plants the per-boot hold
+# never fires. The unit is Type=oneshot, so `activating` spans the whole
+# 60s grace sleep (it only reads `active` after ExecStart exits); waiting
+# for `active` is therefore wrong. Wait (bounded) for a live MainPID
+# instead: a nonzero MainPID proves ExecStart forked and the stop below
+# will land on a real process. Then settle one beat so the fresh script
+# is past its top-of-file trap arming and inside the grace sleep before
+# the stop arrives. State names come from `systemctl show`, never from
+# is-active exit codes.
+AUTOREBOOT_STATE=""
+AUTOREBOOT_MAINPID="0"
+AUTOREBOOT_WAIT_START="${SECONDS}"
+for _ in $(seq 1 10); do
+    AUTOREBOOT_STATE="$(ssh_root "systemctl show -p ActiveState --value dxp4800-autoreboot" 2>/dev/null || true)"
+    AUTOREBOOT_MAINPID="$(ssh_root "systemctl show -p MainPID --value dxp4800-autoreboot" 2>/dev/null || true)"
+    if [[ -n "${AUTOREBOOT_MAINPID}" && "${AUTOREBOOT_MAINPID}" != "0" ]]; then
+        break
+    fi
     sleep 3
-    ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 && continue
-    break
 done
-ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 \
-    && { echo "FAIL: Phase A — pending autoreboot would not stop (triage failed)" >&2; exit 1; }
-echo "PASS: Phase A — operator triage stopped the pending autoreboot (boot ${BOOT1_ID})"
+AUTOREBOOT_WAIT_ELAPSED=$((SECONDS - AUTOREBOOT_WAIT_START))
+if [[ -z "${AUTOREBOOT_MAINPID}" || "${AUTOREBOOT_MAINPID}" == "0" ]]; then
+    echo "FAIL: Phase A — autoreboot unit never forked its main process within ${AUTOREBOOT_WAIT_ELAPSED}s of gate failure (state: ${AUTOREBOOT_STATE:-unknown}, MainPID: ${AUTOREBOOT_MAINPID:-unknown}; OnFailure did not fire?)" >&2
+    exit 1
+fi
+sleep 3
+AUTOREBOOT_MAINPID="$(ssh_root "systemctl show -p MainPID --value dxp4800-autoreboot" 2>/dev/null || true)"
+if [[ -z "${AUTOREBOOT_MAINPID}" || "${AUTOREBOOT_MAINPID}" == "0" ]]; then
+    echo "FAIL: Phase A — autoreboot main process exited before triage (state: $(ssh_root "systemctl show -p ActiveState --value dxp4800-autoreboot" 2>/dev/null || true); reboot suppressed by config, not by triage?)" >&2
+    exit 1
+fi
+echo "PASS: Phase A — autoreboot grace sleep running (MainPID ${AUTOREBOOT_MAINPID}) ${AUTOREBOOT_WAIT_ELAPSED}s after gate failure (async OnFailure activation, TERM trap armed)"
+# A single stop: the trap needs its whole flight (slow serial-console
+# logging under QEMU) to plant the hold. Re-stopping while it runs
+# re-SIGTERMs the cgroup and kills the trap's own mkdir/touch — observed
+# in CI as `mkdir rc=143` with the hold never planted. So stop once, then
+# only watch. A completed trap exits 0, which reads `active` (RemainAfterExit),
+# never `inactive` — active/exited is the success shape here, and the
+# per-boot hold assert below stays the decider.
+ssh_root "systemctl stop dxp4800-autoreboot" >/dev/null 2>&1 || true
+TRIAGE_STATE=""
+TRIAGE_START="${SECONDS}"
+for _ in $(seq 1 10); do
+    TRIAGE_STATE="$(ssh_root "systemctl show -p ActiveState --value dxp4800-autoreboot" 2>/dev/null || true)"
+    if [[ "${TRIAGE_STATE}" != "activating" && "${TRIAGE_STATE}" != "deactivating" ]]; then
+        break
+    fi
+    sleep 3
+done
+TRIAGE_ELAPSED=$((SECONDS - TRIAGE_START))
+if [[ "${TRIAGE_STATE}" == "activating" || "${TRIAGE_STATE}" == "deactivating" ]]; then
+    echo "FAIL: Phase A — autoreboot unit still ${TRIAGE_STATE} ${TRIAGE_ELAPSED}s after a single operator stop (trap did not settle)" >&2
+    exit 1
+fi
+if [[ "${TRIAGE_STATE}" == "failed" ]]; then
+    echo "FAIL: Phase A — autoreboot unit failed after operator stop (FailureAction=reboot-force may be firing)" >&2
+    exit 1
+fi
+echo "PASS: Phase A — operator triage settled the pending autoreboot to ${TRIAGE_STATE:-unknown} (boot ${BOOT1_ID}; single stop, trap left to complete)"
 # Alpha.16.11 field fix: the stop must stay suppressing for the rest of
 # this boot (a later gate failure must not re-arm the reboot from under
 # triage). The trap records the same per-boot hold the adoption design

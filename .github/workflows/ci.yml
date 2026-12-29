@@ -22,10 +22,23 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# NAS-47: a newer push on the same PR cancels the stale run, so superseded
+# long jobs (QEMU harnesses) die instead of burning runner minutes.
+# PR runs share one group per PR number, so only the same PR's stale runs
+# cancel (cancel-in-progress is a literal true: no expression to
+# mis-evaluate). Non-PR runs (push to main, tags, workflow_dispatch) fall
+# back to the unique run_id, so each owns a solitary group: they can never
+# cancel, nor be cancelled by, any other run. The tag-only publish-release
+# job keeps release semantics and is excluded by construction (tag runs
+# never share a group). The group never keys on the branch name, so two
+# forks pushing the same branch name never cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 env:
+  # NAS-47: the wrapper's self-cancel poller matches same-workflow runs
+  # by file path (the runs API names the branch and path, not the PR).
+  CANCEL_WORKFLOW_PATH: .github/workflows/ci.yml
   # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
   MKOSI_VERSION: "27.1"
@@ -1166,6 +1179,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1222,13 +1236,14 @@ jobs:
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           raws=(artifacts/dxp4800-host_*.raw)
           RAW="${raws[0]}"
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in artifacts/" >&2; exit 1; }
           echo "testing ${RAW}"
-          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 300
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 300
       - name: QEMU boot-counting (bless) test
         # Raw image, plain ESP: counted-UKI boot must end blessed (UKI
         # renamed to the plain name), never silently skipped — the
@@ -1238,13 +1253,14 @@ jobs:
         # copy; the download stays untouched.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           raws=(artifacts/dxp4800-host_*.raw)
           RAW="${raws[0]}"
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in artifacts/" >&2; exit 1; }
           echo "testing boot counting on ${RAW}"
-          ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 300
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 300
       - name: QEMU md-ESP boot-counting (bless) test
         # Hardware layout repro: ESP as an mdadm RAID1 (metadata 1.0) mirror
         # instead of a plain partition. systemd-bless-boot resolves the ESP
@@ -1253,13 +1269,14 @@ jobs:
         # copies; the download stays untouched.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           raws=(artifacts/dxp4800-host_*.raw)
           RAW="${raws[0]}"
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in artifacts/" >&2; exit 1; }
           echo "testing boot counting on md-backed ESP from ${RAW}"
-          ./tests/qemu-md-bless-test.sh --image "${RAW}" --timeout 300
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-md-bless-test.sh --image "${RAW}" --timeout 300
       - name: Upload QEMU serial log on failure
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -1267,6 +1284,18 @@ jobs:
           name: qemu-serial-boot-md
           path: qemu-artifacts/
           retention-days: 14
+      # NAS-47: runs only when this job was cancelled (superseded run).
+      # Proves the cancel-kill wrapper left no orphan QEMU behind: the
+      # harness qemu-system-x86_64 processes must already be gone.
+      - name: Assert no orphan QEMU processes after cancel
+        if: cancelled()
+        run: |
+          if pgrep -af "qemu-system-x86_64" >/dev/null; then
+            echo "error: orphan qemu-system-x86_64 processes remain after cancel:" >&2
+            pgrep -af "qemu-system-x86_64" >&2 || true
+            exit 1
+          fi
+          echo "no orphan qemu-system-x86_64 processes"
   qemu-deployed:
     name: QEMU deployed-slot acceptance test
     runs-on: ubuntu-24.04
@@ -1281,6 +1310,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1356,6 +1386,7 @@ jobs:
         # stays untouched (re-verified by SHA256SUMS at publish time).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1364,7 +1395,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/deployed-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing deployed slot from ${TARBALL}"
-          ./tests/qemu-deployed-slot-test.sh --tar "${TARBALL}" \
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-deployed-slot-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/deployed-tar.sums --timeout 420
           rm -f /tmp/deployed-tar.sums
       - name: Upload QEMU serial log on failure
@@ -1388,6 +1419,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1471,6 +1503,7 @@ jobs:
         # publish time).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1479,7 +1512,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/degraded-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing single-lung root boot from ${TARBALL}"
-          ./tests/qemu-degraded-root-test.sh --tar "${TARBALL}" \
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-degraded-root-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/degraded-tar.sums --side both --timeout 480
           rm -f /tmp/degraded-tar.sums
       - name: Upload QEMU serial log on failure
@@ -1503,6 +1536,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1578,6 +1612,7 @@ jobs:
         # the hermetic updater step in the build job.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1586,7 +1621,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/hostid-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing A/B host identity from ${TARBALL}"
-          ./tests/qemu-hostid-ab-test.sh --tar "${TARBALL}" \
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-hostid-ab-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/hostid-tar.sums --timeout 600
           rm -f /tmp/hostid-tar.sums
       - name: Upload QEMU serial log on failure
@@ -1613,6 +1648,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1689,6 +1725,7 @@ jobs:
         # guest-driven.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1697,7 +1734,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/rollback-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing gate-failure rollback from ${TARBALL}"
-          ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/rollback-tar.sums --timeout 600 --scenario a
           rm -f /tmp/rollback-tar.sums
       - name: Upload QEMU serial log on failure
@@ -1721,6 +1758,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1779,6 +1817,7 @@ jobs:
         # No gate runs here — the loader's own counter does the work.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1787,7 +1826,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/rollback-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing panic rollback from ${TARBALL}"
-          ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/rollback-tar.sums --timeout 600 --scenario b
           rm -f /tmp/rollback-tar.sums
       - name: Upload QEMU serial log on failure
@@ -1811,6 +1850,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1869,6 +1909,7 @@ jobs:
         # <ver>.g<gen>) and fall back unmanned on failure (hardware T1).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -1877,7 +1918,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/rollback-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing same-version redeploy from ${TARBALL}"
-          ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
+          ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/rollback-tar.sums --timeout 600 --scenario c
           rm -f /tmp/rollback-tar.sums
       - name: Upload QEMU serial log on failure
@@ -1908,6 +1949,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         # Runs BEFORE the QEMU install below (no qemu binary needed) and
@@ -1996,6 +2038,7 @@ jobs:
         # from a missing generation, degraded-boot gate fail + repair.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2004,8 +2047,8 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps loop from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
-            ./tests/qemu-gitops-test.sh --tar "${TARBALL}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops-tar.sums --timeout 1500
           rm -f /tmp/gitops-tar.sums
       - name: Upload QEMU serial log on failure
@@ -2035,6 +2078,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2098,6 +2142,7 @@ jobs:
       - name: QEMU GitOps recovery scenario 9a (gate fail + repair) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9a
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2106,8 +2151,8 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9a-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps qemu-gitops-9a from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
-            ./tests/qemu-gitops-9a-test.sh --tar "${TARBALL}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-9a-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops9a-tar.sums --timeout 1200
           rm -f /tmp/gitops9a-tar.sums
       - name: Upload QEMU serial log on failure
@@ -2154,6 +2199,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2217,6 +2263,7 @@ jobs:
       - name: QEMU GitOps recovery scenario 9b (counted fallback) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9b
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2225,8 +2272,8 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9b-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps qemu-gitops-9b from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
-            ./tests/qemu-gitops-9b-test.sh --tar "${TARBALL}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-9b-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops9b-tar.sums --timeout 1500
           rm -f /tmp/gitops9b-tar.sums
       - name: Upload QEMU serial log on failure
@@ -2256,6 +2303,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2319,6 +2367,7 @@ jobs:
       - name: QEMU GitOps 9c unattended fallback test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9c
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2327,8 +2376,8 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9c-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps 9c unattended fallback from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
-            ./tests/qemu-gitops-9c-test.sh --tar "${TARBALL}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-9c-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops9c-tar.sums --timeout 1200
           rm -f /tmp/gitops9c-tar.sums
       - name: Upload QEMU serial log on failure
@@ -2358,6 +2407,7 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2421,6 +2471,7 @@ jobs:
       - name: QEMU forward-compat transition cell test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-fwd
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
           tars=(artifacts/dxp4800-host_*.tar.gz)
@@ -2429,8 +2480,8 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/fwd-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing forward-compat transition from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
-            ./tests/qemu-forward-compat-test.sh --tar "${TARBALL}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-forward-compat-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/fwd-tar.sums --timeout 1500
           rm -f /tmp/fwd-tar.sums
       - name: Upload QEMU serial log on failure
