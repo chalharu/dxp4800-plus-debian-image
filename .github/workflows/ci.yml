@@ -1176,6 +1176,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1303,6 +1306,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1410,6 +1416,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1525,6 +1534,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1635,6 +1647,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1743,6 +1758,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1833,6 +1851,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1930,6 +1951,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         # Runs BEFORE the QEMU install below (no qemu binary needed) and
@@ -2026,7 +2050,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps loop from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops-tar.sums --timeout 1500
           rm -f /tmp/gitops-tar.sums
@@ -2057,6 +2081,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2128,7 +2155,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9a-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps qemu-gitops-9a from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-9a-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops9a-tar.sums --timeout 1200
           rm -f /tmp/gitops9a-tar.sums
@@ -2176,6 +2203,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2247,7 +2277,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9b-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps qemu-gitops-9b from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-9b-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops9b-tar.sums --timeout 1500
           rm -f /tmp/gitops9b-tar.sums
@@ -2278,6 +2308,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2349,7 +2382,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9c-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps 9c unattended fallback from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-gitops-9c-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops9c-tar.sums --timeout 1200
           rm -f /tmp/gitops9c-tar.sums
@@ -2380,6 +2413,9 @@ jobs:
       && needs.build.result == 'success'
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Probe acceleration (pre-rule KVM state for the record)
         run: |
@@ -2451,7 +2487,7 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/fwd-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing forward-compat transition from ${TARBALL}"
-          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+          sudo -E QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tests/qemu-forward-compat-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/fwd-tar.sums --timeout 1500
           rm -f /tmp/fwd-tar.sums

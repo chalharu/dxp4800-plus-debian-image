@@ -171,6 +171,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       # A 2-minute flake in one app must never cancel another leg: every
       # matrix job is a required check, so a failure still fails the run.
@@ -281,7 +284,10 @@ jobs:
           # pull_request) but prove the same save path main publishes.
           # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
           # build tree instead of leaving podman children behind.
-          sudo ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # build tree instead of leaving podman children behind.
+          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          sudo -E ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only "${{ matrix.app }}" \
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
@@ -518,6 +524,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -598,7 +607,8 @@ jobs:
           # E2E — that coverage lives exclusively in samba-cells). ldap
           # and heimdal are handoff-only copies here.
           # NAS-47: cancel-kill wrapper (see verify above).
-          sudo DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
+          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          sudo -E DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba,ldap,heimdal \
             --output-dir "${GITHUB_WORKSPACE}/out-samba" --roundtrip
@@ -805,6 +815,9 @@ jobs:
     needs: [validate-dispatch, detect, verify-samba]
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -857,16 +870,20 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
           # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
           # samba E2E cell tree instead of leaving podman children behind.
-          sudo DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
+          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          sudo -E DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba --cell "${{ matrix.cell }}"
       # NAS-47: runs only when this job was cancelled (superseded run).
       # Proves the cancel-kill wrapper left no orphan E2E pods behind:
       # each runner hosts only this cell, so any remaining pod is ours.
+      # No live pipe into grep (SC2337): capture first, then test.
       - name: Assert no orphan E2E pods after cancel
         if: cancelled()
         run: |
-          if sudo podman pod ps -q | grep -q .; then
+          set -euo pipefail
+          pods="$(sudo podman pod ps -q)"
+          if [[ -n "${pods}" ]]; then
             echo "error: orphan E2E pods remain after cancel:" >&2
             sudo podman pod ps >&2 || true
             exit 1
@@ -894,6 +911,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -929,7 +949,8 @@ jobs:
           # tee, not a sudo redirect: sudo does not apply to `>` (SC2024),
           # and pipefail preserves the tampered build's nonzero status.
           # NAS-47: cancel-kill wrapper (see verify above).
-          if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL \
+          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          if sudo -E --preserve-env=DXP4800_TEST_TAMPER_TARBALL \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \
             --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip 2>&1 | tee neg.log; then
@@ -991,6 +1012,9 @@ jobs:
         group: [issuance, field, linkage, update, accounts]
     permissions:
       contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out the tree
         uses: actions/checkout@v7.0.1

@@ -78,5 +78,80 @@ fi
 rc=0; "${WRAP}" || rc=$?
 if [[ "${rc}" -eq 2 ]]; then ok "missing -- fails with rc=2"; else bad "missing -- rc=${rc}"; fi
 
+echo "== cancel polling: self-kill switch =="
+# Probe fixtures live in per-run files (never one fixed path: parallel
+# runs must not observe each other).
+echo "completed cancelled" > "/tmp/poll-cancelled-${TAG}"
+echo "in_progress null" > "/tmp/poll-healthy-${TAG}"
+
+# --- 5. two consecutive cancelled reads kill a TERM-ignoring child ---
+CANCEL_STATUS_CMD="cat /tmp/poll-cancelled-${TAG}" \
+CANCEL_POLL_INTERVAL=1 \
+    "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-pollkill' sleep 300" &
+WPID=$!
+START="${SECONDS}"
+rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
+if [[ "${rc}" -eq 143 ]]; then
+    ok "poll-triggered kill exits 143 (got ${rc})"
+else
+    bad "poll-triggered kill exit: want 143, got ${rc}"
+fi
+if [[ "${ELAPSED}" -lt 30 ]]; then
+    ok "poll-triggered kill reaped child in ${ELAPSED}s"
+else
+    bad "poll-triggered kill took ${ELAPSED}s"
+fi
+if pgrep -f "${TAG}-pollkill" >/dev/null 2>&1; then
+    bad "pollkill child survived the poll-triggered kill"
+    pkill -KILL -f "${TAG}-pollkill" 2>/dev/null || true
+else
+    ok "no pollkill child left behind"
+fi
+
+# --- 6. a single cancelled read never kills (flapping probe) ---
+printf '0\n' > "/tmp/poll-flap-n-${TAG}"
+cat > "/tmp/poll-flap-${TAG}.sh" <<EOF
+#!/usr/bin/env bash
+n="\$(cat /tmp/poll-flap-n-${TAG})"
+echo "\$((n + 1))" > "/tmp/poll-flap-n-${TAG}"
+if [[ "\${n}" -lt 2 ]]; then echo "completed cancelled"; else echo "in_progress null"; fi
+EOF
+chmod +x "/tmp/poll-flap-${TAG}.sh"
+# Pattern is cancelled, cancelled, healthy, ... with CONSECUTIVE=3 the
+# third read resets the streak, so the 5s child must survive intact.
+CANCEL_STATUS_CMD="/tmp/poll-flap-${TAG}.sh" \
+CANCEL_POLL_INTERVAL=1 CANCEL_POLL_CONSECUTIVE=3 \
+    "${WRAP}" -- sleep 5 &
+WPID=$!
+START="${SECONDS}"
+rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
+if [[ "${rc}" -eq 0 ]]; then
+    ok "flapping probe never kills (rc=${rc})"
+else
+    bad "flapping probe killed or broke completion (rc=${rc})"
+fi
+if [[ "${ELAPSED}" -ge 4 && "${ELAPSED}" -lt 30 ]]; then
+    ok "flapping child ran its full course (${ELAPSED}s)"
+else
+    bad "flapping child ran ${ELAPSED}s (want 4-30s)"
+fi
+
+# --- 7. a failing probe is fail-safe (never kills) ---
+CANCEL_STATUS_CMD="exit 3" \
+CANCEL_POLL_INTERVAL=1 \
+    "${WRAP}" -- bash -c 'exit 5' &
+WPID=$!
+rc=0; wait "${WPID}" || rc=$?
+if [[ "${rc}" -eq 5 ]]; then
+    ok "failing probe keeps normal completion (rc=${rc})"
+else
+    bad "failing probe broke completion (rc=${rc})"
+fi
+
+rm -f "/tmp/poll-cancelled-${TAG}" "/tmp/poll-healthy-${TAG}" \
+    "/tmp/poll-flap-n-${TAG}" "/tmp/poll-flap-${TAG}.sh"
+
 echo "PASS=${PASS} FAIL=${FAIL}"
 [[ "${FAIL}" -eq 0 ]]
