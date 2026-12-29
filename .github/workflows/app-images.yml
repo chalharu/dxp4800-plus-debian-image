@@ -859,6 +859,18 @@ jobs:
           sudo DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba --cell "${{ matrix.cell }}"
+      # NAS-47: runs only when this job was cancelled (superseded run).
+      # Proves the cancel-kill wrapper left no orphan E2E pods behind:
+      # each runner hosts only this cell, so any remaining pod is ours.
+      - name: Assert no orphan E2E pods after cancel
+        if: cancelled()
+        run: |
+          if sudo podman pod ps -q | grep -q .; then
+            echo "error: orphan E2E pods remain after cancel:" >&2
+            sudo podman pod ps >&2 || true
+            exit 1
+          fi
+          echo "no orphan E2E pods"
   # CI A-cell (twelfth review): real-injection negatives for the load-back
   # proof. Each matrix value tampers the just-built tarballs AFTER the
   # honest build+save (byte flip, truncation to 5 %, or content swap with
