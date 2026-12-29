@@ -1035,11 +1035,13 @@ smoke() {
     [[ "${_lan_urls}" != *"ldap://0.0.0.0"* ]] \
         || die "smoke: plaintext ldap must never bind 0.0.0.0 (ldaps-only LAN)"
     log "smoke: bind shape proven (loopback vs ldaps-only LAN)"
-    # NAS-51: prove the raise path too — drop below target first, so the
-    # clamp must set exactly 16384 rather than keep an already-low
-    # value. (Lowering is always permitted; raising back up needs a hard
-    # limit at or above target, which the image runtime provides.)
-    ulimit -n 1024 \
+    # NAS-51: prove the raise path too — drop the SOFT limit below
+    # target first, so the clamp must set exactly 16384 rather than keep
+    # an already-low value. Soft-only (-S): the hard limit stays at the
+    # runtime ceiling, which the raise needs. A plain `ulimit -n` here
+    # would also drag the hard limit down to 1024 and make the raise
+    # itself impossible.
+    ulimit -Sn 1024 \
         || die "smoke: cannot lower NOFILE for the raise-path proof"
     clamp_nofile_for_slapd
     slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
