@@ -115,7 +115,7 @@ params:
   - name: backup_time
     type: string
     pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"
-    description: "Daily slapcat time HH:MM 24h (container-local wall clock, OnCalendar-equivalent). Private site.yaml declaration value, never baked into Public; no default — when undeclared, no scheduled backup runs (the startup backup still runs)."
+    description: "Daily slapcat at HH:MM (container-local). Private value, no default; unset disables scheduled backup."
   - name: tls_source
     type: string
     default: site-ca

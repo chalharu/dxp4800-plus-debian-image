@@ -1618,7 +1618,7 @@ fi
 rm -rf "${ZED_FIX}"
 # A SMART cache rewrite repaints the display: smart-collect calls the
 # policy AFTER the atomic cache replace (an ordering property).
-_mv_line="$(grep -n 'mv "${TMP}" "${CACHE_FILE}"' site-services/smart/smart-collect | head -n 1 | cut -d: -f1)"
+_mv_line="$(grep -n "mv \"\${TMP}\" \"\${CACHE_FILE}\"" site-services/smart/smart-collect | head -n 1 | cut -d: -f1)"
 _hook_line="$(grep -n 'DXP4800_LED_POLICY' site-services/smart/smart-collect | head -n 1 | cut -d: -f1)"
 if [[ -n "${_mv_line}" && -n "${_hook_line}" && "${_hook_line}" -gt "${_mv_line}" ]]; then
     ok "smart-collect refreshes the display after the cache rewrite (NAS-87)"
@@ -3523,7 +3523,7 @@ fi
 # NAS-88: the startup backup is kept (a restorable backup right after
 # every restart/image switch), distinct from the scheduled one.
 _boot_line="$(grep -n '^    backup_once$' tools/tool-images/dxp4800-ldap.sh | head -n 1 | cut -d: -f1)"
-_sup_line="$(grep -n 'supervise "${slapd_pid}"' tools/tool-images/dxp4800-ldap.sh | head -n 1 | cut -d: -f1)"
+_sup_line="$(grep -n '^    supervise ' tools/tool-images/dxp4800-ldap.sh | head -n 1 | cut -d: -f1)"
 if [[ -n "${_boot_line}" && -n "${_sup_line}" && "${_boot_line}" -lt "${_sup_line}" ]]; then
     ok "ldap keeps the startup backup ahead of the supervisor (NAS-88)"
 else
