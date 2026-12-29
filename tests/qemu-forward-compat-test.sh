@@ -558,15 +558,33 @@ if [[ -z "${AUTOREBOOT_MAINPID}" || "${AUTOREBOOT_MAINPID}" == "0" ]]; then
     exit 1
 fi
 echo "PASS: Phase A — autoreboot grace sleep running (MainPID ${AUTOREBOOT_MAINPID}) ${AUTOREBOOT_WAIT_ELAPSED}s after gate failure (async OnFailure activation, TERM trap armed)"
-for _ in 1 2 3; do
-    ssh_root "systemctl stop dxp4800-autoreboot" >/dev/null 2>&1 || true
+# A single stop: the trap needs its whole flight (slow serial-console
+# logging under QEMU) to plant the hold. Re-stopping while it runs
+# re-SIGTERMs the cgroup and kills the trap's own mkdir/touch — observed
+# in CI as `mkdir rc=143` with the hold never planted. So stop once, then
+# only watch. A completed trap exits 0, which reads `active` (RemainAfterExit),
+# never `inactive` — active/exited is the success shape here, and the
+# per-boot hold assert below stays the decider.
+ssh_root "systemctl stop dxp4800-autoreboot" >/dev/null 2>&1 || true
+TRIAGE_STATE=""
+TRIAGE_START="${SECONDS}"
+for _ in $(seq 1 10); do
+    TRIAGE_STATE="$(ssh_root "systemctl show -p ActiveState --value dxp4800-autoreboot" 2>/dev/null || true)"
+    if [[ "${TRIAGE_STATE}" != "activating" && "${TRIAGE_STATE}" != "deactivating" ]]; then
+        break
+    fi
     sleep 3
-    ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 && continue
-    break
 done
-ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 \
-    && { echo "FAIL: Phase A — pending autoreboot would not stop (triage failed)" >&2; exit 1; }
-echo "PASS: Phase A — operator triage stopped the pending autoreboot (boot ${BOOT1_ID})"
+TRIAGE_ELAPSED=$((SECONDS - TRIAGE_START))
+if [[ "${TRIAGE_STATE}" == "activating" || "${TRIAGE_STATE}" == "deactivating" ]]; then
+    echo "FAIL: Phase A — autoreboot unit still ${TRIAGE_STATE} ${TRIAGE_ELAPSED}s after a single operator stop (trap did not settle)" >&2
+    exit 1
+fi
+if [[ "${TRIAGE_STATE}" == "failed" ]]; then
+    echo "FAIL: Phase A — autoreboot unit failed after operator stop (FailureAction=reboot-force may be firing)" >&2
+    exit 1
+fi
+echo "PASS: Phase A — operator triage settled the pending autoreboot to ${TRIAGE_STATE:-unknown} (boot ${BOOT1_ID}; single stop, trap left to complete)"
 # Alpha.16.11 field fix: the stop must stay suppressing for the rest of
 # this boot (a later gate failure must not re-arm the reboot from under
 # triage). The trap records the same per-boot hold the adoption design
