@@ -3372,7 +3372,7 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'STATE_DIR}/ldap-trust-bundle.pe
 check_grep tools/tool-images/dxp4800-samba.sh 'STATE_DIR}/ldap-trust-bundle.pem' "samba trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
 check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
-check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p3' "lego pins the upstream release (5.10.3) with the p3 per-service issuance patch"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p4' "lego pins the upstream release (5.10.3) with the p4 stale-store reset patch"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn svc_home' "lego namespaces accounts+certs per service (no shared cert object)"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn inspect_bundle' "lego reuses only verified fresh bundles (rate-limit care)"
 check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn verify_staged' "lego publishes only exact-SAN staged bundles"

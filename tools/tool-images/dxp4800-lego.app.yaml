@@ -50,8 +50,8 @@
 # app receives it.
 contract_schema: 1
 app: lego
-version: 5.10.3-p3
-image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p3
+version: 5.10.3-p4
+image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p4
 containerfile: dxp4800-lego.Containerfile
 # Distroless runtime (no shell, no shadow): the base pin tracks the
 # distroless static image (CA bundle source), not Debian forky.
