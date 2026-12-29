@@ -34,7 +34,7 @@ permissions:
 # forks pushing the same branch name never cancel each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true 
+  cancel-in-progress: true
 env:
   # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).

@@ -39,11 +39,14 @@ shift
 # Run the child as a process-group leader (setsid): one kill to -$CHILD
 # reaches the harness, QEMU/podman, and any grandchildren, so no orphan
 # survives even when the direct child ignores SIGTERM.
-setsid "$@" &
-CHILD=$!
+# Traps are installed BEFORE forking (CHILD starts empty and guarded), so
+# a signal arriving in the fork window still runs the handler instead of
+# killing the wrapper with default disposition and orphaning the child.
+CHILD=""
 
 # kill_group <signal>: signal every live member of the child group once.
 kill_group() {
+    [[ -n "${CHILD}" ]] || return 0
     kill "-${1}" -- "-${CHILD}" 2>/dev/null || true
 }
 
@@ -70,6 +73,9 @@ on_signal() {
 
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
+
+setsid "$@" &
+CHILD=$!
 
 wait "${CHILD}"
 rc=$?
