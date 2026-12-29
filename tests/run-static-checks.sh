@@ -1306,7 +1306,33 @@ else
     else
         bad "later start in a cancelled boot re-armed (exit 1)"
     fi
-    rm -f /run/dxp4800/no-autoreboot
+    # A blocked flag plant stays loud WITH its cause (forward-compat
+    # first-failure lesson: a bare warning hid the errno). Revoking
+    # write on the hold dir makes touch refuse for real — a directory
+    # AT the flag path would NOT fail touch (it updates times fine) —
+    # so block the directory itself. The warning must name the command
+    # and rc, and the stop itself still exits 0. Permissions are
+    # restored before asserting so a failure here cannot pollute the
+    # adoption-hold cell below.
+    rm -rf /run/dxp4800/no-autoreboot
+    chmod 555 /run/dxp4800
+    DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/cancel-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot > "${GATE_TDIR}/cancel-fail.log" 2>&1 &
+    CANCEL_FAIL_PID=$!
+    sleep 2
+    kill -TERM "${CANCEL_FAIL_PID}" 2>/dev/null || true
+    if wait "${CANCEL_FAIL_PID}"; then
+        ok "operator stop with a blocked flag path still cancels (exit 0)"
+    else
+        bad "operator stop with a blocked flag path did not cancel"
+    fi
+    chmod 755 /run/dxp4800
+    if grep -q "touch rc=" "${GATE_TDIR}/cancel-fail.log"; then
+        ok "blocked flag plant names its cause (touch rc + diagnostic)"
+    else
+        bad "blocked flag plant hid its cause"
+    fi
+    rm -rf /run/dxp4800/no-autoreboot
     # Adoption hold (third-round item 1): a degraded converge whose datasets
     # are held for approval fails the gate WITHOUT scheduling a reboot, and
     # plants the per-boot flag the autoreboot unit's ConditionPathExists

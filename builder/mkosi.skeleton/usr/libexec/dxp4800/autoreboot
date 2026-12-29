@@ -53,14 +53,29 @@ log() {
 NO_AUTOREBOOT_FLAG="/run/dxp4800/no-autoreboot"
 
 hold_this_boot() {
-    # Best-effort: /run/dxp4800 exists on a booted system (the unit would
-    # not be running otherwise); a failure to plant it is loud, never
-    # silent.
-    if mkdir -p /run/dxp4800 2>/dev/null && touch "${NO_AUTOREBOOT_FLAG}" 2>/dev/null; then
-        log "operator hold recorded in ${NO_AUTOREBOOT_FLAG}: no autoreboot for the rest of this boot"
-    else
-        log "WARNING: cannot record the operator hold in ${NO_AUTOREBOOT_FLAG}; a later gate failure may re-arm the reboot"
+    # Best-effort, but a failure is loud WITH its cause: the first
+    # forward-compat run showed a bare "cannot record" whose swallowed
+    # errno (2>/dev/null on both commands) left the re-arm root cause
+    # undiagnosable. Capture each command's exit code and stderr into
+    # the log (journal + console) instead. Absolute binary paths rule
+    # out PATH resolution inside the trap as a variable.
+    local err rc
+    # NOTE: read rc from the assignment itself, never from `$?` after
+    # `if ! ...` (the negation resets `$?` to 0 and would report a
+    # bogus rc=0 on failure — caught by the static blocked-flag cell).
+    err="$(/bin/mkdir -p /run/dxp4800 2>&1)"
+    rc=$?
+    if (( rc != 0 )); then
+        log "WARNING: cannot create /run/dxp4800 (mkdir rc=${rc}): ${err:-no diagnostic}; a later gate failure may re-arm the reboot"
+        return 1
     fi
+    err="$(/bin/touch "${NO_AUTOREBOOT_FLAG}" 2>&1)"
+    rc=$?
+    if (( rc != 0 )); then
+        log "WARNING: cannot record the operator hold in ${NO_AUTOREBOOT_FLAG} (touch rc=${rc}): ${err:-no diagnostic}; a later gate failure may re-arm the reboot"
+        return 1
+    fi
+    log "operator hold recorded in ${NO_AUTOREBOOT_FLAG}: no autoreboot for the rest of this boot"
 }
 
 trap 'log "cancelled (systemctl stop during the grace); no reboot"; hold_this_boot; exit 0' TERM
