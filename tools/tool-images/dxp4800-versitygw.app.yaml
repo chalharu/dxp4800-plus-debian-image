@@ -178,6 +178,15 @@ entry:
     kind: command
     host_param: s3_fqdn
     port: 443
+    # Execution environment declaration (alpha.16.10 field review): the
+    # runtime image is distroless (no sh, no bash, no openssl), so a
+    # `podman exec sh -c` probe can never run there. `host` runs the same
+    # script on the NAS host (bash + openssl + ca-certificates ship in the
+    # host image; the container IP is reachable over the bridge), with
+    # every `{param}` rendered to host paths before execution. `container`
+    # (default) keeps the old `podman exec sh -c` behavior for the
+    # Debian-based images.
+    location: host
     # TLS-verified S3 read-back (no silent success): connect to the
     # container IP, verify the leaf against s3_fqdn with the lego chain
     # plus the system roots, then speak one unsigned S3 request and demand
@@ -185,16 +194,25 @@ entry:
     # closed); no answer at all fails the probe and keeps the old
     # generation serving (existing entry semantics: DNAT flips only after
     # the new generation probes green).
+    # Host-path note: the script runs on the host, so the LE bundle is
+    # addressed through the `{le_host_dir}` param (rendered to the host
+    # directory, e.g. /mnt/tank/appdata/tls-le), never the in-container
+    # /tls-le mount. The system bundle exists on the host too.
+    # `-ign_eof` (alpha.16.10 field review): without it s_client shuts
+    # the connection down on stdin EOF and can exit before a slow
+    # response arrives (latent race: the pass case then flakes). With it
+    # s_client waits for the server close like a real client; the
+    # `timeout 10` bound still fails a silent peer loud.
     command: >-
       timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' &&
       _ca=/tmp/dxp4800-probe-ca.pem &&
-      { cat /tls-le/versitygw/chain.pem /etc/ssl/certs/ca-certificates.crt > "$_ca"; } &&
+      { cat {le_host_dir}/versitygw/chain.pem /etc/ssl/certs/ca-certificates.crt > "$_ca"; } &&
       printf 'GET / HTTP/1.1\r\nHost: {s3_fqdn}\r\nConnection: close\r\n\r\n'
-      | timeout 10 openssl s_client -connect {host}:{port}
+      | timeout 10 openssl s_client -ign_eof -connect {host}:{port}
       -servername {s3_fqdn} -verify_hostname {s3_fqdn}
       -verify_return_error -CAfile "$_ca" 2>/dev/null
       | grep -Eq '^HTTP/1\.1 40[13] ' &&
-      openssl x509 -in /tls-le/versitygw/cert.pem -noout -checkend 0 >/dev/null
+      openssl x509 -in {le_host_dir}/versitygw/cert.pem -noout -checkend 0 >/dev/null
 # Certificate expiry monitoring: the served leaf is the lego bundle.
 cert_monitor:
   - {id: versitygw-le, param: le_host_dir, rel: versitygw/cert.pem}

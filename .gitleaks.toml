@@ -12,7 +12,7 @@ useDefault = true
 description = "dummy placeholders in *.example templates (exact values only) plus throwaway EC keys for the distroless wrapper parser unit tests (self-generated fixtures, never deployed, no cert chains to anything trusted)"
 paths = [
   '''config/.*\.example$''',
-  '''tools/tool-images/wrappers/testdata/(p256-sec1|p384-sec1|p384-pkcs8)\.pem$''',
+  '''tools/tool-images/wrappers/testdata/(p256-sec1|p384-sec1|p384-pkcs8|lego-test-other-key)\.pem$''',
 ]
 regexes = [
   '''placeholder@example\.invalid''',

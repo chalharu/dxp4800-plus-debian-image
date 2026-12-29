@@ -40,6 +40,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-degraded-root-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
+            tests/ldap-san-coverage-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             tests/dataset-gate-fixture.sh tests/emergency-reboot-fixture.sh \
             tests/alpha16-review2-fixture.sh \
@@ -177,6 +178,12 @@ if ./tests/emergency-reboot-fixture.sh >/tmp/emergency-reboot-fixture.log 2>&1; 
 else
     bad "emergency reboot terminal fixtures fail (see /tmp/emergency-reboot-fixture.log)"
     tail -n 10 /tmp/emergency-reboot-fixture.log || true
+fi
+if ./tests/ldap-san-coverage-fixture.sh >/tmp/ldap-san-coverage-fixture.log 2>&1; then
+    ok "ldap SAN coverage fixtures pass (exact, superset, wildcard, missing, SAN-less)"
+else
+    bad "ldap SAN coverage fixtures fail (see /tmp/ldap-san-coverage-fixture.log)"
+    tail -n 10 /tmp/ldap-san-coverage-fixture.log || true
 fi
 if ./tests/alpha16-review2-fixture.sh >/tmp/alpha16-review2-fixture.log 2>&1; then
     ok "alpha.16 review2 shell fixtures pass (BootOrder loud, LED split, channel guard)"
@@ -2667,6 +2674,17 @@ check_grep updater/update.sh 'no etc/fstab in deployed slot' "updater refuses sl
 check_grep installer/install.sh 'verifying slot-a fstab mountpoints' "installer re-verifies slot-a mountpoints"
 check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fstab mountpoints in the image"
 check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
+# Alpha.16.10 field review item 2 (nas102): /mnt was empty on the
+# read-only root (no tmpfs overlay, no skeleton dir), so `zfs mount -a`
+# could not create the pool mountpoint and every tank dataset stayed
+# unmounted while the pool imported healthy. The slot fstab now declares
+# a tmpfs on /mnt (writable parent; zfs-mount creates the pool leaf from
+# the imported pool), and the boot-time converge orders after the ZFS
+# import+mount units (weak After only: absent units are ignored, a failed
+# mount still reaches the converge readback which fails loud).
+check_grep builder/mkosi.skeleton/etc/fstab 'tmpfs[[:space:]][[:space:]]*/mnt[[:space:]]' "slot fstab declares tmpfs on /mnt (alpha.16.10 field review item 2)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'zfs-import-cache.service zfs-mount.service' "boot converge orders after ZFS import+mount (alpha.16.10 field review item 2)"
+check_grep builder/mkosi.skeleton/usr/lib/tmpfiles.d/dxp4800-mnt.conf '^d /mnt/tank ' "tmpfiles declares the /mnt/tank mountpoint (alpha.16.10 field review item 2)"
 check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
 check_grep rust/dxp4800-tools/src/repack.rs 'TRAILER!!!' "initrd repack preserves the cpio trailer contract (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/usr/lib/modprobe.d/dxp4800-no-sr.conf 'blacklist sr_mod' "image denylists sr_mod for udev coldplug (alpha.15 item-1/item-5)"
@@ -2903,6 +2921,10 @@ if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitle
 else
     ok "gitleaks scans scripts (no blanket path exemptions)"
 fi
+# Throwaway EC keys for the wrapper parser unit tests are allowlisted by
+# exact testdata path (same precedent as p384-sec1): the CI gitleaks step
+# enforces it, this pins the intent next to the exemption.
+check_grep .gitleaks.toml 'lego-test-other-key' "gitleaks allowlists the lego key-mismatch fixture by exact testdata path"
 
 echo "== it87 sensor module =="
 if [[ -f builder/it87-driver.conf ]]; then
@@ -3304,7 +3326,12 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'STATE_DIR}/ldap-trust-bundle.pe
 check_grep tools/tool-images/dxp4800-samba.sh 'STATE_DIR}/ldap-trust-bundle.pem' "samba trust bundle is STATE_DIR-anchored, never mktemp (NAS-20)"
 check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
-check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p2' "lego pins the upstream release (5.10.3) with the p2 static-entrypoint patch"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p3' "lego pins the upstream release (5.10.3) with the p3 per-service issuance patch"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn svc_home' "lego namespaces accounts+certs per service (no shared cert object)"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn inspect_bundle' "lego reuses only verified fresh bundles (rate-limit care)"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn verify_staged' "lego publishes only exact-SAN staged bundles"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'fn publish_bundle' "lego keeps the previous generation on publish"
+check_grep tools/tool-images/wrappers/dxp4800-lego.rs 'previous generation kept at' "lego logs the rollback path with every publish"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'base_pin: base-distroless\.pin' "lego tracks the distroless base pin (no forky, no shadow)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as the dedicated non-root uid 1736"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
@@ -3346,7 +3373,8 @@ if grep -qF -- '--ari-disable' tools/tool-images/wrappers/dxp4800-lego.rs; then
 else
     ok "lego wrapper carries no ARI-disable flag (ARI stays default-on)"
 fi
-check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts the exact declaration SAN triple (fail loud on mismatch)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts required-SAN coverage (fail loud on uncovered names)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'LC_ALL=C sort -u' "ldap dedups SANs byte-wise (no locale-dependent merge)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plaintext 389 on loopback (ldaps-only LAN)"
 # Pebble E2E gates (review-3, CI-only issuance proof).
 check_grep tools/pebble/images.pin 'PEBBLE_IMAGE=.*@sha256:[0-9a-f]{64}' "pebble image is digest-pinned"
@@ -3359,6 +3387,11 @@ check_grep tools/pebble/run-e2e.sh 'dns-request-history' "pebble E2E proves vali
 check_grep tools/pebble/run-e2e.sh 'heimdal admin bind succeeds via chain \+ system root' "pebble E2E proves heimdal admin bind with chain-only CA + system root"
 check_grep tools/pebble/run-e2e.sh 'samba reader bind succeeds via chain \+ system root' "pebble E2E proves samba reader bind with chain-only CA + system root"
 check_grep tools/pebble/run-e2e.sh 'chain-only \(root missing\) still fails loud' "pebble E2E proves chain-only root-missing still fails loud"
+check_grep tools/pebble/run-e2e.sh 'services=ldap versitygw' "pebble E2E covers the shared-state two-service field shape"
+check_grep tools/pebble/run-e2e.sh 'differs from declared' "pebble E2E covers SAN-drift reissue with .prev kept"
+check_grep tools/pebble/run-e2e.sh '"reused bundle" 120' "pebble E2E covers reuse without ACME traffic"
+check_grep tools/pebble/run-e2e.sh 'kept live' "pebble E2E covers failed-renewal preservation"
+check_grep tools/pebble/run-e2e.sh 'lacks required SANs' "pebble E2E covers consumer refusal of missing names"
 # The exec-DNS provider is a static Rust helper baked into the lego
 # image (distroless carries no shell for a script shebang). Same
 # challtestsrv contract, same CNAME/corrupt cells, exercised by the
@@ -5024,6 +5057,26 @@ check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'mark_ctdb_switch_act
 check_grep rust/dxp4800-site/src/lifecycle/switch/watchdog.rs 'ss_kill_no_match_is_not_a_success' "eighth-review finding 6 ss no-match is not a success"
 check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_unreadable_does_not_drop_tombstones' "eighth-review finding 6 peers-read failure keeps tombstones loud"
 check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_overlap_marker_write_failure_degrades_and_rolls_back' "eighth-review finding 6 marker-failure degraded-terminal negative/E2E test present"
+echo "== probe execution-environment gate (alpha.16.10 field review item 1) =="
+# The nas102 field failure: the versitygw command probe needed sh/bash/
+# openssl in the container, but the runtime image is distroless (no sh at
+# all), so every probe died with `crun: executable file 'sh' not found`
+# and the entry switch never passed. The gate below fails closed on that
+# shape (distroless + container-located command probe) and verifies every
+# other probe's tools against their real providers (host: mkosi.conf +
+# Debian required base; container: the image's own apt installs + Debian
+# required base). The --self-test proves the gate fires (negative
+# fixtures must fail); without it a blanket pass would be tautological.
+if python3 tools/tool-images/check-probe-tools.py; then
+    ok "probe execution environments match their contracts"
+else
+    bad "probe tool gate failed (see above)"
+fi
+if python3 tools/tool-images/check-probe-tools.py --self-test; then
+    ok "probe tool gate proves fail-closed on negative fixtures"
+else
+    bad "probe tool gate self-test failed (gate may be blind)"
+fi
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

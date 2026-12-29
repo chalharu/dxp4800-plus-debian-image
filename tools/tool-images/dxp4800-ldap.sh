@@ -97,14 +97,14 @@ require_site() {
     READER_DN="cn=samba-reader,ou=services,${suffix}"
 }
 
-# Expected SAN set, one per line, deduped (review-2 major-2): the
+# Required SAN names, one per line, deduped (review-2 major-2): the
 # triple's source is the declaration itself —
 #   server_fqdn              (e.g. nas102.example.test, the primary)
 #   alt_fqdn                 (e.g. ldap.example.test, the failover)
 #   ldap.<server_fqdn>       (e.g. ldap.nas102.example.test, the
 #                             service.short name the lego app issues)
 # The lego app builds the same triple from primary_fqdn/short_host/
-# dns_zone; the leaf must match this set exactly (no more, no less).
+# dns_zone; every name here must be covered by the leaf (see below).
 expected_sans() {
     printf '%s\n' "${server_fqdn}"
     if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
@@ -116,14 +116,40 @@ expected_sans() {
     fi
 }
 
-assert_san_set() { # $1 = cert path; fails loud on any mismatch
-    local cert="$1" leaf_raw leaf_dns want_dns
+assert_san_set() { # $1 = cert path; fails loud on uncovered names
+    # Required-name coverage (alpha.16.10 field review item 3): every
+    # declaration-derived name must be covered by the leaf — exactly or
+    # by a single-label wildcard (`*.example.test` covers
+    # `ldap.example.test`). Extra leaf names are allowed: a superset
+    # bundle is still a correct certificate for these names, and the
+    # strict per-service issuance stays the issuer's job (the lego
+    # wrapper verifies exact sets at publish time; this consumer check
+    # must not reject a superset again). Missing required names fail
+    # loud and keep slapd down (fail-closed).
+    local cert="$1" leaf_raw leaf_dns want wild missing=""
     leaf_raw="$(openssl x509 -in "${cert}" -noout -text 2>/dev/null | tr ',' '\n' || true)"
-    leaf_dns="$(grep -o 'DNS:[A-Za-z0-9_.-]*' <<<"${leaf_raw}" | sort -u || true)"
-    want_dns="$(expected_sans | sed 's/^/DNS:/' | sort -u)"
+    # Byte-wise dedup: under UTF-8 locales `*` can collate ignorable and
+    # `sort -u` would merge `DNS:*.example.test` with a distinct plain
+    # name — a locale-dependent SAN check is a bug in a security gate.
+    leaf_dns="$(grep -o 'DNS:[A-Za-z0-9_.*-]*' <<<"${leaf_raw}" | LC_ALL=C sort -u || true)"
     [[ -n "${leaf_dns}" ]] || die "leaf has no SAN DNS entries (${cert})"
-    [[ "${leaf_dns}" == "${want_dns}" ]] \
-        || die "leaf SAN set differs: got [${leaf_dns//$'\n'/,}] want [${want_dns//$'\n'/,}] (${cert})"
+    while IFS= read -r want; do
+        [[ -n "${want}" ]] || continue
+        if grep -qxF "DNS:${want}" <<<"${leaf_dns}"; then
+            continue
+        fi
+        wild="*.${want#*.}"
+        if [[ "${want}" == *.* ]] && grep -qxF "DNS:${wild}" <<<"${leaf_dns}"; then
+            continue
+        fi
+        if [[ -n "${missing}" ]]; then
+            missing="${missing}, ${want}"
+        else
+            missing="${want}"
+        fi
+    done < <(expected_sans)
+    [[ -z "${missing}" ]] \
+        || die "leaf lacks required SANs: [${missing}] (leaf: [${leaf_dns//$'\n'/,}], ${cert})"
 }
 
 prepare_trust_bundle() {
@@ -333,8 +359,9 @@ ensure_tls() {
             [[ -s "${LE_DIR}/${f}" ]] \
                 || die "tls_source=letsencrypt but ${LE_DIR}/${f} is missing (lego has not published ldap yet?)"
         done
-        # Presented-identity read-back: the leaf SAN set must equal
-        # the declaration-derived triple exactly (review-2 major-2).
+        # Presented-identity read-back: the leaf must cover the
+        # declaration-derived triple (coverage, not equality:
+        # review-2 major-2 updated by alpha.16.10 item 3).
         assert_san_set "${LE_DIR}/cert.pem"
         # Key-type read-back: ECDSA P-384 only (LE short-lifetime ready).
         # Capture-then-grep (never producer | grep -q): pipefail races.
@@ -882,8 +909,8 @@ smoke() {
     [[ -s "${CA_PUB_FILE}" ]] || die "smoke: CA publish missing"
     cmp -s "${TLS_DIR}/ca-cert.pem" "${CA_PUB_FILE}" || die "smoke: CA publish differs"
     log "smoke: provision + CA publish proven"
-    # SAN read-back: the site-CA leaf must equal the declaration
-    # triple exactly (nas + ldap short + failover).
+    # SAN read-back: the site-CA leaf must cover the declaration
+    # triple (nas + ldap short + failover).
     assert_san_set "${TLS_DIR}/srv-cert.pem"
     log "smoke: SAN triple proven"
     # Bind-shape proof (review-2 major-1): plaintext ldap:// must

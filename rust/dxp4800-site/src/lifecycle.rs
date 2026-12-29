@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod probe;
-pub use probe::render_probe_script;
 pub(crate) use probe::{probe_app, probe_app_in, probe_spec, probe_targets};
+pub use probe::{probe_location, render_probe_script, run_host_probe_script};
 mod drain;
 pub use drain::{conntrack_reply_sessions, conntrack_reply_sessions_for_ports};
 pub(crate) use drain::{drain_port_filter, drain_wait};

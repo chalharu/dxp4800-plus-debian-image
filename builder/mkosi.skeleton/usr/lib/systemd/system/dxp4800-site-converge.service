@@ -22,7 +22,13 @@ OnFailure=dxp4800-converge-onfailure.service
 # observe the fetched declaration, not race it. Fetch runs first at boot so
 # a new Base boots into the new declaration (no stale-declaration downgrade
 # window); the steady-state path unit still re-fires on later writes.
-After=local-fs.target persist.mount network-online.target dxp4800-site-fetch.service
+# Alpha.16.10 field review item 2: the boot-time converge must observe the
+# imported+mounted tank, not race zfs-mount.service. Weak ordering only
+# (After, never Requires/Wants: units absent from a boot — e.g. images
+# without ZFS — ignore it, and a failed mount still reaches the converge,
+# where the datasets-phase readback fails the run loud instead of
+# converging blind over an empty /mnt).
+After=local-fs.target persist.mount network-online.target dxp4800-site-fetch.service zfs-import-cache.service zfs-mount.service
 Wants=network-online.target dxp4800-site-fetch.service
 
 [Service]

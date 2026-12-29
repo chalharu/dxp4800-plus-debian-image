@@ -18879,3 +18879,126 @@ fn secrets_missing_envelope_fails_loud_and_keeps_old_generation() {
     );
     drop(env);
 }
+
+#[test]
+fn tank_mount_failure_is_loud_no_success_no_start() {
+    // Alpha.16.10 field review, item 2 (nas102): at boot /mnt was empty
+    // on the read-only root (no tmpfs overlay, no skeleton dir), so
+    // `zfs mount -a` could not create the mountpoint and every tank
+    // dataset stayed unmounted while the pool itself was healthy. The
+    // converge must end degraded LOUDLY here (failed receipt, nonzero
+    // exit, no app start, never a success receipt) instead of converging
+    // blind over an empty /mnt. The boot-side fix (tmpfs /mnt in fstab
+    // so the mount can succeed) is covered by the static fstab gate; this
+    // test locks the readback half: an unmounted tank fails the run.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir =
+        write_required_dataset_contract(&fx.tmp, "mntfail", "single-writer", &["tank/staledata"]);
+    write_staledata_datasets_yaml(&fx, Some("lz4"));
+    // The pool is present (import succeeds / is skipped) but the mount
+    // fails exactly like EROFS on a read-only /mnt without overlay, and
+    // the findmnt readback keeps reporting unmounted.
+    write_stub(
+        &fx.bin.join("zfs"),
+        &format!(
+            "echo \"zfs $*\" >> \"{calls}\"\n\
+             if [[ \"$1\" == list ]]; then printf 'tank/staledata 12345\\\\n'; exit 0; fi\n\
+             if [[ \"$1\" == get && \"$4\" == \"name,value,source\" ]]; then printf 'tank/staledata 1 local\\\\n'; exit 0; fi\n\
+             if [[ \"$1\" == get && \"$3\" == \"-p\" ]]; then echo \"-\"; exit 0; fi\n\
+             if [[ \"$1\" == get ]]; then exit 0; fi\n\
+             if [[ \"$1\" == mount ]]; then echo \"zfs mount -a: simulated failure (cannot mount '/mnt/tank/staledata': failed to create mountpoint: Read-only file system)\" >&2; exit 1; fi\n\
+             exit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("zpool"),
+        &format!(
+            "echo \"zpool $*\" >> \"{calls}\"\n\
+             if [[ \"$1\" == list ]]; then printf 'tank\\\\n'; exit 0; fi\n\
+             exit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("findmnt"),
+        &format!(
+            "echo \"findmnt $*\" >> \"{calls}\"\n\
+             exit 1\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\n\
+             exit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut env = fx.env.clone();
+    for (k, v) in [
+        (
+            "DXP4800_ZFS_BIN",
+            fx.bin.join("zfs").to_string_lossy().into_owned(),
+        ),
+        (
+            "DXP4800_ZPOOL_BIN",
+            fx.bin.join("zpool").to_string_lossy().into_owned(),
+        ),
+        (
+            "DXP4800_FINDMNT_BIN",
+            fx.bin.join("findmnt").to_string_lossy().into_owned(),
+        ),
+        (
+            "DXP4800_PODMAN_BIN",
+            fx.bin.join("podman").to_string_lossy().into_owned(),
+        ),
+    ] {
+        env.insert(k.into(), v);
+    }
+    for (k, v) in switch_env(&fx, cdir) {
+        env.insert(k, v);
+    }
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"mntfail","image":format!("ghcr.io/chalharu/dxp4800-mntfail@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "unmounted tank must fail the run: {combined}");
+    assert!(
+        combined.contains("zfs mount -a"),
+        "the mount failure must surface, not a generic error: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("systemctl start dxp4800-app-mntfail-"),
+        "no app may start over an unmounted tank: {calls}"
+    );
+    // A success receipt must never exist for this run; only the failed one.
+    let receipts: Vec<String> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("converge-") && n.ends_with(".json"))
+        .collect();
+    assert!(
+        receipts.iter().any(|n| n.contains("failed")),
+        "a failed receipt must record the degraded run: {receipts:?}"
+    );
+    assert!(
+        !receipts.iter().any(|n| {
+            !n.contains("failed") && !n.contains("invalid") && !n.contains("nochange")
+        }),
+        "no success receipt may exist over an unmounted tank: {receipts:?}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let rec_str = serde_json::to_string(&rec).unwrap_or_default();
+    assert!(
+        rec_str.contains("zfs mount -a"),
+        "the failed receipt must carry the mount cause: {rec_str}"
+    );
+}

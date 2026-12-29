@@ -62,6 +62,55 @@ pub fn render_probe_script(
     }
 }
 
+/// Declared probe execution environment (alpha.16.10 field review):
+/// `container` (default) runs the rendered script inside the app
+/// container via `podman exec sh -c`; `host` runs the identical script
+/// on the NAS host via `sh -c`. Distroless images (no sh at all) must
+/// use `host`. Anything else fails loud at plan time, never silently.
+pub fn probe_location(contract: &Value) -> Result<String, String> {
+    let loc = contract
+        .pointer("/entry/probe/location")
+        .or_else(|| contract.pointer("/probe/location"))
+        .and_then(Value::as_str)
+        .unwrap_or("container");
+    match loc {
+        "container" | "host" => Ok(loc.to_string()),
+        other => Err(format!(
+            "probe location {other:?} is not 'host' or 'container'; refusing an unverified execution environment"
+        )),
+    }
+}
+
+fn host_sh() -> String {
+    env_or("DXP4800_SH_BIN", "sh")
+}
+
+/// Run one rendered probe script on the NAS host (the `host` location).
+/// The script is the contract's own command with `{host}`/`{port}` and
+/// every `{param}` already rendered to host paths by
+/// [`render_probe_script`]; stdout/stderr discipline matches the
+/// container path below (stderr is the diagnosis, never dropped).
+pub fn run_host_probe_script(script: &str) -> Result<(), String> {
+    let out = std::process::Command::new(host_sh())
+        .args(["-c", script])
+        .output()
+        .map_err(|e| format!("host probe exec failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let detail = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>();
+        Err(format!("ready probe (host) failed: {detail}"))
+    }
+}
+
 fn probe_once_in(
     podman: &str,
     container: &str,
@@ -71,6 +120,12 @@ fn probe_once_in(
     probe_kind: &str,
 ) -> Result<(), String> {
     let script = render_probe_script(&plan.contract, &plan.params, target, port, probe_kind)?;
+    // An undeclared/unknown location never falls back to a guess: the
+    // typo fails the probe loud instead of executing in the wrong place.
+    let location = probe_location(&plan.contract).map_err(|e| format!("app {}: {e}", plan.name))?;
+    if location == "host" {
+        return run_host_probe_script(&script);
+    }
     let out = std::process::Command::new(podman)
         .args(["exec", container, "sh", "-c", &script])
         .output()
