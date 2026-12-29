@@ -696,7 +696,13 @@ next_backup_epoch() { # $1 = HH:MM -> epoch of its next container-local occurren
     target="$(date -d "${day} ${hm}" +%s)" \
         || die "cannot compute the backup time for '${hm}'"
     if (( target <= now )); then
-        target="$(date -d "${day} ${hm} + 1 day" +%s)" \
+        # Tomorrow's calendar date via epoch arithmetic (+86400s), then
+        # the wall time on that date: never a relative "+ 1 day" inside
+        # the -d string (some date builds read "+1" as a UTC+1 zone and
+        # shift the result by an hour).
+        next_day="$(date -d "@$(( now + 86400 ))" +%F)" \
+            || die "cannot render tomorrow's date"
+        target="$(date -d "${next_day} ${hm}" +%s)" \
             || die "cannot compute tomorrow's backup time for '${hm}'"
     fi
     printf '%s' "${target}"
