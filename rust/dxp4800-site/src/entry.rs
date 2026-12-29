@@ -49,9 +49,10 @@ pub fn bridge_network_unit_bytes() -> Vec<u8> {
 /// A3: an invalid value fails loud (never a silent partial drop — the
 /// old code skipped bad values, so a declaration with one bad server
 /// silently rendered without it while the operator believed it was
-/// effective). Schema validation is the first defense (the run fails
-/// there before any render); this is the second defense for every
-/// direct render/lifecycle caller that bypasses the schema gate.
+/// effective). NAS-44 residue: a non-array `dns` shape fails loud here
+/// too (it used to skip silently). Schema validation is the first defense
+/// (the run fails there before any render); this is the second defense
+/// for every direct render/lifecycle caller that bypasses the schema gate.
 pub fn container_dns_servers(data: &Value) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     let Some(ifaces) = data
@@ -67,8 +68,19 @@ pub fn container_dns_servers(data: &Value) -> Result<Vec<String>, String> {
         let Some(cfg) = ifaces.get(name) else {
             continue;
         };
-        let Some(list) = cfg.get("dns").and_then(Value::as_array) else {
+        let Some(dns_val) = cfg.get("dns") else {
             continue;
+        };
+        // NAS-44 residue: a non-array `dns` (string, number, map, ...) must
+        // fail loud, never skip silently. The schema gate already rejects
+        // this shape (`must be a list`); this is the documented second
+        // defense for direct callers that bypass the schema gate — a
+        // site-declared server set that vanishes without a word is a
+        // declared-vs-effective DNS divergence must stay visible.
+        let Some(list) = dns_val.as_array() else {
+            return Err(format!(
+                "system.network.interfaces.{name}.dns: must be a list (refusing silent DNS drop: declaration and effective DNS must match)"
+            ));
         };
         for server in list {
             let Some(s) = server.as_str() else {
@@ -969,5 +981,39 @@ mod tests {
             "eth0": {"address": "203.0.113.12/24", "dns": ["010.0.0.1"]}
         }));
         assert!(container_dns_servers(&leading_zero).is_err());
+    }
+
+    #[test]
+    fn container_dns_non_array_fails_loud() {
+        // NAS-44 residue: a non-array `dns` shape must fail loud, never
+        // skip silently (the old `and_then(Value::as_array)` + `continue`
+        // dropped the whole declaration without a word). The schema gate
+        // already rejects this shape; this cell pins the second defense.
+        for bad in [
+            json!("1.1.1.1"),
+            json!(7),
+            json!({"primary": "1.1.1.1"}),
+            json!(null),
+            json!(true),
+        ] {
+            let doc = doc_with_dns(json!({
+                "eth0": {"address": "203.0.113.12/24", "dns": bad}
+            }));
+            let err =
+                container_dns_servers(&doc).expect_err("non-array dns must fail loud, not skip");
+            assert!(
+                err.contains("eth0") && err.contains("must be a list"),
+                "error must name the interface and the shape: {err}"
+            );
+        }
+        // Absent `dns` still derives (empty set): only a PRESENT non-array
+        // is loud. The bridge render path still demands a non-empty set.
+        let absent = doc_with_dns(json!({
+            "eth0": {"address": "203.0.113.12/24"}
+        }));
+        assert_eq!(
+            container_dns_servers(&absent).expect("absent dns must derive"),
+            Vec::<String>::new()
+        );
     }
 }

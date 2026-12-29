@@ -1533,6 +1533,209 @@ mod tests {
     }
 
     #[test]
+    fn bridge_dns_migration_records_untested_failure_stages() {
+        // NAS-44 residue: the A4 receipt cells covered remove-network,
+        // stop-old and freshness-gate, but no-definition, recreate-network
+        // and verify-readback had recording code with no failing test.
+        // This cell pins all three: each must degrade loud with its stage
+        // and reason in the receipt (told apart from "no migration
+        // attempted") and restore old serving where a stop already ran.
+        let old_units = vec!["dxp4800-app-dnsapp-aaaa1111.service".to_string()];
+
+        // no-definition: the new generation carries no .network unit.
+        // Nothing is spawned or stopped; the attempt is still recorded.
+        let root = net_root("migrate-nodef");
+        let containers = root.join("containers");
+        std::fs::create_dir_all(&containers).unwrap();
+        let mut receipt = serde_json::Map::new();
+        let err = migrate_bridge_network_for_dns(
+            "/nonexistent-podman",
+            "/nonexistent-systemctl",
+            &old_units,
+            None,
+            &containers,
+            &mut receipt,
+        )
+        .expect_err("missing new definition must refuse migration");
+        assert!(
+            err.contains("no-definition") || err.contains("no dxp4800-net.network"),
+            "{err}"
+        );
+        let mig = receipt
+            .get("bridge_dns_migration")
+            .expect("no-definition refusal must be recorded in the receipt");
+        assert_eq!(mig.pointer("/ok"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            mig.pointer("/stage"),
+            Some(&serde_json::Value::String("no-definition".to_string()))
+        );
+        assert!(
+            mig.pointer("/error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "attempt record must carry the failure reason: {mig}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // recreate-network: removal succeeds but the service restart fails.
+        // The stopped old units must be started again (old serving kept).
+        let root = net_root("migrate-recreate");
+        let podman = stub_bin(
+            &root,
+            "podman",
+            "if [[ \"$1\" == network && \"$2\" == rm ]]; then exit 0; fi\nexit 0",
+        );
+        let sys_log = root.join("sys.log");
+        let containers = root.join("containers");
+        std::fs::create_dir_all(&containers).unwrap();
+        let live_net = containers.join("dxp4800-net.network");
+        std::fs::write(
+            &live_net,
+            "[Network]\nDriver=bridge\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
+        let reload_flag = root.join("reloaded");
+        let dns_flag = root.join("dns-flag");
+        std::fs::write(&dns_flag, "true").unwrap();
+        let sys_armed = freshness_systemctl(
+            &root,
+            "systemctl-armed",
+            &sys_log,
+            &live_net,
+            &dns_flag,
+            &reload_flag,
+        );
+        // The armed stub always succeeds: wrap it so only the network
+        // service restart fails (the recreate under test).
+        let systemctl = stub_bin(
+            &root,
+            "systemctl",
+            &format!(
+                "echo \"systemctl $*\" >> \"{log}\"\nif [[ \"$1\" == restart && \"$2\" == dxp4800-net-network.service ]]; then echo recreate-boom >&2; exit 1; fi\nexec \"{armed}\" \"$@\"",
+                log = sys_log.display(),
+                armed = sys_armed,
+            ),
+        );
+        let new_net = root.join("new-net.network");
+        std::fs::write(
+            &new_net,
+            "[Network]\nDriver=bridge\nDisableDNS=true\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
+        let mut receipt = serde_json::Map::new();
+        let err = migrate_bridge_network_for_dns(
+            &podman,
+            &systemctl,
+            &old_units,
+            Some(new_net.as_path()),
+            &containers,
+            &mut receipt,
+        )
+        .expect_err("failed recreate must degrade loud");
+        assert!(
+            err.contains("restart failed") && err.contains("serving restored"),
+            "{err}"
+        );
+        let mig = receipt
+            .get("bridge_dns_migration")
+            .expect("failed recreate must be recorded in the receipt");
+        assert_eq!(mig.pointer("/ok"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            mig.pointer("/stage"),
+            Some(&serde_json::Value::String("recreate-network".to_string()))
+        );
+        assert!(
+            mig.pointer("/error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("restart failed")),
+            "attempt record must carry the failure reason: {mig}"
+        );
+        assert_eq!(
+            mig.pointer("/stopped_units"),
+            Some(&serde_json::json!(["dxp4800-app-dnsapp-aaaa1111.service"])),
+            "recreate ran after the stop, so the stopped set must be recorded: {mig}"
+        );
+        let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+        assert!(
+            sys_calls.contains("start dxp4800-app-dnsapp-aaaa1111.service"),
+            "old serving must be restored after a failed recreate: {sys_calls}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // verify-readback: recreate succeeds but the network still reads
+        // back dns_enabled. Old serving must be restored, never left
+        // stopped beside an unverified network.
+        let root = net_root("migrate-verify");
+        // The inspect answer stays `true` even after the recreate flips the
+        // stub flag file: that is exactly the unverified-network shape.
+        let podman = stub_bin(
+            &root,
+            "podman",
+            "if [[ \"$1\" == network && \"$2\" == inspect ]]; then echo \"true\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == rm ]]; then exit 0; fi\nexit 0",
+        );
+        let sys_log = root.join("sys.log");
+        let containers = root.join("containers");
+        std::fs::create_dir_all(&containers).unwrap();
+        let live_net = containers.join("dxp4800-net.network");
+        std::fs::write(
+            &live_net,
+            "[Network]\nDriver=bridge\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
+        let reload_flag = root.join("reloaded");
+        let dns_flag = root.join("dns-flag");
+        std::fs::write(&dns_flag, "true").unwrap();
+        let systemctl = freshness_systemctl(
+            &root,
+            "systemctl",
+            &sys_log,
+            &live_net,
+            &dns_flag,
+            &reload_flag,
+        );
+        let new_net = root.join("new-net.network");
+        std::fs::write(
+            &new_net,
+            "[Network]\nDriver=bridge\nDisableDNS=true\nNetworkName=dxp4800-net\n",
+        )
+        .unwrap();
+        let mut receipt = serde_json::Map::new();
+        let err = migrate_bridge_network_for_dns(
+            &podman,
+            &systemctl,
+            &old_units,
+            Some(new_net.as_path()),
+            &containers,
+            &mut receipt,
+        )
+        .expect_err("unverified readback must degrade loud");
+        assert!(
+            err.contains("DNSEnabled") && err.contains("serving restored"),
+            "{err}"
+        );
+        let mig = receipt
+            .get("bridge_dns_migration")
+            .expect("failed verify-readback must be recorded in the receipt");
+        assert_eq!(mig.pointer("/ok"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            mig.pointer("/stage"),
+            Some(&serde_json::Value::String("verify-readback".to_string()))
+        );
+        assert!(
+            mig.pointer("/error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("DNSEnabled")),
+            "attempt record must carry the failure reason: {mig}"
+        );
+        let sys_calls = std::fs::read_to_string(&sys_log).unwrap();
+        assert!(
+            sys_calls.contains("start dxp4800-app-dnsapp-aaaa1111.service"),
+            "old serving must be restored after an unverified readback: {sys_calls}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn pre_start_volume_revalidation_rejects_post_generation_change() {
         let root = std::env::temp_dir().join(format!(
             "dxp4800-lifecycle-vol-{}-{}",

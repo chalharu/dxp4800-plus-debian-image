@@ -257,22 +257,37 @@ pub(crate) fn probe_app_in(
 ) -> Result<(), String> {
     let deadline = Instant::now() + probe_timeout();
     let mut last;
-    // alpha.16.10: capture the first failure's log tail immediately. An
+    // alpha.16.10: capture a failing probe's log tail immediately. An
     // instantly-dying container may be gone by the deadline (reaped long
     // before the 120s timeout), leaving only "log tail unavailable" with
     // no hint of WHY it died — a bundle-missing death was untraceable in
-    // the field for exactly this reason. The early tail survives in the
-    // deadline error below.
+    // the field for exactly this reason. The pre-removal tail survives in
+    // the deadline error below.
+    //
+    // NAS-45: capture on EVERY failure, not just the first. A container
+    // that dies after the first probe failure (or whose first capture
+    // raced the death) left no tail in the receipt — the deadline-time
+    // readback alone found an already-reaped container. A capture failure
+    // is itself loud (count plus the last daemon reason), never a silent
+    // skip: "no tail" and "capture broken" must read differently.
     let mut early_tail: Option<String> = None;
+    let mut tail_failures: u64 = 0;
+    let mut last_tail_error: Option<String> = None;
     loop {
         match probe_once_in(podman, container, plan, target, port, kind) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = e;
-                if early_tail.is_none()
-                    && let (Some(tail), _) = capture_container_log_tail(podman, container)
-                {
-                    early_tail = Some(tail);
+                match capture_container_log_tail(podman, container) {
+                    (Some(tail), _) => early_tail = Some(tail),
+                    // Empty output is not a capture failure (the container
+                    // simply logged nothing); only a failed `logs` call is
+                    // loud-worthy, with the daemon's own reason kept.
+                    (None, Some(reason)) => {
+                        tail_failures += 1;
+                        last_tail_error = Some(reason);
+                    }
+                    (None, None) => {}
                 }
             }
         }
@@ -283,6 +298,12 @@ pub(crate) fn probe_app_in(
             {
                 context.push_str(&format!(
                     "; early container log tail (captured before removal): {tail}"
+                ));
+            }
+            if tail_failures > 0 {
+                context.push_str(&format!(
+                    "; log tail capture failed on {tail_failures} probe failure(s) (last: {})",
+                    last_tail_error.as_deref().unwrap_or("(empty)"),
                 ));
             }
             return Err(format!(

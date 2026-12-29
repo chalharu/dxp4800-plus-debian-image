@@ -5106,6 +5106,88 @@ fn versitygw_renders_environment_file_without_secrets_volume() {
 }
 
 #[test]
+fn quadlet_render_escapes_percent_on_all_value_paths() {
+    // NAS-45: every declaration/param-carried value that reaches a quadlet
+    // directive must escape `%` as `%%` — the manager would otherwise
+    // expand `%n`-style sequences silently. The synthetic contract below
+    // carries a literal `%` on each value path (env default, exec text,
+    // volume template param, mount host path); the charset-guarded paths
+    // (DNS/Network/capabilities/EnvironmentFile/...) cannot carry `%` by
+    // construction, so the whole-unit lone-`%` scan pins the audit too.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "dxp4800-pct-contract-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("dxp4800-pctapp.app.yaml"),
+        r#"contract_schema: 1
+app: pctapp
+version: 0.1.0-p1
+image: ghcr.io/chalharu/dxp4800-pctapp:0.1.0-p1
+model: service
+user: 0
+capabilities_max: []
+network:
+  allow: [none]
+  default: none
+requires_mounts_for: [state_host_path]
+devices:
+  patterns: []
+volumes:
+  - "{{state_host_path}}:/data:ro"
+ports: []
+params:
+  - name: tag
+    type: string
+    default: "v%n"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/pct%nshare
+exec: /usr/bin/run tag=%n
+"#,
+    )
+    .unwrap();
+    let prev = std::env::var("DXP4800_CONTRACT_DIR").ok();
+    unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", &root) };
+    let app = json!({
+        "name": "pctapp",
+        "image": format!("ghcr.io/chalharu/dxp4800-pctapp@sha256:{DIGEST_A}"),
+        "enabled": true,
+    });
+    let rendered = dxp4800_site::generate::render_app_quadlet(&app, &[]);
+    match prev {
+        Some(v) => unsafe { std::env::set_var("DXP4800_CONTRACT_DIR", v) },
+        None => unsafe { std::env::remove_var("DXP4800_CONTRACT_DIR") },
+    }
+    let quad = rendered.expect("synthetic pctapp contract must render");
+    for needle in [
+        "Exec=/usr/bin/run tag=%%n",
+        "Volume=/mnt/tank/pct%%nshare:/data:ro",
+        "Environment=\"tag=v%%n\"",
+        "RequiresMountsFor=/mnt/tank/pct%%nshare",
+    ] {
+        assert!(quad.contains(needle), "{needle} missing in:\n{quad}");
+    }
+    // No lone `%` may survive anywhere in the unit: strip the escaped
+    // pairs and fail on any remainder (pins the whole-path audit above).
+    for line in quad.lines() {
+        let stripped = line.replace("%%", "");
+        assert!(
+            !stripped.contains('%'),
+            "lone % would expand as a specifier in {line:?}:\n{quad}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn versitygw_secrets_stage_loud_without_bundle() {
     // NAS-38 staging: a newly enabled versitygw generation must stage
     // secrets/versitygw.env with both required keys (owner/mode-correct
@@ -9949,6 +10031,104 @@ exit 0
     assert!(
         refused_text.contains("early container log tail (captured before removal)"),
         "receipt must name the pre-removal capture: {refused_text}"
+    );
+    assert!(
+        refused_text.contains("no such container"),
+        "deadline-time logs failure must keep the daemon reason: {refused_text}"
+    );
+}
+
+/// NAS-45: the pre-removal tail must be captured on EVERY probe failure,
+/// not just the first. Here the container is still starting at the first
+/// failure (`starting up`) and dies with the real reason before the second
+/// failure; by the deadline it is reaped (deadline-time `logs` fails).
+/// First-failure-only capture would keep only `starting up` — the failed
+/// receipt must carry the second failure's `FATAL` fragment instead.
+#[test]
+fn dead_app_late_log_fragment_survives_from_second_failure() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("latedieapp-contracts");
+    let d = write_chain_contract(
+        &cdir,
+        "latedieapp",
+        "10.89.0.64",
+        64,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1563, scope: lan}",
+        1563,
+        None,
+    );
+    let all = fx.tmp.join("latedieapp-all");
+    collect_contract_files(&fx, &[d], &all);
+    let applied = fx.tmp.join("latedieapp-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    // Death between failures: the first `logs` sees startup noise, the
+    // second sees the fatal reason, and every later one fails the way the
+    // daemon answers for a removed container.
+    let logs_count = fx.tmp.join("latedieapp-logs-count");
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            r#"echo "podman $*" >> "{calls}"
+if [[ "$1" == network && "$2" == inspect ]]; then printf 'dxp4800br0\n'; exit 0; fi
+if [[ "$1" == exec ]]; then echo "probe failed: connection refused" >&2; exit 1; fi
+if [[ "$1" == logs ]]; then
+  n=$(cat "{flag}" 2>/dev/null || echo 0); echo $((n + 1)) > "{flag}";
+  if [[ "$n" == 0 ]]; then echo "starting up"; exit 0; fi
+  if [[ "$n" == 1 ]]; then echo "FATAL: late death after first probe (dependency never became ready)"; exit 0; fi
+  echo "Error: no such container" >&2; exit 1
+fi
+if [[ "$1" == inspect ]]; then echo "exited exit=1 err="; exit 0; fi
+exit 0
+"#,
+            calls = fx.calls.display(),
+            flag = logs_count.display(),
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"latedieapp","image":format!("ghcr.io/chalharu/dxp4800-latedieapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(
+        code, 0,
+        "late-death probe must fail the converge: {combined}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let refused_text = refused
+        .iter()
+        .map(|r| r.as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        refused_text.contains("FATAL: late death after first probe"),
+        "second failure's log fragment must survive in the failed receipt: {refused_text}"
+    );
+    assert!(
+        refused_text.contains("early container log tail (captured before removal)"),
+        "receipt must name the pre-removal capture: {refused_text}"
+    );
+    assert!(
+        !refused_text.contains("starting up"),
+        "first failure's stale tail must not shadow the latest one: {refused_text}"
     );
     assert!(
         refused_text.contains("no such container"),
