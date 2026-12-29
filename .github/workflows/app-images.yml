@@ -287,9 +287,7 @@ jobs:
           # pull_request) but prove the same save path main publishes.
           # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
           # build tree instead of leaving podman children behind.
-          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
-          # build tree instead of leaving podman children behind.
-          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
           sudo -E ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only "${{ matrix.app }}" \
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
@@ -610,7 +608,7 @@ jobs:
           # E2E — that coverage lives exclusively in samba-cells). ldap
           # and heimdal are handoff-only copies here.
           # NAS-47: cancel-kill wrapper (see verify above).
-          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
           sudo -E DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba,ldap,heimdal \
@@ -873,7 +871,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
           # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
           # samba E2E cell tree instead of leaving podman children behind.
-          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
           sudo -E DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba --cell "${{ matrix.cell }}"
@@ -951,7 +949,7 @@ jobs:
           # tee, not a sudo redirect: sudo does not apply to `>` (SC2024),
           # and pipefail preserves the tampered build's nonzero status.
           # NAS-47: cancel-kill wrapper (see verify above).
-          # -E passes the polling token (job env GH_TOKEN) through sudo.
+          # -E passes the polling token (step env GH_TOKEN) through sudo.
           if sudo -E --preserve-env=DXP4800_TEST_TAMPER_TARBALL \
             ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \

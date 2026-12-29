@@ -80,19 +80,29 @@ if [[ "${rc}" -eq 2 ]]; then ok "missing -- fails with rc=2"; else bad "missing 
 
 echo "== cancel polling: self-kill switch =="
 # Probe fixtures live in per-run files (never one fixed path: parallel
-# runs must not observe each other). Our fake run id is 100 on branch-b.
+# runs must not observe each other). Our fake run id is 100 on branch-b
+# in repo acme/repo; every fixture run carries a head_repository so the
+# fork-collision guard is exercised too.
 runs_json() { # $1 = extra run objects (or empty)
-    printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "in_progress", "conclusion": null}%s]}' "$1"
+    printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "head_repository": {"full_name": "acme/repo"}, "status": "in_progress", "conclusion": null}%s]}' "$1"
+}
+fork_run() { # $1 = newer run id
+    printf '{"id": %s, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "head_repository": {"full_name": "mallory/fork"}, "status": "queued", "conclusion": null}' "$1"
+}
+own_run() { # $1 = id, $2 = status, $3 = conclusion-or-null
+    printf '{"id": %s, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "head_repository": {"full_name": "acme/repo"}, "status": "%s", "conclusion": %s}' "$1" "$2" "$3"
 }
 runs_json '' > "/tmp/poll-current-${TAG}.json"
-runs_json ', {"id": 101, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "queued", "conclusion": null}' \
+runs_json "$(printf ', %s' "$(own_run 101 queued null)")" \
     > "/tmp/poll-superseded-${TAG}.json"
-runs_json ', {"id": 101, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "completed", "conclusion": "success"}' \
+runs_json "$(printf ', %s' "$(own_run 101 completed '"success"')")" \
     > "/tmp/poll-newer-done-${TAG}.json"
-printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "status": "completed", "conclusion": "cancelled"}]}' \
+runs_json "$(printf ', %s' "$(fork_run 101)")" \
+    > "/tmp/poll-fork-${TAG}.json"
+printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "head_repository": {"full_name": "acme/repo"}, "status": "completed", "conclusion": "cancelled"}]}' \
     > "/tmp/poll-self-cancelled-${TAG}.json"
 echo "not json at all" > "/tmp/poll-broken-${TAG}.json"
-POLL_ENV=(env GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b
+POLL_ENV=(env GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=acme/repo
     CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml CANCEL_POLL_INTERVAL=1)
 
 # --- 5. a newer non-completed run kills a TERM-ignoring child ---
@@ -133,7 +143,7 @@ chmod +x "/tmp/poll-flap-${TAG}.sh"
 # third read resets the streak, so the 5s child must survive intact.
 CANCEL_RUNS_JSON="/tmp/poll-flap-${TAG}.sh" \
 CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml \
-GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b \
+GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=acme/repo \
 CANCEL_POLL_INTERVAL=1 CANCEL_POLL_CONSECUTIVE=3 \
     "${WRAP}" -- sleep 5 &
 WPID=$!
@@ -182,32 +192,61 @@ else
 fi
 
 # --- 9. an unparseable probe payload is fail-safe (never kills) ---
+# The child outlives several polls (interval 1s, sleep 3s): with the old
+# `!= current` comparison the empty verdict killed it at ~2s (rc=143);
+# with exact matching it completes normally (rc=5).
 CANCEL_RUNS_JSON="/tmp/poll-broken-${TAG}.json" \
 "${POLL_ENV[@]}" \
-    "${WRAP}" -- bash -c 'exit 5' &
+    "${WRAP}" -- bash -c 'sleep 3; exit 5' &
 WPID=$!
+START="${SECONDS}"
 rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
 if [[ "${rc}" -eq 5 ]]; then
     ok "broken payload keeps normal completion (rc=${rc})"
 else
     bad "broken payload broke completion (rc=${rc})"
 fi
+if [[ "${ELAPSED}" -ge 2 ]]; then
+    ok "broken-payload child outlived polls (${ELAPSED}s)"
+else
+    bad "broken-payload child died too fast (${ELAPSED}s; polls never ran?)"
+fi
 
 # --- 10. a missing probe file is fail-safe (never kills) ---
 CANCEL_RUNS_JSON="/tmp/poll-missing-${TAG}.json" \
 "${POLL_ENV[@]}" \
-    "${WRAP}" -- bash -c 'exit 6' &
+    "${WRAP}" -- bash -c 'sleep 3; exit 6' &
 WPID=$!
+START="${SECONDS}"
 rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
 if [[ "${rc}" -eq 6 ]]; then
     ok "missing probe file keeps normal completion (rc=${rc})"
 else
     bad "missing probe file broke completion (rc=${rc})"
 fi
+if [[ "${ELAPSED}" -ge 2 ]]; then
+    ok "missing-probe child outlived polls (${ELAPSED}s)"
+else
+    bad "missing-probe child died too fast (${ELAPSED}s; polls never ran?)"
+fi
+
+# --- 11. a same-branch fork run never kills (head-repository guard) ---
+CANCEL_RUNS_JSON="/tmp/poll-fork-${TAG}.json" \
+"${POLL_ENV[@]}" \
+    "${WRAP}" -- bash -c 'sleep 3; exit 0' &
+WPID=$!
+rc=0; wait "${WPID}" || rc=$?
+if [[ "${rc}" -eq 0 ]]; then
+    ok "fork-branch run never kills (rc=${rc})"
+else
+    bad "fork-branch run broke completion (rc=${rc})"
+fi
 
 rm -f "/tmp/poll-current-${TAG}.json" "/tmp/poll-superseded-${TAG}.json" \
     "/tmp/poll-newer-done-${TAG}.json" "/tmp/poll-self-cancelled-${TAG}.json" \
-    "/tmp/poll-broken-${TAG}.json" \
+    "/tmp/poll-broken-${TAG}.json" "/tmp/poll-fork-${TAG}.json" \
     "/tmp/poll-flap-n-${TAG}" "/tmp/poll-flap-${TAG}.sh"
 
 echo "PASS=${PASS} FAIL=${FAIL}"

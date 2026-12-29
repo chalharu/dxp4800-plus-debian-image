@@ -162,12 +162,16 @@ trap 'on_signal TERM' TERM
 
 # cancel_observed: true iff this run is stale — either it reads cancelled
 # itself, or a newer non-completed run of the same workflow file exists on
-# the same head branch (which is exactly what supersedes this run).
-# Any probe failure (no network, bad token, unparseable reply, our own run
-# missing from the list) reads as not-cancelled: the poller only ever kills
-# on positive evidence.
+# the same head branch in the same head repository (which is exactly what
+# supersedes this run). The head-repository check keeps a fork pushing the
+# same branch name from ever cancelling this run (and vice versa): fork
+# runs carry their fork as head repository, so they never match a base-repo
+# run. Only the exact verdicts "superseded" or "cancelled" return true;
+# any probe failure (no network, bad token, empty or unparseable reply,
+# our own run missing from the list, an unexpected verdict string) reads
+# as not-cancelled: the poller only ever kills on positive evidence.
 cancel_observed() {
-    local payload=""
+    local payload="" verdict=""
     if [[ -n "${CANCEL_RUNS_JSON:-}" ]]; then
         # An executable seam is run (lets tests flap the answer over
         # time); anything else is read as a fixed payload.
@@ -186,7 +190,7 @@ cancel_observed() {
             "${GITHUB_API_URL:-https://api.github.com}/repos/${CANCEL_REPO}/actions/runs" \
             2>/dev/null)" || return 1
     fi
-    [[ "$(printf '%s' "${payload}" | python3 -c 'import json,sys
+    verdict="$(printf '%s' "${payload}" | python3 -c 'import json,sys
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -197,12 +201,13 @@ if me and me[0].get("status") == "completed" and me[0].get("conclusion") == "can
     print("cancelled")
     sys.exit(0)
 mine = [r for r in runs
-        if r.get("path") == sys.argv[2] and r.get("head_branch") == sys.argv[3]]
+        if r.get("path") == sys.argv[2] and r.get("head_branch") == sys.argv[3]
+        and (r.get("head_repository") or {}).get("full_name") == sys.argv[4]]
 newer = [r for r in mine
          if int(r.get("id") or 0) > int(sys.argv[1] or 0) and r.get("status") != "completed"]
 print("superseded" if newer else "current")' \
-        "${CANCEL_RUN_ID}" "${CANCEL_PATH}" "${CANCEL_BRANCH}" 2>/dev/null)" \
-        != "current" ]]
+        "${CANCEL_RUN_ID}" "${CANCEL_PATH}" "${CANCEL_BRANCH}" "${CANCEL_REPO}" 2>/dev/null)" || return 1
+    [[ "${verdict}" == "superseded" || "${verdict}" == "cancelled" ]]
 }
 
 # shellcheck disable=SC2329 # runs as the background poller subshell below
