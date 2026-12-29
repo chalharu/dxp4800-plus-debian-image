@@ -33,7 +33,7 @@ permissions:
 # other; each PR cancels only its own stale runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true  # NAS-47 diagnostic: testing literal vs expression 
 env:
   # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
