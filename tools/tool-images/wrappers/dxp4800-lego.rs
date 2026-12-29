@@ -461,6 +461,58 @@ fn install_mode(src: &Path, dst: &Path, mode: u32, what: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Remove every stored per-domain artifact for one SAN set (alpha.16.11
+/// field fix, nas102): lego v5 keeps the domain's state as a SET of
+/// files under `{home}/certificates/` (`{leaf}.crt`, `{leaf}.key`,
+/// `{leaf}.issuer.crt`, plus the `{leaf}.json` resource record the
+/// renewal path reads). Deleting only the PEM trio leaves the `.json`
+/// behind, and the next `lego run` then fails against the orphaned
+/// record (`.../certificates/{leaf}.crt: no such file`) instead of
+/// issuing fresh — the exact 16.11 backoff-retry loop. Prefix-matching
+/// clears the whole set (present and future suffixes alike) while other
+/// domains' files and the account state stay untouched. Missing files
+/// are not an error (idempotent: a second reset after a failed issuance
+/// is a no-op, never a storm of deletions).
+fn reset_stored_certs(home: &str, leaf_name: &str) -> Result<(), String> {
+    let dir = Path::new(home).join("certificates");
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot list stored certs in {}: {e}",
+                dir.display()
+            ));
+        }
+    };
+    let prefix = format!("{leaf_name}.");
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("cannot list stored certs in {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        // Structural guard: the file really lives directly under the
+        // certificates dir (no `..`, no subdir escape via a crafted leaf).
+        if name.contains('/') || name.contains('\\') {
+            return Err(format!("refusing unsafe stored cert name: {name}"));
+        }
+        let p = dir.join(&name);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot reset stale stored cert {}: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reuse threshold (rate-limit care, alpha.16.10 field review item 3):
 /// a bundle is reused without any ACME traffic only while more than a
 /// third of its lifetime remains. Expiring-soon bundles fall through to
@@ -796,15 +848,7 @@ fn ensure_service(cfg: &Config, svc: &str, email: &str) -> Result<(), String> {
                     sans.join(",")
                 );
                 let leaf_name = &sans[0];
-                for ext in ["crt", "key", "issuer.crt"] {
-                    let p = Path::new(&home).join(format!("certificates/{leaf_name}.{ext}"));
-                    if p.exists() && fs::remove_file(&p).is_err() {
-                        return Err(format!(
-                            "cannot reset stale stored cert {} for {svc}",
-                            p.display()
-                        ));
-                    }
-                }
+                reset_stored_certs(&home, leaf_name).map_err(|e| format!("{e} for {svc}"))?;
             }
             BundleState::Unusable { reason } => {
                 log!("{svc}: existing bundle unusable ({reason}); running issuance");
@@ -1331,6 +1375,42 @@ mod tests {
             other => panic!("SAN drift must force reissue, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_stored_certs_clears_the_whole_domain_set() {
+        // Alpha.16.11 field shape (nas102): the stale per-service store
+        // holds the full lego artifact set for the union SAN leaf —
+        // including the .json resource record the renewal path reads.
+        // Removing only the PEM trio orphans the .json and the next
+        // `lego run` dies on `certificates/{leaf}.crt: no such file`
+        // instead of issuing fresh.
+        let home = unit_dir("reset");
+        let certs = format!("{home}/certificates");
+        fs::create_dir_all(&certs).unwrap();
+        let leaf = "nas102.example.test";
+        for ext in ["crt", "key", "issuer.crt", "json"] {
+            fs::write(format!("{certs}/{leaf}.{ext}"), b"stale").unwrap();
+        }
+        // Another domain and the account state must survive the reset.
+        fs::write(format!("{certs}/other.example.test.crt"), b"other").unwrap();
+        fs::create_dir_all(format!("{home}/accounts")).unwrap();
+        fs::write(format!("{home}/accounts/.sentinel"), b"account").unwrap();
+        reset_stored_certs(&home, leaf).unwrap();
+        let remaining: Vec<String> = fs::read_dir(&certs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["other.example.test.crt".to_string()]);
+        assert!(
+            Path::new(&format!("{home}/accounts/.sentinel")).exists(),
+            "account state must survive a cert reset"
+        );
+        // Idempotent: a second reset after a failed issuance is a no-op,
+        // never a deletion storm; a missing certificates dir is fine too.
+        reset_stored_certs(&home, leaf).unwrap();
+        reset_stored_certs(format!("{home}-absent").as_str(), leaf).unwrap();
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
