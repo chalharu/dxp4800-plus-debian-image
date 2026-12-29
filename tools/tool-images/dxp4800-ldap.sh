@@ -28,7 +28,13 @@
 # Reach: loopback only (ldap://127.0.0.1:389 + ldaps://127.0.0.1:636).
 # TLS uses a site-generated CA + server certificate (CN = server_fqdn);
 # the CA certificate is published into ca_host_dir for the Heimdal KDC.
-# Backups: slapcat every 24h into the state volume (0600, keep 7).
+# Backups (NAS-88): one slapcat at every startup (kept: a restorable
+# backup exists right after each restart/image switch) plus one daily
+# slapcat at the absolute backup_time (HH:MM container-local wall clock,
+# Private site.yaml declaration; undeclared = no scheduled backup, no
+# default) into the state volume (0600, keep 7). The supervisor is
+# wait-event-driven (slapd death fails the container at once for a
+# Quadlet restart); backup faults are loud but never take slapd down.
 #
 # Modes:
 #   (none)      provision if needed, seed, publish CA, start slapd
@@ -67,6 +73,12 @@ META="${STATE_DIR}/dxp4800-ldap.env"
 LDAP_PORT="${DXP4800_LDAP_PORT:-389}"
 LDAPS_PORT="${DXP4800_LDAPS_PORT:-636}"
 BACKUP_KEEP="${DXP4800_LDAP_BACKUP_KEEP:-7}"
+# NAS-88: daily backup time, HH:MM 24h container-local wall clock. A
+# Private site.yaml declaration value (Quadlet Environment=); empty or
+# unset means NO scheduled backup (no default). The startup backup still
+# runs. Test hook: DXP4800_LDAP_TEST_NOW_EPOCH overrides "now" for
+# next_backup_epoch (deterministic tests, never a real-time wait).
+backup_time="${backup_time:-}"
 
 log() { printf 'dxp4800-ldap: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -670,6 +682,94 @@ backup_once() {
     log "slapcat backup written: ${out} (keep ${BACKUP_KEEP})"
 }
 
+next_backup_epoch() { # $1 = HH:MM -> epoch of its next container-local occurrence
+    # NAS-88: absolute-time backup (an OnCalendar-equivalent computed in
+    # the container: "today at HH:MM, else tomorrow"). $2 overrides now
+    # (DXP4800_LDAP_TEST_NOW_EPOCH or direct) so tests inject time and
+    # never wait for a real clock.
+    local hm="$1" now="${2:-${DXP4800_LDAP_TEST_NOW_EPOCH:-$(date +%s)}}" day target
+    [[ "${hm}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] \
+        || die "backup_time must be HH:MM 24h (got '${hm}')"
+    [[ "${now}" =~ ^[0-9]+$ ]] || die "now epoch is not numeric (${now})"
+    day="$(date -d "@${now}" +%F)" \
+        || die "cannot render the backup day"
+    target="$(date -d "${day} ${hm}" +%s)" \
+        || die "cannot compute the backup time for '${hm}'"
+    if (( target <= now )); then
+        target="$(date -d "${day} ${hm} + 1 day" +%s)" \
+            || die "cannot compute tomorrow's backup time for '${hm}'"
+    fi
+    printf '%s' "${target}"
+}
+
+supervise() { # $1 = slapd pid: wait-event supervision + absolute-time backup
+    # NAS-88: slapd death is a wait(2) event — the container fails loud
+    # at once (Quadlet restarts it). No polling probe, no sleep-86400
+    # loop (the old loop could idle up to 24h with a silent dead
+    # directory). The daily backup is absolute-time: sleep until the
+    # next backup_time occurrence; an empty backup_time disables the
+    # schedule (Private-undeclared = no backup, no default). A scheduled
+    # backup failure is loud in the log but never takes slapd down:
+    # supervision and backup are independent fates.
+    local slapd_pid="$1" target now wait_secs sleeper_pid rc
+    if [[ -z "${backup_time:-}" ]]; then
+        log "no backup_time declared: scheduled backup disabled (startup backup only)"
+        set +e
+        wait "${slapd_pid}" 2>/dev/null
+        rc=$?
+        set -e
+        die "slapd exited (rc=${rc}; supervisor failing loud for restart)"
+    fi
+    [[ "${backup_time}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] \
+        || die "backup_time must be HH:MM 24h (got '${backup_time}')"
+    log "scheduled backup armed daily at ${backup_time} (container-local)"
+    while true; do
+        target="$(next_backup_epoch "${backup_time}")"
+        now="$(date +%s)"
+        wait_secs=$(( target - now ))
+        (( wait_secs > 0 )) || wait_secs=60
+        sleep "${wait_secs}" & sleeper_pid=$!
+        # wait -n fires on whichever child ends first: the slapd death
+        # or the backup alarm. Under set -e the nonzero return must not
+        # kill the supervisor before it classifies the event.
+        set +e
+        wait -n "${slapd_pid}" "${sleeper_pid}" 2>/dev/null
+        set -e
+        if ! kill -0 "${slapd_pid}" 2>/dev/null; then
+            kill "${sleeper_pid}" 2>/dev/null || true
+            set +e
+            wait "${slapd_pid}" 2>/dev/null
+            rc=$?
+            set -e
+            die "slapd exited (rc=${rc}; supervisor failing loud for restart)"
+        fi
+        kill "${sleeper_pid}" 2>/dev/null || true
+        wait "${sleeper_pid}" 2>/dev/null || true
+        backup_once || log "ERROR: scheduled slapcat backup failed (slapd supervision continues)"
+    done
+}
+
+clamp_nofile_for_slapd() {
+    # NAS-51: slapd pre-sizes one connection-table slot per RLIMIT_NOFILE
+    # (~0.66 kB each: 1M fds ~= 700 MiB RSS before serving anything), so
+    # the container-inherited large default is clamped here, app-locally
+    # (never a global limit: fd-hungry apps like samba keep theirs).
+    # 16384 fds x ~0.66 kB ~= 11 MiB table (~26 MiB measured RSS) against
+    # olcConnMaxPending 100 / ConnMaxPendingAuth 1000 and a client set of
+    # samba + heimdal + portal/IdP + LAN hosts: ample headroom.
+    local target=16384 current
+    current="$(ulimit -n)"
+    if [[ "${current}" == "unlimited" ]] || [[ "${current}" =~ ^[0-9]+$ && "${current}" -gt "${target}" ]]; then
+        ulimit -n "${target}" \
+            || die "cannot clamp NOFILE to ${target} (refusing to run slapd under a huge inherited limit)"
+        [[ "$(ulimit -n)" == "${target}" ]] \
+            || die "NOFILE is $(ulimit -n), want ${target} (limit change did not take)"
+        log "NOFILE clamped to ${target} (slapd connection-table budget)"
+    else
+        log "NOFILE already ${current} (at or under ${target}; no clamp needed)"
+    fi
+}
+
 run_ldap() {
     require_site
     load_secrets
@@ -681,6 +781,7 @@ run_ldap() {
     # -d 0 keeps slapd in the foreground so the supervisor below tracks
     # the real PID (without a debug flag slapd daemonizes and the child
     # pid would exit immediately).
+    clamp_nofile_for_slapd
     slapd -F "${CONF_DIR}" -h "${_bind}" -d 0 &
     local slapd_pid=$!
     if [[ "${listen}" == "lan" ]]; then
@@ -704,16 +805,11 @@ run_ldap() {
         log "failover name ${alt_fqdn} declared (SAN-proven at provision)"
     fi
     log "directory serving ${suffix} (ldap + ldaps ${listen}, tls=${tls_source})"
+    # Startup backup (NAS-88: kept, not the scheduled one): a restorable
+    # backup exists right after every (re)start and image switch, before
+    # the supervisor takes over.
     backup_once
-    # Supervise: a dead slapd must fail the container (Quadlet restarts),
-    # never idle with a silent dead directory.
-    while kill -0 "${slapd_pid}" 2>/dev/null; do
-        sleep 86400
-        kill -0 "${slapd_pid}" 2>/dev/null || break
-        backup_once
-    done
-    wait "${slapd_pid}" 2>/dev/null
-    die "slapd exited (supervisor failing loud for restart)"
+    supervise "${slapd_pid}"
 }
 
 # Missing-m-key transition proof: LDAP starts/binds without the KDC
@@ -926,8 +1022,15 @@ smoke() {
     [[ "${_lan_urls}" != *"ldap://0.0.0.0"* ]] \
         || die "smoke: plaintext ldap must never bind 0.0.0.0 (ldaps-only LAN)"
     log "smoke: bind shape proven (loopback vs ldaps-only LAN)"
+    clamp_nofile_for_slapd
     slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
     local slapd_pid=$!
+    # NAS-51: read back the slapd process limit (fail-before: without the
+    # clamp this is the large container-inherited value, far above 16384).
+    _nofile_soft="$(awk '/Max open files/ {print $4}' "/proc/${slapd_pid}/limits" 2>/dev/null || true)"
+    [[ "${_nofile_soft}" =~ ^[0-9]+$ && "${_nofile_soft}" -le 16384 ]] \
+        || die "smoke: slapd NOFILE soft limit is ${_nofile_soft:-unreadable} (want 16384 or lower after the clamp)"
+    log "smoke: slapd NOFILE read-back proven (${_nofile_soft})"
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
@@ -1129,6 +1232,31 @@ case "${1:-}" in
     --version|-V) slapd -V 2>&1 | head -n 1 ;;
     --smoke) smoke ;;
     --help|-h) sed -n '2,40p' "$0" ;;
+    --test-next-backup) # hidden NAS-88 hook: print next-occurrence epoch, no waiting
+        [[ $# -eq 3 ]] || die "--test-next-backup needs HH:MM and a now-epoch"
+        next_backup_epoch "$2" "$3"
+        printf '\n'
+        ;;
+    --test-supervise-inner) # hidden NAS-88 drill half: supervise a 0.2s OWN child (direct wait(2) tie)
+        backup_time=""
+        sleep 0.2 &
+        supervise "$!"
+        ;;
+    --test-supervise-fast) # hidden NAS-88 drill driver: the inner run must fail loud within seconds
+        _start="$(date +%s)"
+        set +e
+        _out="$(bash "$0" --test-supervise-inner 2>&1)"
+        _rc=$?
+        set -e
+        _elapsed=$(( $(date +%s) - _start ))
+        grep -q 'slapd exited' <<<"${_out}" \
+            || die "--test-supervise-fast: no loud slapd-exited message (got: ${_out})"
+        (( _rc != 0 )) \
+            || die "--test-supervise-fast: supervisor exited 0 after child death (must fail loud)"
+        (( _elapsed < 10 )) \
+            || die "--test-supervise-fast: detection took ${_elapsed}s (must be immediate, not a poll period)"
+        log "supervise wait-event drill proven (nonzero in ${_elapsed}s)"
+        ;;
     "") run_ldap ;;
     *) die "unknown argument: $1 (try --help)" ;;
 esac

@@ -7,6 +7,9 @@ ZEDLET_DIR="${ZED_ZEDLET_DIR:-/etc/zfs/zed.d}"
 . "${ZEDLET_DIR}/dxp4800-lib.sh"
 
 [ -n "${ZEVENT_POOL:-}" ] || exit 9
+# NAS-87: the display refresh is independent of the notify throttle — a
+# throttled (exit 3) event must still repaint the LEDs.
+dxp4800_led_refresh
 # Check first, mark only AFTER the notice is confirmed enqueued (a
 # pre-enqueue death keeps the spool and must not consume the throttle,
 # or the retry would be suppressed as a "duplicate").

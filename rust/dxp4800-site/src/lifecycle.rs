@@ -1111,9 +1111,25 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn stub_bin(dir: &std::path::Path, name: &str, body: &str) -> String {
+        // NAS-49: never publish a half-written executable. A direct
+        // write + chmod + immediate exec races the writer against the
+        // kernel's exec loader (ETXTBSY, os error 26): the loader can
+        // open the inode while the page cache still holds the write.
+        // Write the body to a sibling temp file, mark it executable,
+        // then rename it over the final name — rename(2) is atomic, so
+        // the final path appears only when the bytes are complete.
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
         path.to_string_lossy().into_owned()
     }
 

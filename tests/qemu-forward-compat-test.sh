@@ -411,8 +411,8 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 "${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/site.yaml" "${PPERSIST}/user-persist/admin.pub"
 "${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/secrets/notify.sops.yaml"
 
-# The host is not the appliance: image timers (dxp4800-led.timer and
-# friends) do not exist on the CI host, so unit activation is stubbed
+# The host is not the appliance: image timers (dxp4800-site-converge-periodic.timer
+# and friends) do not exist on the CI host, so unit activation is stubbed
 # (9a pattern — always exit 0, logged for inspection). Generation
 # building is proven here; activation is proven in-guest on all boots.
 mkdir -p "${WORK}/stubs"

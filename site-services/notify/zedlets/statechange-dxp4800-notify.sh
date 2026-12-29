@@ -17,6 +17,9 @@ case "${STATE_UC}" in
     DEGRADED) SEVERITY=2 ;;
     FAULTED|UNAVAIL|REMOVED|SPLIT|SUSPENDED|OFFLINE) SEVERITY=4 ;;
 esac
+# NAS-87: the display refresh is independent of the notify throttle — a
+# throttled (exit 3) event must still repaint the LEDs.
+dxp4800_led_refresh
 # Check first, mark only AFTER the notice is confirmed enqueued. The
 # throttle is severity-aware (a DEGRADED -> FAULTED escalation passes) and
 # clear events always pass.
