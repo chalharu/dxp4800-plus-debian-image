@@ -3529,6 +3529,24 @@ if [[ -n "${_boot_line}" && -n "${_sup_line}" && "${_boot_line}" -lt "${_sup_lin
 else
     bad "ldap startup backup missing or misplaced (NAS-88 keeps it)"
 fi
+# NAS-88: a failing scheduled backup is contained in a subshell, so it
+# can never take the supervisor (and slapd) down. Live drill with an
+# injected failing slapcat and a 1s alarm (no real-time wait).
+if ./tools/tool-images/dxp4800-ldap.sh --test-supervise-backup-keeps-serving >/tmp/nas88-backup-drill.log 2>&1; then
+    ok "ldap supervision survives repeated backup failures (NAS-88 subshell drill)"
+else
+    bad "ldap supervision died on backup failure (see /tmp/nas88-backup-drill.log)"
+fi
+# NAS-51: the clamp sets exactly 16384 in both directions (no keep-low
+# branch); the smoke proves the raise path by dropping to 1024 first
+# and reads the slapd limit back exactly.
+if grep -q 'no clamp needed' tools/tool-images/dxp4800-ldap.sh; then
+    bad "ldap keeps a below-target value instead of setting 16384 (NAS-51)"
+else
+    ok "ldap sets NOFILE to exactly 16384 (NAS-51)"
+fi
+check_grep tools/tool-images/dxp4800-ldap.sh 'want exactly 16384' "ldap smoke reads back exactly 16384 (NAS-51)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'raised from 1024' "ldap smoke proves the raise path from below target (NAS-51)"
 # Heimdal KDC gates (hdb-ldap backend; no kadmind/kpasswdd ever).
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p2' "heimdal pins the forky Heimdal suite (7.8, multi-stage p2)"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'user: 1735' "heimdal runs as the dedicated non-root uid 1735"

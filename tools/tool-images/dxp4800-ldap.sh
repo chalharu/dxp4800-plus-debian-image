@@ -734,6 +734,9 @@ supervise() { # $1 = slapd pid: wait-event supervision + absolute-time backup
         now="$(date +%s)"
         wait_secs=$(( target - now ))
         (( wait_secs > 0 )) || wait_secs=60
+        # Test hook (NAS-88 drill): override the alarm wait so the
+        # scheduled-backup path is exercised without a real-time wait.
+        wait_secs="${DXP4800_LDAP_TEST_ALARM_SECS:-${wait_secs}}"
         sleep "${wait_secs}" & sleeper_pid=$!
         # wait -n fires on whichever child ends first: the slapd death
         # or the backup alarm. Under set -e the nonzero return must not
@@ -751,29 +754,33 @@ supervise() { # $1 = slapd pid: wait-event supervision + absolute-time backup
         fi
         kill "${sleeper_pid}" 2>/dev/null || true
         wait "${sleeper_pid}" 2>/dev/null || true
-        backup_once || log "ERROR: scheduled slapcat backup failed (slapd supervision continues)"
+        # The subshell contains backup_once's die (exit 1): a failing
+        # scheduled backup is logged loud but can never take the
+        # supervisor (and slapd) down with it. The startup backup in
+        # run_ldap intentionally stays bare: a fresh start that cannot
+        # take its first backup fails closed before serving, instead of
+        # serving a directory with no proven recovery point.
+        ( backup_once ) || log "ERROR: scheduled slapcat backup failed (slapd supervision continues)"
     done
 }
 
 clamp_nofile_for_slapd() {
     # NAS-51: slapd pre-sizes one connection-table slot per RLIMIT_NOFILE
     # (~0.66 kB each: 1M fds ~= 700 MiB RSS before serving anything), so
-    # the container-inherited large default is clamped here, app-locally
+    # the descriptor table is set to exactly 16384 here, app-locally
     # (never a global limit: fd-hungry apps like samba keep theirs).
     # 16384 fds x ~0.66 kB ~= 11 MiB table (~26 MiB measured RSS) against
     # olcConnMaxPending 100 / ConnMaxPendingAuth 1000 and a client set of
-    # samba + heimdal + portal/IdP + LAN hosts: ample headroom.
-    local target=16384 current
-    current="$(ulimit -n)"
-    if [[ "${current}" == "unlimited" ]] || [[ "${current}" =~ ^[0-9]+$ && "${current}" -gt "${target}" ]]; then
-        ulimit -n "${target}" \
-            || die "cannot clamp NOFILE to ${target} (refusing to run slapd under a huge inherited limit)"
-        [[ "$(ulimit -n)" == "${target}" ]] \
-            || die "NOFILE is $(ulimit -n), want ${target} (limit change did not take)"
-        log "NOFILE clamped to ${target} (slapd connection-table budget)"
-    else
-        log "NOFILE already ${current} (at or under ${target}; no clamp needed)"
-    fi
+    # samba + heimdal + portal/IdP + LAN hosts: ample headroom. A value
+    # below target is raised (a shrunken table would starve connections);
+    # a value above is lowered. Either direction failing dies loud —
+    # slapd never starts with the wrong table size, silently or not.
+    local target=16384
+    ulimit -n "${target}" \
+        || die "cannot set NOFILE to ${target} (refusing to run slapd with the wrong connection-table size)"
+    [[ "$(ulimit -n)" == "${target}" ]] \
+        || die "NOFILE is $(ulimit -n), want exactly ${target} (limit change did not take)"
+    log "NOFILE set to ${target} (slapd connection-table budget)"
 }
 
 run_ldap() {
@@ -1028,15 +1035,21 @@ smoke() {
     [[ "${_lan_urls}" != *"ldap://0.0.0.0"* ]] \
         || die "smoke: plaintext ldap must never bind 0.0.0.0 (ldaps-only LAN)"
     log "smoke: bind shape proven (loopback vs ldaps-only LAN)"
+    # NAS-51: prove the raise path too — drop below target first, so the
+    # clamp must set exactly 16384 rather than keep an already-low
+    # value. (Lowering is always permitted; raising back up needs a hard
+    # limit at or above target, which the image runtime provides.)
+    ulimit -n 1024 \
+        || die "smoke: cannot lower NOFILE for the raise-path proof"
     clamp_nofile_for_slapd
     slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
     local slapd_pid=$!
-    # NAS-51: read back the slapd process limit (fail-before: without the
-    # clamp this is the large container-inherited value, far above 16384).
+    # NAS-51: read back the slapd process limit exactly (fail-before:
+    # without the clamp this is the large container-inherited value).
     _nofile_soft="$(awk '/Max open files/ {print $4}' "/proc/${slapd_pid}/limits" 2>/dev/null || true)"
-    [[ "${_nofile_soft}" =~ ^[0-9]+$ && "${_nofile_soft}" -le 16384 ]] \
-        || die "smoke: slapd NOFILE soft limit is ${_nofile_soft:-unreadable} (want 16384 or lower after the clamp)"
-    log "smoke: slapd NOFILE read-back proven (${_nofile_soft})"
+    [[ "${_nofile_soft}" == "16384" ]] \
+        || die "smoke: slapd NOFILE soft limit is ${_nofile_soft:-unreadable} (want exactly 16384)"
+    log "smoke: slapd NOFILE read-back proven (exactly 16384, raised from 1024)"
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
@@ -1262,6 +1275,52 @@ case "${1:-}" in
         (( _elapsed < 10 )) \
             || die "--test-supervise-fast: detection took ${_elapsed}s (must be immediate, not a poll period)"
         log "supervise wait-event drill proven (nonzero in ${_elapsed}s)"
+        ;;
+    --test-supervise-backup-inner) # hidden NAS-88 drill half: supervise an OWN long-lived child while every scheduled backup fails
+        backup_time="00:00"
+        export DXP4800_LDAP_TEST_ALARM_SECS=1
+        _stubdir="$(mktemp -d)"
+        printf '#!/bin/sh\nexit 1\n' >"${_stubdir}/slapcat"
+        chmod +x "${_stubdir}/slapcat"
+        export PATH="${_stubdir}:${PATH}"
+        BACKUP_DIR="${_stubdir}/backup"
+        sleep 30 &
+        if [[ -n "${DXP4800_LDAP_TEST_PIDFILE:-}" ]]; then
+            printf '%s' "$!" >"${DXP4800_LDAP_TEST_PIDFILE}"
+        fi
+        supervise "$!"
+        ;;
+    --test-supervise-backup-keeps-serving) # hidden NAS-88 drill driver: backup failures must never kill supervision
+        _dlog="$(mktemp)"
+        _ddir="$(mktemp -d)"
+        export DXP4800_LDAP_TEST_PIDFILE="${_ddir}/serving.pid"
+        set +e
+        bash "$0" --test-supervise-backup-inner >"${_dlog}" 2>&1 &
+        _inner=$!
+        set -e
+        sleep 5
+        _ok=1
+        kill -0 "${_inner}" 2>/dev/null \
+            || { _ok=0; log "drill: supervisor died after backup failure"; }
+        if [[ -s "${DXP4800_LDAP_TEST_PIDFILE}" ]]; then
+            kill -0 "$(cat "${DXP4800_LDAP_TEST_PIDFILE}")" 2>/dev/null \
+                || { _ok=0; log "drill: serving child died"; }
+        else
+            _ok=0
+            log "drill: no serving pid recorded"
+        fi
+        _fails="$(grep -c 'scheduled slapcat backup failed' "${_dlog}" 2>/dev/null || true)"
+        [[ "${_fails}" =~ ^[0-9]+$ && "${_fails}" -ge 2 ]] \
+            || { _ok=0; log "drill: want repeated loud backup-failure records, got ${_fails:-0}"; }
+        kill "${_inner}" 2>/dev/null || true
+        if [[ -s "${DXP4800_LDAP_TEST_PIDFILE}" ]]; then
+            kill "$(cat "${DXP4800_LDAP_TEST_PIDFILE}")" 2>/dev/null || true
+        fi
+        wait 2>/dev/null || true
+        rm -rf "${_ddir}" "${_dlog}"
+        (( _ok == 1 )) \
+            || die "--test-supervise-backup-keeps-serving: supervision did not survive backup failure"
+        log "backup-failure drill proven (supervisor and serving child survive repeated loud failures)"
         ;;
     "") run_ldap ;;
     *) die "unknown argument: $1 (try --help)" ;;
