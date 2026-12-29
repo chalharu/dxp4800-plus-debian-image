@@ -19,6 +19,14 @@ pub(crate) fn require_single_line(value: &str, what: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Escape a value rendered into a quadlet unit directive so systemd specifier
+/// expansion cannot rewrite it: a literal `%` must reach the unit as
+/// `%%`, otherwise `%n`/`%i`/`%N` sequences in a declared value expand
+/// silently (NAS-45: an env value carrying `%` changed without a word).
+pub(crate) fn escape_systemd_specifiers(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
 /// Render one quadlet `Environment=` assignment. systemd splits the value
 /// list on unquoted whitespace, so a bare
 /// `Environment=services=one two` reads as `services=one` plus a bare
@@ -26,8 +34,10 @@ pub(crate) fn require_single_line(value: &str, what: &str) -> Result<(), String>
 /// (alpha.16.9 field: the missing service never issued). Values outside
 /// the bare-safe charset are double-quoted as a whole `KEY=value`
 /// assignment with `\` and `"` escaped, which the generator maps to a
-/// single `--env` carrying the full value. Control/newline values never
-/// reach here: `require_safe_env` rejects them loud at render time.
+/// single `--env` carrying the full value. `%` is escaped to `%%` in both
+/// branches so specifier expansion can never rewrite a declared value.
+/// Control/newline values never reach here: `require_safe_env` rejects
+/// them loud at render time.
 pub(crate) fn env_assignment_line(key: &str, value: &str) -> String {
     let bare_safe = !value.is_empty()
         && value.bytes().all(|b| {
@@ -47,10 +57,13 @@ pub(crate) fn env_assignment_line(key: &str, value: &str) -> String {
                     | b'='
             )
         });
+    // `%` never reaches the unit bare: specifier expansion would rewrite
+    // `%n`-style sequences before the generator ever sees the value.
+    let spec = escape_systemd_specifiers(value);
     if bare_safe {
-        format!("Environment={key}={value}\n")
+        format!("Environment={key}={spec}\n")
     } else {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = spec.replace('\\', "\\\\").replace('"', "\\\"");
         format!("Environment=\"{key}={escaped}\"\n")
     }
 }
@@ -516,5 +529,77 @@ mod tests {
             vec![("services".to_string(), "one".to_string())],
             "old unquoted rendering must show the loss this fix closes"
         );
+    }
+
+    /// Emulate the manager side of specifier expansion for tests: `%%`
+    /// collapses to a literal `%`; any other `%` sequence would have been
+    /// expanded (the NAS-45 silent rewrite), so its survival fails loud.
+    fn systemd_expand_escaped(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some(other) => panic!(
+                    "unescaped specifier %{other} in rendered line {line:?} (would expand silently)"
+                ),
+                None => panic!("trailing bare % in rendered line {line:?}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn env_assignment_escapes_percent_for_specifier_expansion() {
+        // NAS-45: values carrying `%` (notably `%n`/`%i`/`%N`) must reach
+        // the unit doubled, so the manager collapses them back to the
+        // declared literal instead of expanding a specifier.
+        for (key, value) in [
+            ("usage", "100%"),
+            ("unit", "%n"),
+            ("combo", "%i-%N"),
+            ("double", "50%%off"),
+            ("mixed", "a%b %i"),
+            ("sentence", "100% coverage"),
+            ("trailing", "ends%"),
+            ("quoted", "say \"%n\" 100%"),
+        ] {
+            let line = env_assignment_line(key, value);
+            assert!(
+                line.ends_with('\n') && !line[..line.len() - 1].contains('\n'),
+                "{line:?}"
+            );
+            // The raw line must carry no lone `%`: every percent is doubled.
+            assert!(
+                !line.contains("%n") || line.contains("%%n"),
+                "specifier-like sequence must be escaped in {line:?}"
+            );
+            let expanded = systemd_expand_escaped(&line);
+            let parsed = parse_env_assignments(&expanded);
+            assert_eq!(
+                parsed,
+                vec![(key.to_string(), value.to_string())],
+                "manager-side expansion of {line:?} must read back the declared value"
+            );
+        }
+        // The pre-fix rendering demonstrably rewrites the value: a naive
+        // specifier expansion of the unescaped line no longer matches.
+        let old_line = format!("Environment=usage={}\n", "100%n");
+        let expanded_old = old_line.replace("%n", "<unit-name>");
+        assert_ne!(
+            parse_env_assignments(&expanded_old),
+            vec![("usage".to_string(), "100%n".to_string())],
+            "old unescaped rendering must show the silent rewrite this fix closes"
+        );
+        // Bare-safe values are unchanged (no `%` can be bare-safe).
+        assert_eq!(
+            escape_systemd_specifiers("abcXYZ012-./:+@="),
+            "abcXYZ012-./:+@="
+        );
+        assert_eq!(escape_systemd_specifiers("%n"), "%%n");
     }
 }

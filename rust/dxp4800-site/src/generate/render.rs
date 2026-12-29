@@ -268,7 +268,12 @@ pub fn render_app_quadlet_with_vips_instance(
             if ds.trim() == "*" || ds.contains("..") {
                 return Err(format!("apps[{name}]: glob bypass {ds:?}"));
             }
-            device_lines.push_str(&format!("AddDevice={ds}\n"));
+            // NAS-45: the `*` glob bypass skips the charset guard, so a
+            // literal `%` in a device pattern would expand as a specifier.
+            device_lines.push_str(&format!(
+                "AddDevice={}\n",
+                crate::quadlet_util::escape_systemd_specifiers(ds)
+            ));
         }
     }
     let caps = decl
@@ -381,7 +386,13 @@ pub fn render_app_quadlet_with_vips_instance(
                     return Err(format!("apps[{name}]: unsafe volume {rendered:?}"));
                 }
                 validate_volume_host(name, &rendered)?;
-                volume_lines.push_str(&format!("Volume={rendered}\n"));
+                // NAS-45: volume paths come from site params and may carry
+                // a literal `%`; escape after validation (validation is
+                // lexical and `%`-agnostic).
+                volume_lines.push_str(&format!(
+                    "Volume={}\n",
+                    crate::quadlet_util::escape_systemd_specifiers(&rendered)
+                ));
             }
         }
     }
@@ -400,7 +411,11 @@ pub fn render_app_quadlet_with_vips_instance(
         })
         .unwrap_or_default();
     if !hosts.is_empty() {
-        requires_mounts_for = format!("RequiresMountsFor={}\n", hosts.join(" "));
+        // NAS-45: host paths come from site params; escape a literal `%`.
+        requires_mounts_for = format!(
+            "RequiresMountsFor={}\n",
+            crate::quadlet_util::escape_systemd_specifiers(&hosts.join(" "))
+        );
     }
     let user = match decl.get("user") {
         None | Some(Value::Null) => String::new(),
@@ -578,15 +593,25 @@ pub fn render_app_quadlet_with_vips_instance(
     let container_name = format!("dxp4800-app-{name}-{instance}");
     let image_ref = app.get("image").and_then(Value::as_str).unwrap_or("");
     require_single_line(image_ref, &format!("apps[{name}].image"))?;
+    // NAS-45: `User=` and `Exec=` carry declaration text guarded only by
+    // single-line checks, so a literal `%` would expand as a systemd
+    // specifier. Escape it the same way as env values (the charset-guarded
+    // paths below cannot carry `%` and need no change).
     let user_line = if user.is_empty() {
         String::new()
     } else {
-        format!("User={user}\n")
+        format!(
+            "User={}\n",
+            crate::quadlet_util::escape_systemd_specifiers(&user)
+        )
     };
     let exec_line = if exec.is_empty() {
         String::new()
     } else {
-        format!("Exec={exec}\n")
+        format!(
+            "Exec={}\n",
+            crate::quadlet_util::escape_systemd_specifiers(&exec)
+        )
     };
     let values: BTreeMap<&str, String> = BTreeMap::from([
         ("name", name.to_string()),
