@@ -76,7 +76,7 @@ pub fn container_dns_servers(data: &Value) -> Result<Vec<String>, String> {
         // this shape (`must be a list`); this is the documented second
         // defense for direct callers that bypass the schema gate — a
         // site-declared server set that vanishes without a word is a
-        // declared-vs-effective DNS divergence (lego failure shape).
+        // declared-vs-effective DNS divergence must stay visible.
         let Some(list) = dns_val.as_array() else {
             return Err(format!(
                 "system.network.interfaces.{name}.dns: must be a list (refusing silent DNS drop: declaration and effective DNS must match)"
