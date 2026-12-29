@@ -20,9 +20,16 @@ on:
         default: all
 permissions:
   contents: read
+# NAS-47: same superseded-run cancellation as ci.yml — only pull_request
+# runs cancel, so push to main, workflow_dispatch publishes, and unrelated
+# (fork) refs never cancel each other. The app publish legs
+# (publish/publish-samba) keep release semantics and are excluded by
+# construction: they require a non-PR event, where this expression is
+# false. The group keys on the PR number so same-named fork branches never
+# share a group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   TRIVY_VERSION: "0.69.3"
   TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
@@ -271,7 +278,9 @@ jobs:
           # (image ID), metadata (USER/entrypoint), and minimal start
           # re-proven. PRs never publish (push steps stay skipped on
           # pull_request) but prove the same save path main publishes.
-          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # build tree instead of leaving podman children behind.
+          sudo ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only "${{ matrix.app }}" \
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
@@ -587,8 +596,9 @@ jobs:
           # Minimal samba smoke only (pod three-point, no converge-switch
           # E2E — that coverage lives exclusively in samba-cells). ldap
           # and heimdal are handoff-only copies here.
+          # NAS-47: cancel-kill wrapper (see verify above).
           sudo DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
-            ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba,ldap,heimdal \
             --output-dir "${GITHUB_WORKSPACE}/out-samba" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-samba/"
@@ -844,8 +854,10 @@ jobs:
             sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
           }
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # samba E2E cell tree instead of leaving podman children behind.
           sudo DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
-            ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba --cell "${{ matrix.cell }}"
   # CI A-cell (twelfth review): real-injection negatives for the load-back
   # proof. Each matrix value tampers the just-built tarballs AFTER the
@@ -903,7 +915,8 @@ jobs:
           # bash -e a bare `cmd; rc=$?` would die before capturing it.
           # tee, not a sudo redirect: sudo does not apply to `>` (SC2024),
           # and pipefail preserves the tampered build's nonzero status.
-          if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL ./tools/build-tool-images.sh --version 0.0.0-p0 \
+          # NAS-47: cancel-kill wrapper (see verify above).
+          if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \
             --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip 2>&1 | tee neg.log; then
             rc=0
@@ -976,7 +989,9 @@ jobs:
           set -euo pipefail
           command -v podman >/dev/null \
             || { sudo apt-get update; sudo apt-get install -y podman; }
-          sudo -E ./tools/pebble/run-e2e.sh --group "${E2E_GROUP}"
+          # NAS-47: cancel-kill wrapper so a superseded run SIGKILLs the
+          # pebble E2E pod tree instead of leaving podman children behind.
+          sudo -E ./tools/ci/run-with-cancel-kill.sh -- ./tools/pebble/run-e2e.sh --group "${E2E_GROUP}"
   # NAS-8 aggregate gate: the single stable required check for this
   # workflow (branch protection needs only `app-images-gate`, never the
   # matrix legs, so job renames stop forcing protection updates). Runs
