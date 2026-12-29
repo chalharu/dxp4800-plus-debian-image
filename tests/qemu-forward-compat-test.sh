@@ -524,26 +524,30 @@ echo "PASS: Phase A — gate failed the stale boot, slot not blessed"
 BOOT1_ID="$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)"
 [[ -n "${BOOT1_ID}" ]] || { echo "FAIL: Phase A — cannot read boot id (triage baseline)" >&2; exit 1; }
 # OnFailure activation is asynchronous: the reboot unit may still be
-# loading when the gate failure is observed, and stopping an inactive unit
-# is a documented no-op. Wait (bounded, well inside the 60s grace) for
-# activating/active first, so the stop below really trips the TERM trap
-# that plants the per-boot hold. State names come from
-# `systemctl show -p ActiveState`, never from is-active exit codes.
+# loading when the gate failure is observed, and stopping a unit that is
+# not yet running is a documented no-op — worse, stopping it while it is
+# still `activating` cancels the activation before ExecStart runs, so no
+# TERM is ever delivered and the trap that plants the per-boot hold never
+# fires. Wait (bounded) for `active` specifically, so the stop below
+# really trips the TERM trap. The 60s grace only starts counting once the
+# unit is active (the sleep is ExecStart), so this wait does not burn
+# grace. State names come from `systemctl show -p ActiveState`, never
+# from is-active exit codes.
 AUTOREBOOT_STATE=""
 AUTOREBOOT_WAIT_START="${SECONDS}"
 for _ in $(seq 1 10); do
     AUTOREBOOT_STATE="$(ssh_root "systemctl show -p ActiveState --value dxp4800-autoreboot" 2>/dev/null || true)"
-    if [[ "${AUTOREBOOT_STATE}" == "active" || "${AUTOREBOOT_STATE}" == "activating" ]]; then
+    if [[ "${AUTOREBOOT_STATE}" == "active" ]]; then
         break
     fi
     sleep 3
 done
 AUTOREBOOT_WAIT_ELAPSED=$((SECONDS - AUTOREBOOT_WAIT_START))
-if [[ "${AUTOREBOOT_STATE}" != "active" && "${AUTOREBOOT_STATE}" != "activating" ]]; then
-    echo "FAIL: Phase A — autoreboot unit never reached activating/active within ${AUTOREBOOT_WAIT_ELAPSED}s of gate failure (state: ${AUTOREBOOT_STATE:-unknown}; OnFailure did not fire?)" >&2
+if [[ "${AUTOREBOOT_STATE}" != "active" ]]; then
+    echo "FAIL: Phase A — autoreboot unit never reached active within ${AUTOREBOOT_WAIT_ELAPSED}s of gate failure (state: ${AUTOREBOOT_STATE:-unknown}; OnFailure did not fire, or ExecStart never started)" >&2
     exit 1
 fi
-echo "PASS: Phase A — autoreboot unit ${AUTOREBOOT_STATE} ${AUTOREBOOT_WAIT_ELAPSED}s after gate failure (async OnFailure activation, inside grace)"
+echo "PASS: Phase A — autoreboot unit active ${AUTOREBOOT_WAIT_ELAPSED}s after gate failure (async OnFailure activation, TERM trap armed)"
 for _ in 1 2 3; do
     ssh_root "systemctl stop dxp4800-autoreboot" >/dev/null 2>&1 || true
     sleep 3
