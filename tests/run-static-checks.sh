@@ -760,7 +760,7 @@ gate_make_base() { # $1 = buildroot: classified wall-clock + monotonic wall-cloc
         "${_br}/usr/lib/systemd/system"
     # Every static + fetch-default timer must be enabled (the gate
     # enforces the skeleton set); each carries a wall-clock schedule.
-    for _t in dxp4800-led.timer dxp4800-notify-deliver.timer dxp4800-site-converge-periodic.timer monthly-report.timer \
+    for _t in dxp4800-notify-deliver.timer dxp4800-site-converge-periodic.timer monthly-report.timer \
             zfs-snapshot-hourly.timer zfs-snapshot-daily.timer \
             zfs-snapshot-weekly.timer zfs-snapshot-monthly.timer \
             dxp4800-site-fetch.timer; do
@@ -885,7 +885,7 @@ gate_make_base "${GATE_BR}"
 # the monotonic name with no nudge cover.
 touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
 rm "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
-ln -s "/usr/lib/systemd/system/dxp4800-led.timer" "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+ln -s "/usr/lib/systemd/system/monthly-report.timer" "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
 if gate_run "${GATE_BR}"; then
     bad "timer gate fails a wants-alias monotonic enablement"
 else
@@ -946,7 +946,7 @@ fi
 gate_make_base "${GATE_BR}"
 # Review 14, item-3: a classified static timer with no unit file is
 # dangling, not "classified so safe" — fails loudly.
-rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+rm "${GATE_BR}/usr/lib/systemd/system/monthly-report.timer"
 if gate_run "${GATE_BR}"; then
     bad "timer gate fails a dangling classified static timer"
 else
@@ -1009,9 +1009,9 @@ gate_make_base "${GATE_BR}"
 # Addendum16, item-5: a relative symlink mask (resolving to /dev/null)
 # fails the same as an absolute one — the check is resolution-based.
 # The target is computed (not hardcoded): TMPDIR depth varies.
-rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+rm "${GATE_BR}/usr/lib/systemd/system/monthly-report.timer"
 _rel="$(realpath --relative-to="${GATE_BR}/usr/lib/systemd/system" /dev/null)"
-ln -s "${_rel}" "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+ln -s "${_rel}" "${GATE_BR}/usr/lib/systemd/system/monthly-report.timer"
 if gate_run "${GATE_BR}"; then
     bad "timer gate fails a relatively-masked static timer"
 else
@@ -1019,9 +1019,9 @@ else
 fi
 gate_make_base "${GATE_BR}"
 # Addendum16, item-5: a mask chain (link -> link -> /dev/null) fails too.
-rm "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/monthly-report.timer"
 ln -s "/dev/null" "${GATE_BR}/etc/systemd/system/mask-target-real"
-ln -s "../mask-target-real" "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+ln -s "../mask-target-real" "${GATE_BR}/etc/systemd/system/timers.target.wants/monthly-report.timer"
 if gate_run "${GATE_BR}"; then
     bad "timer gate fails a chain-masked static enablement"
 else
@@ -1030,8 +1030,8 @@ fi
 gate_make_base "${GATE_BR}"
 # Review 15, item-3: a masked static timer (unit symlink to /dev/null)
 # fails — it can never fire, never "classified so safe".
-rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
-ln -s "/dev/null" "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+rm "${GATE_BR}/usr/lib/systemd/system/monthly-report.timer"
+ln -s "/dev/null" "${GATE_BR}/usr/lib/systemd/system/monthly-report.timer"
 if gate_run "${GATE_BR}"; then
     bad "timer gate fails a masked static timer"
 else
@@ -1040,8 +1040,8 @@ fi
 gate_make_base "${GATE_BR}"
 # Review 15, item-3: a masked static enablement (wants entry to
 # /dev/null) fails too.
-rm "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
-ln -s "/dev/null" "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/monthly-report.timer"
+ln -s "/dev/null" "${GATE_BR}/etc/systemd/system/timers.target.wants/monthly-report.timer"
 if gate_run "${GATE_BR}"; then
     bad "timer gate fails a masked static enablement"
 else
@@ -1473,7 +1473,9 @@ for _ in $(seq 1 20); do
     grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" 2>/dev/null && break
     sleep 0.2
 done
-printf 'led-ugreen-disk1::white\n' > "${LED_TDIR}/sys/class/leds/disk1"
+for _led in power disk1 disk2 disk3 disk4; do
+    printf 'x\n' > "${LED_TDIR}/sys/class/leds/${_led}"
+done
 wait "${LED_PID}"
 if [[ "$(cat "${LED_TDIR}/rc")" == "0" ]] \
     && grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"; then
@@ -1515,14 +1517,114 @@ fi
 rm -rf "${LED_TDIR:?}/sys"
 mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
 printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
-printf 'led-ugreen-disk1::white\n' > "${LED_TDIR}/sys/class/leds/present"
+for _led in power disk1 disk2 disk3 disk4; do
+    printf 'x\n' > "${LED_TDIR}/sys/class/leds/${_led}"
+done
 if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/dev/null 2>&1 \
     && [[ ! -e "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" ]]; then
-    ok "led-instantiate does nothing when LEDs already exist (alpha.15 item-4)"
+    ok "led-instantiate does nothing when the ugreen set already exists (alpha.15 item-4, NAS-53)"
 else
-    bad "led-instantiate touched the bus with LEDs present (must be a no-op)"
+    bad "led-instantiate touched the bus with the ugreen set present (must be a no-op)"
+fi
+# NAS-53: the real-machine shape (igc/input LEDs only, no ugreen nodes)
+# must NOT count as "already present": instantiate proceeds to the
+# sysfs write instead of exiting 0 before it.
+rm -rf "${LED_TDIR:?}/sys"
+mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
+printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
+touch "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"
+printf 'x\n' > "${LED_TDIR}/sys/class/leds/igc-led"
+printf 'x\n' > "${LED_TDIR}/sys/class/leds/input1::capslock"
+(DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/tmp/led-igc.log 2>&1; echo "$?" > "${LED_TDIR}/rc-igc") &
+LED_IGC_PID=$!
+for _ in $(seq 1 20); do
+    grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" 2>/dev/null && break
+    sleep 0.2
+done
+for _led in power disk1 disk2 disk3 disk4; do
+    printf 'x\n' > "${LED_TDIR}/sys/class/leds/${_led}"
+done
+wait "${LED_IGC_PID}"
+if [[ "$(cat "${LED_TDIR}/rc-igc")" == "0" ]] \
+    && grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"; then
+    ok "led-instantiate ignores non-ugreen LEDs and writes the client (NAS-53)"
+else
+    bad "led-instantiate skipped the write with only igc/input LEDs present (NAS-53: must instantiate)"
+fi
+# NAS-53 negative: a partial ugreen set (power only) is a loud failure,
+# never a silent success.
+rm -rf "${LED_TDIR:?}/sys"
+mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
+printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
+touch "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"
+printf 'x\n' > "${LED_TDIR}/sys/class/leds/power"
+if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/tmp/led-partial.log 2>&1; then
+    bad "led-instantiate exited 0 with a partial ugreen set (NAS-53 requires loud failure)"
+else
+    ok "led-instantiate fails loud on a partial ugreen set (NAS-53)"
 fi
 rm -rf "${LED_TDIR}"
+
+echo "== LED event-driven display, no polling timer (NAS-87, no sudo needed) =="
+# The 5-minute reconcile timer is abolished: no unit, no wants link, no
+# allow-list entry. (Before the fix this cell fails: the unit exists.)
+if [[ ! -e site-services/units/dxp4800-led.timer ]] \
+    && [[ ! -e builder/mkosi.skeleton/etc/systemd/system/timers.target.wants/dxp4800-led.timer ]] \
+    && ! grep -q "dxp4800-led.timer" builder/image-timers.allow; then
+    ok "dxp4800-led.timer is abolished (unit, wants link, allow entry)"
+else
+    bad "dxp4800-led.timer still present (NAS-87 abolishes the polling timer)"
+fi
+# Every zedlet refreshes the display BEFORE the throttle check (an
+# ordering property: the refresh must precede the exit-3 path).
+_led_order_ok=1
+for _z in site-services/notify/zedlets/*-dxp4800-notify.sh; do
+    _ref_line="$(grep -n "dxp4800_led_refresh" "${_z}" | head -n 1 | cut -d: -f1)"
+    _thr_line="$(grep -n "dxp4800_throttle_check" "${_z}" | head -n 1 | cut -d: -f1)"
+    if [[ -z "${_ref_line}" || -z "${_thr_line}" || "${_ref_line}" -ge "${_thr_line}" ]]; then
+        _led_order_ok=0
+    fi
+done
+if (( _led_order_ok == 1 )); then
+    ok "all zedlets refresh the display before the throttle check (NAS-87)"
+else
+    bad "a zedlet refreshes after (or never before) the throttle check (NAS-87)"
+fi
+# A throttled zed event still repaints: pre-mark the throttle so the
+# checksum zedlet exits 3, with a stub policy recording the call.
+ZED_FIX="$(mktemp -d)"
+mkdir -p "${ZED_FIX}/throttle" "${ZED_FIX}/spool"
+printf '#!/bin/sh\necho "policy-called" >> "%s/calls"\n' "${ZED_FIX}" > "${ZED_FIX}/led-policy"
+chmod +x "${ZED_FIX}/led-policy"
+_now="$(date -u +%s)"
+printf '%s 4' "${_now}" > "${ZED_FIX}/throttle/tank-checksum"
+if ZED_ZEDLET_DIR="site-services/notify/zedlets" \
+    ZEVENT_POOL="tank" \
+    DXP4800_THROTTLE_DIR="${ZED_FIX}/throttle" \
+    DXP4800_SPOOL_DIR="${ZED_FIX}/spool" \
+    DXP4800_LED_POLICY="${ZED_FIX}/led-policy" \
+    DXP4800_NOTIFY_ENQUEUE="/bin/false" \
+    DXP4800_NOTIFY_SOCKET="${ZED_FIX}/no.sock" \
+    sh site-services/notify/zedlets/checksum-dxp4800-notify.sh >/dev/null 2>&1; then
+    _zed_rc=0
+else
+    _zed_rc=$?
+fi
+if [[ "${_zed_rc}" == "3" && -f "${ZED_FIX}/calls" ]]; then
+    ok "throttled zed event still refreshes the display (NAS-87)"
+else
+    bad "throttled zed event skipped the display refresh (rc=${_zed_rc}, NAS-87)"
+fi
+rm -rf "${ZED_FIX}"
+# A SMART cache rewrite repaints the display: smart-collect calls the
+# policy AFTER the atomic cache replace (an ordering property).
+_mv_line="$(grep -n "mv \"\${TMP}\" \"\${CACHE_FILE}\"" site-services/smart/smart-collect | head -n 1 | cut -d: -f1)"
+_hook_line="$(grep -n 'DXP4800_LED_POLICY' site-services/smart/smart-collect | head -n 1 | cut -d: -f1)"
+if [[ -n "${_mv_line}" && -n "${_hook_line}" && "${_hook_line}" -gt "${_mv_line}" ]]; then
+    ok "smart-collect refreshes the display after the cache rewrite (NAS-87)"
+else
+    bad "smart-collect has no display refresh after the cache rewrite (NAS-87)"
+fi
 
 echo "== boot gate degraded-generation verdict (alpha.14, no sudo needed) =="
 # A boot with a declaration but no usable generation (early-config
@@ -3376,6 +3478,75 @@ check_grep tools/tool-images/dxp4800-ldap.sh 'smoke_missing_mkey' "ldap smoke pr
 check_grep tools/tool-images/dxp4800-ldap.sh 'disallow bind_anon' "ldap refuses anonymous binds"
 check_grep tools/tool-images/dxp4800-ldap.sh 'slapcat' "ldap keeps slapcat backups (keep N, fail closed on empty)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'TLSCACertificateFile' "ldap serves ldaps with a site-generated CA"
+# NAS-51: the NOFILE clamp lives app-side (ldap only, never global).
+check_grep tools/tool-images/dxp4800-ldap.sh 'clamp_nofile_for_slapd' "ldap clamps RLIMIT_NOFILE app-locally before slapd (NAS-51)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'NOFILE soft limit' "ldap smoke reads back the slapd NOFILE limit (NAS-51)"
+# NAS-88: supervision is wait-event-driven; the day-cycle backup is
+# absolute-time from the Private backup_time declaration (no default =
+# no scheduled backup). The startup backup is kept (see run_ldap).
+if grep -q 'sleep 86400' tools/tool-images/dxp4800-ldap.sh; then
+    bad "ldap still sleeps 86400 in the supervisor (NAS-88 abolishes the relative cycle)"
+else
+    ok "ldap supervisor has no sleep-86400 cycle (NAS-88)"
+fi
+check_grep tools/tool-images/dxp4800-ldap.sh 'wait -n "\$\{slapd_pid\}" "\$\{sleeper_pid\}"' "ldap supervisor waits on the slapd death event (NAS-88)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'no backup_time declared: scheduled backup disabled' "ldap runs no scheduled backup when backup_time is undeclared (NAS-88)"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'name: backup_time' "ldap declares backup_time (NAS-88, Private value)"
+_bt_block="$(grep -A3 'name: backup_time' tools/tool-images/dxp4800-ldap.app.yaml)"
+if grep -q 'default:' <<<"${_bt_block}"; then
+    bad "ldap backup_time carries a default (NAS-88: undeclared means no backup)"
+else
+    ok "ldap backup_time has no default (NAS-88)"
+fi
+# NAS-88 live drills (injected time, never a real clock wait).
+_NOW_BEFORE="$(date -u -d '2026-01-01 01:00' +%s)"
+_WANT_BEFORE="$(date -u -d '2026-01-01 02:30' +%s)"
+_GOT_BEFORE="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 02:30 "${_NOW_BEFORE}")"
+_NOW_AFTER="$(date -u -d '2026-01-01 03:00' +%s)"
+_WANT_AFTER="$(date -u -d '2026-01-02 02:30' +%s)"
+_GOT_AFTER="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 02:30 "${_NOW_AFTER}")"
+if [[ "${_GOT_BEFORE}" == "${_WANT_BEFORE}" && "${_GOT_AFTER}" == "${_WANT_AFTER}" ]]; then
+    ok "ldap next-backup math hits the absolute time before/after it (NAS-88)"
+else
+    bad "ldap next-backup math missed (before ${_GOT_BEFORE}!=${_WANT_BEFORE} or after ${_GOT_AFTER}!=${_WANT_AFTER})"
+fi
+if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 25:00 "${_NOW_BEFORE}" >/dev/null 2>&1; then
+    bad "ldap accepted backup_time 25:00 (must refuse loud)"
+else
+    ok "ldap refuses a non-HH:MM backup_time loud (NAS-88)"
+fi
+if ./tools/tool-images/dxp4800-ldap.sh --test-supervise-fast >/tmp/nas88-drill.log 2>&1; then
+    ok "ldap supervisor fails loud at once on child death (NAS-88 wait-event drill)"
+else
+    bad "ldap supervisor drill failed (see /tmp/nas88-drill.log)"
+fi
+# NAS-88: the startup backup is kept (a restorable backup right after
+# every restart/image switch), distinct from the scheduled one.
+_boot_line="$(grep -n '^    backup_once$' tools/tool-images/dxp4800-ldap.sh | head -n 1 | cut -d: -f1)"
+_sup_line="$(grep -n '^    supervise ' tools/tool-images/dxp4800-ldap.sh | head -n 1 | cut -d: -f1)"
+if [[ -n "${_boot_line}" && -n "${_sup_line}" && "${_boot_line}" -lt "${_sup_line}" ]]; then
+    ok "ldap keeps the startup backup ahead of the supervisor (NAS-88)"
+else
+    bad "ldap startup backup missing or misplaced (NAS-88 keeps it)"
+fi
+# NAS-88: a failing scheduled backup is contained in a subshell, so it
+# can never take the supervisor (and slapd) down. Live drill with an
+# injected failing slapcat and a 1s alarm (no real-time wait).
+if ./tools/tool-images/dxp4800-ldap.sh --test-supervise-backup-keeps-serving >/tmp/nas88-backup-drill.log 2>&1; then
+    ok "ldap supervision survives repeated backup failures (NAS-88 subshell drill)"
+else
+    bad "ldap supervision died on backup failure (see /tmp/nas88-backup-drill.log)"
+fi
+# NAS-51: the clamp sets exactly 16384 in both directions (no keep-low
+# branch); the smoke proves the raise path by dropping to 1024 first
+# and reads the slapd limit back exactly.
+if grep -q 'no clamp needed' tools/tool-images/dxp4800-ldap.sh; then
+    bad "ldap keeps a below-target value instead of setting 16384 (NAS-51)"
+else
+    ok "ldap sets NOFILE to exactly 16384 (NAS-51)"
+fi
+check_grep tools/tool-images/dxp4800-ldap.sh 'want exactly 16384' "ldap smoke reads back exactly 16384 (NAS-51)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'raised from 1024' "ldap smoke proves the raise path from below target (NAS-51)"
 # Heimdal KDC gates (hdb-ldap backend; no kadmind/kpasswdd ever).
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p2' "heimdal pins the forky Heimdal suite (7.8, multi-stage p2)"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'user: 1735' "heimdal runs as the dedicated non-root uid 1735"

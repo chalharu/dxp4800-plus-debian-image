@@ -914,11 +914,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let state = root.join("applied.nft");
-        let script = root.join("fake-nft");
-        std::fs::write(
-            &script,
-            format!(
-                r#"#!/bin/sh
+        // NAS-49: the fake nft binary goes through the shared dispatcher
+        // (see crate::test_stub) so no test ever execs a freshly-written
+        // file. The body stays byte-identical; only the delivery changes.
+        let body = format!(
+            r#"#!/bin/sh
 STATE="{state}"
 if [ "$1" = "-f" ]; then
   if [ "{fail_apply}" = "true" ]; then echo "fake nft: apply failed" >&2; exit 1; fi
@@ -938,14 +938,11 @@ fi
 echo "fake nft: unsupported $*" >&2
 exit 1
 "#,
-                state = state.display(),
-                fail_apply = fail_apply,
-                fail_delete = fail_delete,
-            ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            state = state.display(),
+            fail_apply = fail_apply,
+            fail_delete = fail_delete,
+        );
+        let script = crate::test_stub::exec_stub(&root, "fake-nft", &body);
         let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
         let saved_bin = std::env::var("DXP4800_NFT_BIN").ok();
         unsafe {

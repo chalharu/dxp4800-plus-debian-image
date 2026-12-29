@@ -89,10 +89,12 @@ dxp4800_throttle() {
 # (spool kept for the boot/monthly replay; throttle NOT marked).
 # Never logs secret values; sender output is redacted upstream.
 #
-# LED refresh (alpha.11, fail-soft): the bay LEDs follow pool state, and
-# every zedlet funnels through here — so the physical display refreshes on
-# each zed event without per-zedlet edits. The policy script is a quiet
-# no-op without the LED device and never affects the notify verdict.
+# LED refresh (alpha.11, fail-soft; NAS-87: throttle-independent): the
+# bay LEDs follow pool state. Every zedlet calls dxp4800_led_refresh
+# BEFORE its throttle check, so a throttled (exit 3) event still repaints
+# the display; the call here inside dxp4800_notify is the fallback for
+# any other notify caller. The policy script is a quiet no-op without
+# the LED device and never affects the notify verdict.
 # Test hook: DXP4800_LED_POLICY overrides the policy path (fixtures).
 DXP4800_LED_POLICY="${DXP4800_LED_POLICY:-/usr/libexec/dxp4800/led-policy}"
 dxp4800_led_refresh() {

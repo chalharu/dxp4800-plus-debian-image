@@ -185,3 +185,10 @@ fail() { echo "error: smart-collect: $*" >&2; exit 1; }
 mv "${TMP}" "${CACHE_FILE}"
 trap - EXIT
 echo "SMART summary written to ${CACHE_FILE} (${#KDEVS[@]} device(s))"
+# NAS-87: the LED policy reads this cache, so a fresh cache must repaint
+# the display right away (event-driven, fail-soft — a display failure
+# never fails the collection). Test hook: DXP4800_LED_POLICY.
+_led_policy="${DXP4800_LED_POLICY:-/usr/libexec/dxp4800/led-policy}"
+if [[ -x "${_led_policy}" ]]; then
+    "${_led_policy}" >/dev/null 2>&1 || true
+fi

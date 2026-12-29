@@ -24,9 +24,13 @@
 #   DEGRADED pool                   : healthy members stay steady white; only
 #     the abnormal bays go red (per-bay, never per-pool).
 #
-# Triggers: boot (After=dxp4800-boot-complete, so the gate judges first) +
-# zed statechange/resilver events (called from the shared zedlet lib,
-# fail-soft) + 5-minute reconcile timer. I2C is written ONLY on change
+# Triggers (NAS-87: event-driven, no polling timer): boot
+# (After=dxp4800-boot-complete, so the gate judges first; the gate imports
+# the pools before judging, so the boot display already follows the
+# post-import state) + zed events (every zedlet refreshes the display
+# BEFORE its notify throttle check, fail-soft, so throttled notices still
+# update the LEDs) + SMART-cache updates (smart-collect refreshes the
+# display after rewriting the cache, fail-soft). I2C is written ONLY on change
 # (last map in the state file); without the LED device this is a quiet
 # no-op that never blocks boot or the gate.
 #
@@ -256,6 +260,10 @@ fi
 # sysfs attribute must exist before any write, otherwise name the exact
 # missing node and fail loud.
 expect_missing=()
+# Expected ugreen node set. MUST stay identical to led-instantiate's
+# UGREEN_NODES (site-services/led/led-instantiate, NAS-53): the
+# instantiate gate treats a partial set as a loud failure, and this
+# policy refuses to drive a partial controller for the same set.
 expect_nodes=(power disk1 disk2 disk3 disk4)
 for exp in "${expect_nodes[@]}"; do
     for attr in brightness color blink_type; do

@@ -32,12 +32,34 @@ log() {
     echo "dxp4800-led-instantiate: $*"
 }
 
-# Capture-then-grep (never a live pipe into grep -q: SIGPIPE under
-# pipefail, see the repo SC2337 ban).
-leds="$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)"
-if [[ -n "${leds}" ]]; then
+# Expected ugreen node set. MUST stay identical to led-policy's
+# expect_nodes (site-services/led/led-policy): power + disk1..disk4.
+# NAS-53: never judge by "any LED under /sys/class/leds" — real
+# hardware always carries igc/input LEDs, so an any-LED check exits 0
+# before the sysfs instantiate write is ever reached.
+UGREEN_NODES="power disk1 disk2 disk3 disk4"
+ugreen_complete() { # all expected ugreen nodes present
+    local node
+    for node in ${UGREEN_NODES}; do
+        [[ -e "${SYSFS}/class/leds/${node}" ]] || return 1
+    done
+    return 0
+}
+ugreen_any() { # at least one expected ugreen node present (partial bind)
+    local node
+    for node in ${UGREEN_NODES}; do
+        [[ -e "${SYSFS}/class/leds/${node}" ]] && return 0
+    done
+    return 1
+}
+
+if ugreen_complete; then
     log "LED devices already present, nothing to do"
     exit 0
+fi
+if ugreen_any; then
+    log "ERROR: partial ugreen LED controller (some of: ${UGREEN_NODES}); refusing silent success"
+    exit 1
 fi
 
 if command -v modprobe >/dev/null 2>&1; then
@@ -64,10 +86,11 @@ fi
 if echo "${DRIVER} ${ADDR}" > "${adapter}/new_device" 2>/dev/null; then
     # A successful write is not yet success: a wrong address, I2C NAK or
     # driver mismatch swallows the write and no LED class appears (the
-    # display would stay stuck with a green unit). Poll briefly, then
-    # fail loud like any other bind failure (review2 item-6).
+    # display would stay stuck with a green unit). Poll briefly for the
+    # full ugreen set (NAS-53: any-LED success lies on real hardware),
+    # then fail loud like any other bind failure (review2 item-6).
     for _ in $(seq 1 10); do
-        if [[ -n "$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)" ]]; then
+        if ugreen_complete; then
             log "instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}")"
             exit 0
         fi
@@ -76,9 +99,10 @@ if echo "${DRIVER} ${ADDR}" > "${adapter}/new_device" 2>/dev/null; then
     log "ERROR: instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}") but no LED class appeared (wrong address or I2C NAK); LED display unavailable"
     exit 1
 fi
-# An already-bound device is success only when the LED class appeared;
-# otherwise this is a genuine bind failure and must not be silent.
-if [[ -n "$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)" ]]; then
+# An already-bound device is success only when the full ugreen set
+# appeared (NAS-53); a partial set is a genuine bind failure and must
+# not be silent.
+if ugreen_complete; then
     log "LED device already bound on $(basename "${adapter}") (no rebind needed)"
     exit 0
 fi

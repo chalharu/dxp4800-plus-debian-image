@@ -1644,7 +1644,7 @@ fn nudge_timer_probe_unexpected_rc_is_loud() {
     // rc 3 skips for non-static timers while static timers stay active.
     write_stub(
         &shaky,
-        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|dxp4800-notify-deliver.timer|dxp4800-site-converge-periodic.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 3;;\n  esac\nfi\nexit 0\n",
+        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-notify-deliver.timer|dxp4800-site-converge-periodic.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 3;;\n  esac\nfi\nexit 0\n",
     );
     let mut receipt = empty_receipt();
     conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
@@ -1652,12 +1652,12 @@ fn nudge_timer_probe_unexpected_rc_is_loud() {
     // A static timer that is inactive (rc 3) fails loud.
     write_stub(
         &shaky,
-        "if [[ \"$1\" == \"is-active\" && \"$3\" == \"dxp4800-led.timer\" ]]; then exit 3; fi\nexit 0\n",
+        "if [[ \"$1\" == \"is-active\" && \"$3\" == \"monthly-report.timer\" ]]; then exit 3; fi\nexit 0\n",
     );
     let mut receipt = empty_receipt();
     let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
         .expect_err("static inactive must fail loud");
-    assert!(err.contains("dxp4800-led.timer"), "{err}");
+    assert!(err.contains("monthly-report.timer"), "{err}");
     // A timer restart that fails is loud too.
     write_stub(
         &shaky,
@@ -6636,7 +6636,7 @@ fn timer_probe_rc4_skips() {
     let shaky = fx.bin.join("systemctl-rc4");
     write_stub(
         &shaky,
-        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|dxp4800-notify-deliver.timer|dxp4800-site-converge-periodic.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 4;;\n  esac\nfi\nexit 0\n",
+        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-notify-deliver.timer|dxp4800-site-converge-periodic.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 4;;\n  esac\nfi\nexit 0\n",
     );
     let paths = helper_paths(&fx, &shaky, &fx.bin.join("timedatectl"));
     // rc 4 (no such unit) skips like rc 3 for non-static timers.

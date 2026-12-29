@@ -1108,13 +1108,12 @@ pub(crate) struct StoppedOld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn stub_bin(dir: &std::path::Path, name: &str, body: &str) -> String {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+        // NAS-49: shared dispatcher delivery (see crate::test_stub).
+        crate::test_stub::exec_stub(dir, name, body)
+            .to_string_lossy()
+            .into_owned()
     }
 
     #[test]

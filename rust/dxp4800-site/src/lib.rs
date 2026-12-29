@@ -17,4 +17,6 @@ pub mod generate;
 pub mod lifecycle;
 mod quadlet_util;
 pub mod schema;
+#[cfg(test)]
+pub(crate) mod test_stub;
 pub mod yaml;

@@ -334,19 +334,17 @@ mod tests {
     /// socket-count query with `$SS_COUNT_LINES`, and always exits 0 for
     /// `ss -K` (rc=0 even on no match — the very trap under test).
     fn fake_podman_ss(dir: &std::path::Path, var: &str, count_lines: &str) -> std::path::PathBuf {
-        let fake = dir.join("podman");
         let log = dir.join("podman.log");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/usr/bin/env bash\necho \"podman $*\" >> \"{log}\"\nif [[ \"$*\" == *\" -K \"* ]]; then exit 0; fi\nprintf '%s' \"${var}\"\nexit 0\n",
+        // NAS-49: shared dispatcher delivery (see crate::test_stub).
+        let fake = crate::test_stub::exec_stub(
+            dir,
+            "podman",
+            &format!(
+                "echo \"podman $*\" >> \"{log}\"\nif [[ \"$*\" == *\" -K \"* ]]; then exit 0; fi\nprintf '%s' \"${var}\"\nexit 0\n",
                 log = log.display(),
                 var = var,
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         unsafe { std::env::set_var(var, count_lines) };
         fake
     }
@@ -396,22 +394,20 @@ mod tests {
         after_var: &str,
         after: &str,
     ) -> std::path::PathBuf {
-        let fake = dir.join("podman");
         let log = dir.join("podman.log");
         let cnt = dir.join("count");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/usr/bin/env bash\necho \"podman $*\" >> \"{log}\"\nif [[ \"$*\" == *\" -K \"* ]]; then exit 0; fi\nn=$(cat \"{cnt}\" 2>/dev/null || echo 0)\necho $((n+1)) > \"{cnt}\"\nif [[ \"$n\" == 0 ]]; then printf '%s' \"${before_var}\"; else printf '%s' \"${after_var}\"; fi\nexit 0\n",
+        // NAS-49: shared dispatcher delivery (see crate::test_stub).
+        let fake = crate::test_stub::exec_stub(
+            dir,
+            "podman",
+            &format!(
+                "echo \"podman $*\" >> \"{log}\"\nif [[ \"$*\" == *\" -K \"* ]]; then exit 0; fi\nn=$(cat \"{cnt}\" 2>/dev/null || echo 0)\necho $((n+1)) > \"{cnt}\"\nif [[ \"$n\" == 0 ]]; then printf '%s' \"${before_var}\"; else printf '%s' \"${after_var}\"; fi\nexit 0\n",
                 log = log.display(),
                 cnt = cnt.display(),
                 before_var = before_var,
                 after_var = after_var,
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         unsafe { std::env::set_var(before_var, before) };
         unsafe { std::env::set_var(after_var, after) };
         fake

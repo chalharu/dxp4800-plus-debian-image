@@ -35,7 +35,6 @@ pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
     "zfs-snapshot-weekly.timer",
     "zfs-snapshot-monthly.timer",
     "monthly-report.timer",
-    "dxp4800-led.timer",
     "dxp4800-notify-deliver.timer",
     "dxp4800-site-converge-periodic.timer",
 ];

@@ -476,7 +476,6 @@ cert_monitor:
 
     #[test]
     fn certmon_clear_is_enqueued_after_recovery_and_marker_removed() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "dxp4800-certmon-clear-{}-{}",
             std::process::id(),
@@ -503,27 +502,23 @@ cert_monitor:
         .unwrap();
         std::fs::write(root.join("certs/cert.pem"), "dummy").unwrap();
         let calls = root.join("calls.log");
-        let enqueue = root.join("notify-enqueue");
-        std::fs::write(
-            &enqueue,
-            format!(
-                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
-                calls.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&enqueue, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // NAS-49: both fakes go through the shared dispatcher (see
+        // crate::test_stub) so no test ever execs a freshly-written
+        // file. Bodies byte-identical; only the delivery changes.
+        let enqueue = crate::test_stub::exec_stub(
+            &root,
+            "notify-enqueue",
+            &format!("printf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n", calls.display()),
+        );
         let mode_file = root.join("openssl-ok");
-        let openssl = root.join("openssl-stub");
-        std::fs::write(
-            &openssl,
-            format!(
+        let openssl = crate::test_stub::exec_stub(
+            &root,
+            "openssl-stub",
+            &format!(
                 "#!/usr/bin/env bash\n[[ -f \"{}\" ]] && exit 0\nexit 1\n",
                 mode_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&openssl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let store = ContractStore::local(&root);
         let data = serde_json::json!({
             "apps": [{

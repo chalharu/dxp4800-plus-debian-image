@@ -2674,17 +2674,15 @@ mod tests {
             std::env::temp_dir().join(format!("dxp4800-fakepod-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let script = root.join("podman");
-        std::fs::write(
-            &script,
-            format!(
+        // NAS-49: shared dispatcher delivery (see crate::test_stub) so no
+        // test ever execs a freshly-written file. Body byte-identical.
+        crate::test_stub::exec_stub(
+            &root,
+            "podman",
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = ps ]; then\nprintf '%s' \"{ps_out}\"\nexit 0\nfi\nif [ \"$1\" = inspect ]; then\nprintf '%s' \"{inspect_out}\"\nexit {inspect_code}\nfi\nexit 0\n",
             ),
         )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script
     }
 
     #[test]
