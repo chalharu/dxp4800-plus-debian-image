@@ -929,7 +929,8 @@ jobs:
           # tee, not a sudo redirect: sudo does not apply to `>` (SC2024),
           # and pipefail preserves the tampered build's nonzero status.
           # NAS-47: cancel-kill wrapper (see verify above).
-          if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version 0.0.0-p0 \
+          if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL \
+            ./tools/ci/run-with-cancel-kill.sh -- ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \
             --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip 2>&1 | tee neg.log; then
             rc=0
