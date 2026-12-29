@@ -112,6 +112,13 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
+# Production ceiling mirror (NAS-51): every ldap container runs with the
+# deployed ceiling (~1M inherited) so the entrypoint can set NOFILE to
+# exactly 16384. Without this the clamp would die loud on the runtime's
+# small default hard limit, and the smoke's raise-path proof (1024 up
+# to 16384) could never run.
+LDAP_NOFILE_ARGS=(--ulimit nofile=1048576:1048576)
+
 JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
 if [[ -n "${ONLY}" ]]; then
     # Comma-separated subset for the load-back tamper negatives (two tiny
@@ -211,6 +218,7 @@ smoke_ldap() {
     kstash_mkey "${work}/heimdal-state" "${realm}" || return 1
     out="$("${BUILDER}" run --rm \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        "${LDAP_NOFILE_ARGS[@]}" \
         --add-host "ldap.smoke.test:127.0.0.1" \
         -v "${work}/heimdal-state:/heimdal-state:ro" \
         -v "${work}/heimdal-state/m-key:/mkey:ro" \
@@ -291,6 +299,7 @@ smoke_heimdal_via_ldap() {
         -v "${work}/ldap.env:/run/secrets/ldap.env:ro" \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        "${LDAP_NOFILE_ARGS[@]}" \
         "${ldap_img}" >/dev/null \
         || { echo "error: ldap container failed to start" >&2; return 1; }
     for _ in $(seq 1 30); do
@@ -481,6 +490,7 @@ EOF
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         -e alt_fqdn=ldap.smoke.test \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        "${LDAP_NOFILE_ARGS[@]}" \
         "${ldap_img}" >/dev/null \
         || { echo "error: ldap container failed to start" >&2; return 1; }
     for _ in $(seq 1 30); do
