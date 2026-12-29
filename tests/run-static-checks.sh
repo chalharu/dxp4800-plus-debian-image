@@ -1263,6 +1263,50 @@ else
     else
         ok "autoreboot with grace exits 1 (PID1 reboots via FailureAction)"
     fi
+    # Operator cancellation persists for the boot (alpha.16.11 field
+    # fix, nas102): stopping the grace sleep plants the per-boot hold,
+    # and a later start in the same boot exits 0 fast instead of
+    # re-arming a fresh grace from under triage.
+    printf 'AUTO_REBOOT=1\nREBOOT_GRACE=60\n' > "${GATE_TDIR}/cancel-gate.conf"
+    "${SUDO_G[@]}" mkdir -p /run/dxp4800
+    "${SUDO_G[@]}" chown "$(id -u)" /run/dxp4800
+    rm -f /run/dxp4800/no-autoreboot
+    DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/cancel-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot > "${GATE_TDIR}/cancel.log" 2>&1 &
+    CANCEL_PID=$!
+    sleep 2
+    kill -TERM "${CANCEL_PID}" 2>/dev/null || true
+    if wait "${CANCEL_PID}"; then
+        ok "operator stop cancels the pending autoreboot (exit 0)"
+    else
+        bad "operator stop did not cancel the pending autoreboot"
+    fi
+    if [[ -f /run/dxp4800/no-autoreboot ]]; then
+        ok "operator stop plants the per-boot hold (no re-arm this boot)"
+    else
+        bad "operator stop did not plant the per-boot hold (re-arm possible)"
+    fi
+    if grep -q "cancelled" "${GATE_TDIR}/cancel.log" \
+        && grep -q "operator hold recorded" "${GATE_TDIR}/cancel.log"; then
+        ok "operator cancellation is loud (cancel + hold recorded)"
+    else
+        bad "operator cancellation is not loud"
+    fi
+    # A later gate failure in the same boot must NOT re-arm: the second
+    # start exits 0 immediately (bounded well under the 60s grace) with
+    # the hold named loudly.
+    CANCEL_START="${SECONDS}"
+    if CANCEL2_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/cancel-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 2>&1)"; then
+        if (( SECONDS - CANCEL_START < 55 )) && grep -q "explicit hold" <<< "${CANCEL2_OUT}"; then
+            ok "cancelled boot stays suppressed on a later gate failure (exit 0, no re-arm)"
+        else
+            bad "later start in a cancelled boot did not stay suppressed loudly"
+        fi
+    else
+        bad "later start in a cancelled boot re-armed (exit 1)"
+    fi
+    rm -f /run/dxp4800/no-autoreboot
     # Adoption hold (third-round item 1): a degraded converge whose datasets
     # are held for approval fails the gate WITHOUT scheduling a reboot, and
     # plants the per-boot flag the autoreboot unit's ConditionPathExists
@@ -2736,6 +2780,8 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'record_gate
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'IMPORT_BUDGET_SECS' "boot-complete centralizes the import wait budget (U-10 owns the value)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'FailureAction=reboot-force' "autoreboot lets PID1 reboot (logind-free by construction)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'systemctl stop dxp4800-autoreboot' "autoreboot documents the standard cancel path"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'operator hold recorded' "operator stop plants the per-boot hold (no re-arm this boot)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'explicit hold for this boot' "a held boot stays suppressed loudly on a later start"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'FailureAction=reboot-force' "autoreboot unit reboots via PID1"
 # alpha.11 ordering-cycle fix (hardware 2026-12-09): boot-complete must NOT
 # carry After=multi-user.target — with a site unit's

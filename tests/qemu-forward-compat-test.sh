@@ -532,6 +532,13 @@ done
 ssh_root "systemctl is-active dxp4800-autoreboot" >/dev/null 2>&1 \
     && { echo "FAIL: Phase A — pending autoreboot would not stop (triage failed)" >&2; exit 1; }
 echo "PASS: Phase A — operator triage stopped the pending autoreboot (boot ${BOOT1_ID})"
+# Alpha.16.11 field fix: the stop must stay suppressing for the rest of
+# this boot (a later gate failure must not re-arm the reboot from under
+# triage). The trap records the same per-boot hold the adoption design
+# uses; assert it before the Phase A/B asserts run.
+ssh_root "test -f /run/dxp4800/no-autoreboot" \
+    || { echo "FAIL: Phase A — operator stop did not plant the per-boot hold (re-arm possible)" >&2; exit 1; }
+echo "PASS: Phase A — operator hold persists for this boot (no re-arm)"
 # Fetch must have failed loudly at boot (no key in this cell).
 ssh_root "systemctl is-failed dxp4800-site-fetch.service" >/dev/null \
     || { echo "FAIL: Phase A — boot-time fetch did not fail (cell premise broken)" >&2; exit 1; }

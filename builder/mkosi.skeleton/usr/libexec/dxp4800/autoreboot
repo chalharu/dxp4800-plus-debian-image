@@ -17,7 +17,13 @@
 # the hostid is shared.
 #
 # Cancellation (standard mechanism): `systemctl stop dxp4800-autoreboot`
-# during the grace — the TERM trap exits 0 and no reboot happens.
+# during the grace — the TERM trap records a per-boot hold in
+# /run/dxp4800/no-autoreboot, exits 0, and no reboot happens. The hold
+# persists for the rest of this boot: any later gate failure in the same
+# boot skips the reboot (loud log), so triage is never re-armed from
+# under the operator. To suppress BEFORE the unit ever starts (stopping
+# an inactive unit is a no-op), create the same flag directly:
+# `mkdir -p /run/dxp4800 && touch /run/dxp4800/no-autoreboot`.
 #
 # Test hooks (same DXP4800_* family as boot-complete, never set on
 # hardware; ALLOW_ENV-gated like the rest — review 7, item-5):
@@ -35,7 +41,29 @@ log() {
     echo "dxp4800-autoreboot: $*" > /dev/console 2>/dev/null || true
 }
 
-trap 'log "cancelled (systemctl stop during the grace); no reboot"; exit 0' TERM
+# Per-boot operator-hold flag (alpha.16.11 field fix, nas102): an explicit
+# `systemctl stop dxp4800-autoreboot` during the grace must suppress the
+# reboot for the REST of this boot, not just kill the current sleep. A gate
+# failure that fires again later in the same boot (a re-run gate, a second
+# OnFailure trigger) would otherwise re-arm a fresh 60s grace and reboot a
+# machine the operator is triaging. Planting the flag here makes the
+# cancellation sticky until reboot (it lives on /run, i.e. tmpfs): the
+# startup check below and the unit's ConditionPathExists honor the same
+# file the adoption hold uses, so both holds share one design.
+NO_AUTOREBOOT_FLAG="/run/dxp4800/no-autoreboot"
+
+hold_this_boot() {
+    # Best-effort: /run/dxp4800 exists on a booted system (the unit would
+    # not be running otherwise); a failure to plant it is loud, never
+    # silent.
+    if mkdir -p /run/dxp4800 2>/dev/null && touch "${NO_AUTOREBOOT_FLAG}" 2>/dev/null; then
+        log "operator hold recorded in ${NO_AUTOREBOOT_FLAG}: no autoreboot for the rest of this boot"
+    else
+        log "WARNING: cannot record the operator hold in ${NO_AUTOREBOOT_FLAG}; a later gate failure may re-arm the reboot"
+    fi
+}
+
+trap 'log "cancelled (systemctl stop during the grace); no reboot"; hold_this_boot; exit 0' TERM
 
 boot_counted_active() {
     [[ -e "${BOOT_COUNT_EFIVAR}" ]]
@@ -71,6 +99,13 @@ if ! boot_counted_active; then
 fi
 if [[ "${AUTO_REBOOT}" != "1" ]]; then
     log "counted boot with AUTO_REBOOT=0: staying up by configuration, no reboot"
+    exit 0
+fi
+if [[ -f "${NO_AUTOREBOOT_FLAG}" ]]; then
+    # Belt-and-braces alongside the unit's ConditionPathExists: an
+    # operator cancellation earlier this boot, or an adoption hold, stays
+    # suppressing even if this script is started directly.
+    log "hold ${NO_AUTOREBOOT_FLAG} is present: staying up by explicit hold for this boot, no reboot"
     exit 0
 fi
 
