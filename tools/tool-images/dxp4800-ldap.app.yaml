@@ -114,8 +114,8 @@ params:
     description: "failover ldaps name (SAN + ldaps bind alias; e.g. ldap.example.test)"
   - name: backup_time
     type: string
-    pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$"
-    description: "Daily slapcat at HH:MM (container-local). Private value, no default; unset disables scheduled backup."
+    pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]([+-]([01][0-9]|2[0-3]):[0-5][0-9])?$"
+    description: "Slapcat time: HH:MM (container-local) or HH:MM+HH:MM (e.g. 02:00+09:00). Unset disables backup."
   - name: tls_source
     type: string
     default: site-ca

@@ -70,6 +70,12 @@ pub fn contract_optins(data: &Value) -> Vec<ParamOptIn> {
         return out;
     };
     for app in apps {
+        // NAS-93: disabled apps are excluded from convergence entirely
+        // (no contract read): their opt-ins are never active, so no
+        // receipt key is emitted for them either.
+        if app.get("enabled") != Some(&Value::Bool(true)) {
+            continue;
+        }
         let Some(name) = app.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -93,8 +99,11 @@ pub fn contract_optins(data: &Value) -> Vec<ParamOptIn> {
             };
             let when = d.get("when").and_then(Value::as_str).unwrap_or("");
             let value = merged.get(param).map(py_scalar_str).unwrap_or_default();
-            let enabled = app.get("enabled") == Some(&Value::Bool(true));
-            let active = enabled && value == when;
+            // NAS-93: only enabled apps reach this loop; enabled is
+            // therefore always true here (kept on the struct for the
+            // notify gate in converge).
+            let enabled = true;
+            let active = value == when;
             let fmt = |k: &str, fallback: &str| -> String {
                 let raw = d.get(k).and_then(Value::as_str).unwrap_or(fallback);
                 raw.replace("{value}", &value)

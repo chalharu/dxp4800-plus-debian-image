@@ -303,9 +303,19 @@ fn validate_apps_with_store(
         // Resolve the image contract (production: digest-pinned image;
         // repo checkout/tests: tools/tool-images). Unknown apps are now
         // defined solely by the contract inside the image.
+        // NAS-93: a disabled app is excluded from convergence entirely
+        // (no contract read, no image fetch, no generation), so the
+        // converge (collect) path skips even the resolution — a disabled
+        // app with a locally missing image must never produce a
+        // repeating "image not known" error. Strict validation keeps
+        // resolving (its job is judging the declaration text itself,
+        // not converging it).
         let mut app_contract: Option<Value> = None;
+        let converge_excluded =
+            collect_app_errors && map.get("enabled") != Some(&Value::Bool(true));
         if let Some(n) = name
             && app_name_re().is_match(n)
+            && !converge_excluded
         {
             let img = image.unwrap_or("");
             let placeholder = is_zero_digest(img);

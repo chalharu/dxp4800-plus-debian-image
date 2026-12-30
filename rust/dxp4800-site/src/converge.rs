@@ -1858,16 +1858,23 @@ fn converge(
                 .collect()
         })
         .unwrap_or_default();
-    let long_running: std::collections::HashSet<String> = data
+    // NAS-93: model classification reads the image contract, so it
+    // runs for enabled apps only. Live units of disabled/removed apps
+    // still need stopping: their unit names (apps_prev) join the set
+    // directly (a dxp4800-app-*.service unit is stoppable without any
+    // contract read).
+    let mut long_running: std::collections::HashSet<String> = data
         .get("apps")
         .and_then(Value::as_array)
         .map(|l| {
             l.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
                 .filter(|a| crate::generate::app_is_service(a))
                 .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
+    long_running.extend(apps_prev.iter().cloned());
     let stopped: Vec<String> = apps_prev
         .iter()
         .filter(|n| !want_enabled.contains(n) && long_running.contains(n.as_str()))
@@ -1915,6 +1922,34 @@ fn converge(
     let mut files = report.files;
     let mut app_errors = initial_app_errors;
     app_errors.extend(report.app_errors);
+    // NAS-93: record the configured delivery channels in every receipt
+    // so "no channels" never hides behind a successful convergence. An
+    // absent channels.json (no channel plugin enabled) is an explicit
+    // empty list plus a note; the deliver pass logs the retained queue
+    // depth loud each run and `notify-core metrics` shows the spool.
+    if !forward_base_only {
+        let mut notify_channels: Vec<String> = files
+            .get("notify/channels.json")
+            .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.as_object().map(|m| m.keys().cloned().collect()))
+            .unwrap_or_default();
+        notify_channels.sort();
+        if notify_channels.is_empty() {
+            note(
+                receipt,
+                "notify: no delivery channels configured (queue retained; delivery deferred until a channel plugin app is enabled)",
+            );
+        }
+        receipt.insert(
+            "notify_channels".to_string(),
+            Value::Array(
+                notify_channels
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
     let base_rejected_msg = base_rejected.then(|| {
         format!(
             "base {want_release}: gate fallback / counted rollback — declaration generation quarantined (no silent success)"
@@ -2218,11 +2253,15 @@ fn converge_apply(
         .to_string();
     let want_link = format!("/usr/share/zoneinfo/{want_tz}");
     let want_target = want_link.clone();
+    // NAS-93: model classification reads the image contract, so it
+    // runs for enabled apps only (this set is consulted for enabled
+    // apps here; stop detection already ran on the fuller set above).
     let long_running: std::collections::HashSet<String> = data
         .get("apps")
         .and_then(Value::as_array)
         .map(|l| {
             l.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
                 .filter(|a| crate::generate::app_is_service(a))
                 .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
                 .collect()
