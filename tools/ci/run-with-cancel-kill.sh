@@ -29,14 +29,20 @@
 #   CANCEL_POLL=1 forces polling on, =0/off forces it off;
 #   CANCEL_POLL_INTERVAL=N seconds between polls (default 60);
 #   CANCEL_POLL_CONSECUTIVE=N consecutive positive reads before killing
-#     (default 2; a single or flapping read never kills);
+#     (default 1: a single positive read kills; raise to tolerate flapping
+#     probes at the cost of slower reaction);
 #   CANCEL_RUNS_JSON=/path/to/file overrides the API probe for tests: it
 #     must contain a workflow-runs list payload ({"workflow_runs": [...]}),
 #     or be an executable printing one (lets tests flap the answer).
-# A poll kills only on two consecutive reads showing either our own run
-# cancelled or a newer non-completed run of the same workflow file on the
-# same branch. API errors, other shapes, or missing inputs never kill.
-# The kill reuses the SIGTERM trap path, so the exit code stays 143.
+# NAS-47: a poll kills on a single positive read by default (a superseded
+# run stops ~1 poll interval after the newer run appears, not ~2), and the
+# wrapper additionally probes once BEFORE starting the child: a job whose
+# run is already superseded exits 143 immediately instead of beginning new
+# work. Both paths kill only on the exact verdicts "superseded" or
+# "cancelled" for our own run, or a newer non-completed run of the same
+# workflow file on the same branch. API errors, other shapes, or missing
+# inputs never kill. The kill reuses the SIGTERM trap path, so the exit
+# code stays 143.
 set -euo pipefail
 
 GRACE="${CANCEL_KILL_GRACE:-10}"
@@ -68,7 +74,7 @@ CANCEL_RUN_ID="${GITHUB_RUN_ID:-}"
 CANCEL_BRANCH="${GITHUB_HEAD_REF:-}"
 CANCEL_PATH="${CANCEL_WORKFLOW_PATH:-}"
 POLL_INTERVAL="${CANCEL_POLL_INTERVAL:-60}"
-POLL_CONSECUTIVE="${CANCEL_POLL_CONSECUTIVE:-2}"
+POLL_CONSECUTIVE="${CANCEL_POLL_CONSECUTIVE:-1}"
 [[ "${POLL_INTERVAL}" =~ ^[1-9][0-9]*$ ]] || {
     echo "error: CANCEL_POLL_INTERVAL must be a positive integer, got '${POLL_INTERVAL}'" >&2
     exit 2
@@ -162,14 +168,20 @@ trap 'on_signal TERM' TERM
 
 # cancel_observed: true iff this run is stale — either it reads cancelled
 # itself, or a newer non-completed run of the same workflow file exists on
-# the same head branch in the same head repository (which is exactly what
-# supersedes this run). The head-repository check keeps a fork pushing the
-# same branch name from ever cancelling this run (and vice versa): fork
-# runs carry their fork as head repository, so they never match a base-repo
-# run. Only the exact verdicts "superseded" or "cancelled" return true;
-# any probe failure (no network, bad token, empty or unparseable reply,
-# our own run missing from the list, an unexpected verdict string) reads
-# as not-cancelled: the poller only ever kills on positive evidence.
+# the same head branch with the same head repository as GITHUB_REPOSITORY
+# (the repository owning this run), which is exactly what supersedes this
+# run. NAS-81: the head-repository comparison is deliberately against the
+# run-owning repository, NOT against this run's own head repository (which
+# would need an extra API read per poll). Consequence: a fork PR built in
+# the BASE repository never matches the fork's newer same-branch runs, so
+# fork-PR self-cancel stays disabled there — the fork's own repository
+# runs still self-cancel (their GITHUB_REPOSITORY is the fork, and the
+# fork's newer runs match). Same-named branches across unrelated forks
+# can never cancel each other. Only the exact verdicts "superseded" or
+# "cancelled" return true; any probe failure (no network, bad token,
+# empty or unparseable reply, our own run missing from the list, an
+# unexpected verdict string) reads as not-cancelled: the wrapper only ever
+# kills on positive evidence.
 cancel_observed() {
     local payload="" verdict=""
     if [[ -n "${CANCEL_RUNS_JSON:-}" ]]; then
@@ -230,6 +242,19 @@ cancel_poller() {
         fi
     done
 }
+
+# NAS-47: probe once BEFORE starting the child. A job whose run is already
+# superseded (or cancelled) at step start exits 143 immediately instead of
+# beginning new work — this is what keeps a stale run's LATER jobs from
+# starting after a newer run appears. cancel_observed is fail-safe: a
+# probe failure (or polling disabled) reads as current, so a healthy run
+# always starts its child.
+if [[ "${POLL_ENABLED}" == "1" ]]; then
+    if cancel_observed; then
+        echo "run-with-cancel-kill: run is already superseded/cancelled; refusing to start child" >&2
+        exit 143
+    fi
+fi
 
 setsid "$@" &
 CHILD=$!

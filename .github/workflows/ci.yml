@@ -183,6 +183,11 @@ jobs:
           sh ./elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "${GITHUB_PATH}"
       - name: Lean proofs
+        # NAS-47: cancel-kill wrapper around the proof loop (the per-file
+        # `lean` invocations are the long pole here). Step env GH_TOKEN
+        # feeds the wrapper's superseded poller.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
@@ -195,10 +200,9 @@ jobs:
           echo "${LEAN_VERSION}"
           [[ "${LEAN_VERSION}" == *"${WANT_LEAN}"* ]] \
             || { echo "error: lean --version does not match pinned ${TOOLCHAIN}" >&2; exit 1; }
-          for f in proofs/alpha16/*.lean; do
-            echo "== lean ${f}"
-            lean "${f}"
-          done
+          # shellcheck disable=SC2016  # ${f} expands in the inner bash -c, not here.
+          ./tools/ci/run-with-cancel-kill.sh -- bash -euo pipefail -c \
+            'for f in proofs/alpha16/*.lean; do echo "== lean ${f}"; lean "${f}"; done'
       - name: Install linters
         run: |
           sudo apt-get update
@@ -267,7 +271,9 @@ jobs:
           # declarations and requires trivy present: a missing scanner
           # must fail CI, never silently skip the declaration scan.
           DXP4800_REQUIRE_TRIVY: "1"
-        run: ./tests/run-static-checks.sh
+          # NAS-47: feeds the cancel-kill wrapper's superseded poller.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./tools/ci/run-with-cancel-kill.sh -- ./tests/run-static-checks.sh
   # Build once, test in parallel: the build job produces the release
   # artifacts (raw + tarball + SBOM + manifests) and runs every check that
   # needs no guest (tarball content, manifest, hermetic updater proofs).
@@ -412,9 +418,13 @@ jobs:
         # versions (=X.Y.Z, verified on crates.io) + committed Cargo.lock
         # make every build resolve identically; --locked fails loud on
         # lock drift instead of silently resolving newer.
+        # NAS-47: cancel-kill wrapper around the long cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cargo --version
-          cargo build --release --locked --manifest-path rust/Cargo.toml
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --release --locked --manifest-path rust/Cargo.toml
           echo "${GITHUB_WORKSPACE}/rust/target/release" >> "${GITHUB_PATH}"
           # Assert the exact set the image/build stages need, fail loud
           # on any missing one (a silent gap only surfaces inside mkosi).
@@ -426,12 +436,17 @@ jobs:
             echo "built: ${bin}"
           done
       - name: Build disk + tar artifacts
+        # NAS-47: cancel-kill wrapper around the mkosi build pole. The
+        # wrapper runs under sudo so it can signal the whole build tree;
+        # sudo -E (the same shape as the QEMU harness steps below) carries
+        # the step env GH_TOKEN plus GITHUB_*/CANCEL_* through to it.
         env:
           MKOSI_CACHE_DIR: ${{ github.workspace }}/mkosi-cache
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          sudo --preserve-env=HOME,MKOSI_DEBUG,MKOSI_CACHE_DIR \
+          sudo -E \
             env "MKOSI_BIN=${MKOSI_BIN}" \
-            ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
+            ./tools/ci/run-with-cancel-kill.sh -- ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
           ls -l out/
           # build.sh runs mkosi under sudo; hand the artifacts (and the
           # mkosi cache, which actions/cache saves as the runner user) back.
@@ -454,6 +469,10 @@ jobs:
         # records root ownership — a runner-owned tree breaks sshd
         # StrictModes on every path (/ must be root-owned) and strips
         # setuid bits. Artifacts return to the runner user afterwards.
+        # NAS-47: cancel-kill wrapper around the UKI-emission pole below
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           tars=(out/dxp4800-host_*.tar.gz)
@@ -461,7 +480,7 @@ jobs:
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
           command -v ukify >/dev/null || sudo apt-get install -y systemd-ukify
           command -v objcopy >/dev/null || sudo apt-get install -y binutils
-          ./updater/update.sh --image "${TARBALL}" --emit-slot-ukis /tmp/slot-ukis
+          ./tools/ci/run-with-cancel-kill.sh -- ./updater/update.sh --image "${TARBALL}" --emit-slot-ukis /tmp/slot-ukis
           ls -l /tmp/slot-ukis/
           [[ -s /tmp/slot-ukis/dxp4800-slot-a.efi && -s /tmp/slot-ukis/dxp4800-slot-b.efi ]] \
             || { echo "error: slot UKI emission failed" >&2; exit 1; }
@@ -523,6 +542,10 @@ jobs:
           dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
             --expect zfs-zed --expect locales --expect openssl updater/update.sh
       - name: Generate SPDX SBOM
+        # NAS-47: cancel-kill wrapper around the manifest scan pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           MANIFEST="out/manifest-disk.json"
           if [[ ! -f "${MANIFEST}" ]]; then
@@ -534,7 +557,7 @@ jobs:
           test -f "${MANIFEST}"
           VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
           CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
-          dxp4800-sbom-generate --manifest "${MANIFEST}" \
+          ./tools/ci/run-with-cancel-kill.sh -- dxp4800-sbom-generate --manifest "${MANIFEST}" \
             --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
             --output "out/sbom-${VERSION}.spdx.json"
           sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
@@ -996,6 +1019,11 @@ jobs:
         # with a generation-ordered name. Runs on a loop-mounted btrfs file
         # plus a scratch ESP directory; the original artifacts stay untouched
         # (re-verified by SHA256SUMS at publish time).
+        # NAS-47: cancel-kill wrapper around the update.sh pole below; the
+        # wrapper runs under sudo -E (same shape as the QEMU harness steps)
+        # so GH_TOKEN reaches its superseded poller.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # Host objcopy stays for TEST-side inspection only (.osrel
@@ -1035,7 +1063,7 @@ jobs:
             > /tmp/site-network/10-test-site.network
           printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="/tmp/site-network"\n' \
             > /tmp/site-update.conf
-          sudo ./updater/update.sh --slot a --image "${TARBALL}" \
+          sudo -E ./tools/ci/run-with-cancel-kill.sh -- ./updater/update.sh --slot a --image "${TARBALL}" \
             --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" \
             --config /tmp/site-update.conf --yes
           SLOT_UKIS=( "${ESPDIR}"/EFI/Linux/dxp4800-g*-slot-a+*.efi )
@@ -1096,6 +1124,11 @@ jobs:
         # is hermetic (the runner's real /etc/hostid never matters).
         # Firstboot generation and live guest reads are proven by the QEMU
         # A/B test below; this step is the deploy-time third of the chain.
+        # NAS-47: cancel-kill wrapper around each update.sh pole below; the
+        # wrapper runs under sudo -E (same shape as the QEMU harness steps)
+        # so GH_TOKEN reaches its superseded poller.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
@@ -1135,14 +1168,14 @@ jobs:
           # form); assertions compare bytes with cmp, never text.
           python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('b2c3d4e5'))" > /tmp/seed-src
           echo "seed: missing @persist/hostid is planted from the running slot"
-          sudo DXP4800_HOSTID_SRC=/tmp/seed-src ./updater/update.sh \
+          sudo -E DXP4800_HOSTID_SRC=/tmp/seed-src ./tools/ci/run-with-cancel-kill.sh -- ./updater/update.sh \
             --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
             --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
           sudo cmp -s /tmp/seedchk/@persist/hostid /tmp/seed-src \
             || { echo "error: seed did not plant the running hostid bytes" >&2; exit 1; }
           echo "seed: armed different source must not overwrite"
           python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('deadbeef'))" > /tmp/seed-src2
-          sudo DXP4800_HOSTID_SRC=/tmp/seed-src2 ./updater/update.sh \
+          sudo -E DXP4800_HOSTID_SRC=/tmp/seed-src2 ./tools/ci/run-with-cancel-kill.sh -- ./updater/update.sh \
             --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
             --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
           sudo cmp -s /tmp/seedchk/@persist/hostid /tmp/seed-src \
@@ -1150,7 +1183,7 @@ jobs:
           echo "seed: unusable source plants nothing"
           sudo rm /tmp/seedchk/@persist/hostid
           printf 'xx' > /tmp/seed-src3
-          sudo DXP4800_HOSTID_SRC=/tmp/seed-src3 ./updater/update.sh \
+          sudo -E DXP4800_HOSTID_SRC=/tmp/seed-src3 ./tools/ci/run-with-cancel-kill.sh -- ./updater/update.sh \
             --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
             --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
           [[ ! -e /tmp/seedchk/@persist/hostid ]] \
@@ -2027,8 +2060,12 @@ jobs:
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
         # Rust binary now, so the job builds it before booting QEMU.
+        # NAS-47: cancel-kill wrapper around the cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps loop acceptance test
         # Alpha.14 acceptance: the REAL converge/generate/early-boot code
@@ -2136,8 +2173,12 @@ jobs:
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
         # Rust binary now, so the job builds it before booting QEMU.
+        # NAS-47: cancel-kill wrapper around the cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps recovery scenario 9a (gate fail + repair) test
         env:
@@ -2257,8 +2298,12 @@ jobs:
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
         # Rust binary now, so the job builds it before booting QEMU.
+        # NAS-47: cancel-kill wrapper around the cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps recovery scenario 9b (counted fallback) test
         env:
@@ -2361,8 +2406,12 @@ jobs:
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
         # Rust binary now, so the job builds it before booting QEMU.
+        # NAS-47: cancel-kill wrapper around the cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps 9c unattended fallback test
         env:
@@ -2465,8 +2514,12 @@ jobs:
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
         # Rust binary now, so the job builds it before booting QEMU.
+        # NAS-47: cancel-kill wrapper around the cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU forward-compat transition cell test
         env:

@@ -400,6 +400,45 @@ ldap_wait() {
     (( ok == 1 )) || die "directory did not answer reader bind on ${LDAP_URI} (CA verified? LDAP up? reader password rotated?): ${_probe_out:-no output}"
 }
 
+# NAS-83: true iff the people search backing the share ledger returns
+# at least one entry. Same base/scope as the fetch_ldap_ledger people
+# search below (which requires '^dn: ' lines or dies), but no ledger
+# write and quiet on failure: this is a readiness probe for the
+# startup wait, not the sync itself.
+ldap_people_ready() {
+    require_site
+    load_secrets
+    load_mapping
+    local out
+    out="$(ldap_search -b "${PEOPLE}" -s one uid 2>/dev/null)" || return 1
+    grep -q '^dn: ' <<<"${out}"
+}
+
+# NAS-83: bounded wait until the people search returns entries (not
+# just LDAP reachability). run_member used to fail its startup sync
+# when the directory answered the base-DN probe but the people search
+# still came back empty/unreachable — LDAP still starting, or seeded
+# a moment after the probe — killing the member (and the smoke) with
+# "LDAP people search returned no entries". Wait bounded and loud
+# instead; an unreachable/empty directory at the deadline still fails
+# loud, never serving empty shares (fail-closed unchanged).
+# Bound: the orchestrator waits up to 30s for the CA plus 30s for the
+# ou=people seed before starting samba, so 90s covers the worst-case
+# CI seed window plus flap margin. Override with
+# LDAP_PEOPLE_WAIT_ATTEMPTS=N (attempts, 1s apart).
+ldap_wait_for_people() {
+    local attempt=0
+    local max="${LDAP_PEOPLE_WAIT_ATTEMPTS:-90}"
+    while (( attempt < max )); do
+        if ldap_people_ready 2>/dev/null; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    die "LDAP people search returned no entries after ${max}s (refusing to serve empty shares)"
+}
+
 # Fetch the LDAP ledger into the LDAP_* maps. Fails loud on collision,
 # invalid/unsafe names/ids, missing tm_user/public_group, unreachable
 # directory, or empty people (never serve empty shares). krb-missing
@@ -1432,6 +1471,12 @@ run_member() {
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
+    # NAS-83: wait (bounded) for the people search to return entries
+    # BEFORE the first sync. The base-DN probe in ldap_wait can succeed
+    # while slapd is still starting (or before the seed lands), and the
+    # single sync attempt below used to die on that transient with
+    # "LDAP people search returned no entries".
+    ldap_wait_for_people
     # The fence monitor starts only below, so verify the cluster lock is
     # responsive before the first write (never sync blind against a dead
     # cluster at boot).
@@ -1558,6 +1603,21 @@ smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
         sleep 0.2
     done
     die "smoke: LDAP operator ${op} timed out (no response from host proxy)"
+}
+
+# NAS-83: children fork asynchronously after `&`: the first pgrep can
+# run before the child exists and report empty. Retry briefly
+# (bounded, same 0.2s step as the neighboring waits) so a slow fork
+# cannot flake the topology proof; a truly missing child still fails
+# loud at the deadline. Echoes the child pid.
+wait_for_pgid_child() { # $1 = parent pid (own pgid)
+    local parent="$1" child="" _i
+    for _i in $(seq 1 25); do
+        child="$(pgrep -P "${parent}" 2>/dev/null | head -n 1 || true)"
+        [[ -n "${child}" ]] && { printf '%s\n' "${child}"; return 0; }
+        sleep 0.2
+    done
+    return 1
 }
 
 # CTDB blue/green script contract fixture (runs inside the throwaway smoke
@@ -1785,7 +1845,7 @@ PGREP_EOF
     _fence2_pgid=$!
     set +m
     printf '%s\n' "${_fence2_pgid}" >"${tmp}/ctdb-fence2/sync-loop.pid"
-    _fence2_child="$(pgrep -P "${_fence2_pgid}" 2>/dev/null | head -n 1 || true)"
+    _fence2_child="$(wait_for_pgid_child "${_fence2_pgid}" || true)"
     [[ -n "${_fence2_child}" ]] \
         || die "smoke: sync loop test topology produced no writer child"
     # /proc/PID/stat field 5 is the process group: the writer child must
@@ -2520,12 +2580,21 @@ smoke() {
     ( run_member ) >"${tmp}/smbd.log" 2>&1 &
     local smbd_pid=$!
     local ok=0
-    for _ in $(seq 1 60); do
+    # NAS-83: the bind wait must cover run_member's bounded LDAP waits
+    # (30s base-DN + 90s people search) plus smbd settle, or slow LDAP
+    # fails the smoke while run_member would still have succeeded. 180s
+    # with margin; a dead LDAP still fails loud (log shows which wait
+    # timed out), never silently.
+    for _ in $(seq 1 180); do
         if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
         kill -0 "${smbd_pid}" 2>/dev/null || break
         sleep 1
     done
-    (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
+    # Reap the background member on bind failure: with the bounded LDAP
+    # waits it may still be waiting (old code died fast on its own), and
+    # a lingering waiter would hold the smoke's tmp/state after a loud
+    # failure. The kill is best-effort; the EXIT trap still cleans tmp.
+    (( ok == 1 )) || { kill "${smbd_pid}" 2>/dev/null || true; cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
     # With clustering = yes Samba's persistent databases live in the
     # CTDB persistent directory (inside the state volume); accept either
     # the clustered location or the legacy private dir, but it must be a
@@ -3219,6 +3288,11 @@ assert_keytab_ro() { # $1 = keytab path
     fi
 }
 
+# Only dispatch when executed, not when sourced: the NAS-83 wait unit
+# tests source this file (stubbing ldap_search/die/sleep) to exercise
+# ldap_people_ready/ldap_wait_for_people/wait_for_pgid_child without
+# starting a member.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 case "${1:-}" in
     --version|-V) samba_version ;;
     --smoke) smoke ;;
@@ -3226,3 +3300,4 @@ case "${1:-}" in
     "") run_member ;;
     *) die "unknown argument: $1 (try --help)" ;;
 esac
+fi

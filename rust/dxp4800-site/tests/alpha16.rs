@@ -14,6 +14,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 static DATASET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// NAS-91: the committed dispatcher every integration-test stub executes
+/// through (same shape as converge.rs `write_stub` and the lib unit
+/// tests' `crate::test_stub`). Never exec a freshly-written file
+/// (ETXTBSY flake): per-test behavior lives in the sibling `<name>.body`
+/// DATA file, which is written but never executed; `<name>` itself is a
+/// symlink to the dispatcher. Bodies stay byte-identical; only the
+/// delivery changes.
+fn write_exec_stub(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let mut body_path = path.as_os_str().to_owned();
+    body_path.push(".body");
+    std::fs::write(std::path::Path::new(&body_path), body).unwrap();
+    let _ = std::fs::remove_file(&path);
+    std::os::unix::fs::symlink(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dxp4800-stub-dispatch.sh"),
+        &path,
+    )
+    .unwrap();
+    path
+}
+
 #[test]
 fn single_writer_never_switches_dnat_before_direct_probe_and_rolls_back() {
     let ok = single_writer_steps(true);
@@ -968,7 +990,6 @@ fn destructive_adoption_requires_double_key_and_disappeared_dataset_destroys() {
 fn datasets_apply_consumes_approval_only_after_destroy_and_clears_stale_held() {
     let _env_guard = DATASET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use dxp4800_site::converge::Paths;
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!(
         "dxp4800-datasets-apply-{}-{}",
         std::process::id(),
@@ -984,10 +1005,11 @@ fn datasets_apply_consumes_approval_only_after_destroy_and_clears_stale_held() {
     std::fs::create_dir_all(&state).unwrap();
     let log = root.join("zfs.log");
     let fail_marker = root.join("fail-destroy");
-    let zfs = root.join("zfs-stub");
-    std::fs::write(
-        &zfs,
-        format!(
+    // NAS-91: dispatcher delivery (see write_exec_stub); bodies verbatim.
+    let zfs = write_exec_stub(
+        &root,
+        "zfs-stub",
+        &format!(
             r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{log}"
 if [[ "$1" == list ]]; then
@@ -1005,12 +1027,8 @@ exit 0
             log = log.display(),
             fail = fail_marker.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let zpool = root.join("zpool-stub");
-    std::fs::write(&zpool, "#!/usr/bin/env bash\necho ONLINE\n").unwrap();
-    std::fs::set_permissions(&zpool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
+    let zpool = write_exec_stub(&root, "zpool-stub", "#!/usr/bin/env bash\necho ONLINE\n");
     let paths = Paths {
         user_persist: user.clone(),
         system_persist: root.join("system"),
@@ -1222,7 +1240,6 @@ fn deadman_url_validation_rejects_shell_hostile_and_graphql_like_urls() {
 fn datasets_destroy_handles_parent_child_and_snapshots_and_keeps_approval_on_spawn_failure() {
     let _env_guard = DATASET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use dxp4800_site::converge::Paths;
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!(
         "dxp4800-datasets-tree-{}-{}",
         std::process::id(),
@@ -1237,11 +1254,12 @@ fn datasets_destroy_handles_parent_child_and_snapshots_and_keeps_approval_on_spa
     std::fs::create_dir_all(&user).unwrap();
     std::fs::create_dir_all(&state).unwrap();
     let log = root.join("zfs.log");
-    let zfs = root.join("zfs-stub");
+    // NAS-91: dispatcher delivery (see write_exec_stub); bodies verbatim.
     let counter = root.join("keystatus-count");
-    std::fs::write(
-        &zfs,
-        format!(
+    let zfs = write_exec_stub(
+        &root,
+        "zfs-stub",
+        &format!(
             r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{log}"
 if [[ "$1" == list ]]; then
@@ -1268,12 +1286,8 @@ exit 0
             log = log.display(),
             count = counter.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let zpool = root.join("zpool-stub");
-    std::fs::write(&zpool, "#!/usr/bin/env bash\necho ONLINE\n").unwrap();
-    std::fs::set_permissions(&zpool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
+    let zpool = write_exec_stub(&root, "zpool-stub", "#!/usr/bin/env bash\necho ONLINE\n");
     let paths = Paths {
         user_persist: user.clone(),
         system_persist: root.join("system"),
@@ -1344,9 +1358,11 @@ exit 0
         "no destroy may run when preflight could not verify scope"
     );
     // Recreate stub; approved apply destroys child before parent non-recursively.
-    std::fs::write(
-        &zfs,
-        format!(
+    // NAS-91: dispatcher delivery (see write_exec_stub); body verbatim.
+    write_exec_stub(
+        &root,
+        "zfs-stub",
+        &format!(
             r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{log}"
 if [[ "$1" == list ]]; then
@@ -1368,9 +1384,7 @@ exit 0
 "#,
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     std::fs::write(&log, "").unwrap();
     let held2 = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-tree", &mut receipt)
         .expect("approved tree destroy applies");
@@ -1534,7 +1548,6 @@ fn template_and_secrets_generation_paths_reject_escape_and_symlink() {
 fn datasets_approved_destroy_never_removes_declared_child_or_snapshot() {
     let _env_guard = DATASET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use dxp4800_site::converge::Paths;
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!(
         "dxp4800-datasets-scope-{}-{}",
         std::process::id(),
@@ -1549,10 +1562,11 @@ fn datasets_approved_destroy_never_removes_declared_child_or_snapshot() {
     std::fs::create_dir_all(&user).unwrap();
     std::fs::create_dir_all(&state).unwrap();
     let log = root.join("zfs.log");
-    let zfs = root.join("zfs-stub");
-    std::fs::write(
-        &zfs,
-        format!(
+    // NAS-91: dispatcher delivery (see write_exec_stub); bodies verbatim.
+    let zfs = write_exec_stub(
+        &root,
+        "zfs-stub",
+        &format!(
             r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{log}"
 if [[ "$1" == list ]]; then
@@ -1578,12 +1592,8 @@ exit 0
 "#,
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let zpool = root.join("zpool-stub");
-    std::fs::write(&zpool, "#!/usr/bin/env bash\necho ONLINE\n").unwrap();
-    std::fs::set_permissions(&zpool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
+    let zpool = write_exec_stub(&root, "zpool-stub", "#!/usr/bin/env bash\necho ONLINE\n");
     let paths = Paths {
         user_persist: user.clone(),
         system_persist: root.join("system"),
@@ -1750,13 +1760,12 @@ fn ipv6_lan_never_hijacks_ipv4_probe_or_advertisement_selection() {
 
 #[test]
 fn entry_vip_claim_skips_without_bridge_and_fails_loud_on_claim_error() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("dxp-vipclaim-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let calls = dir.join("calls.log");
-    let stub = dir.join("ip");
+    // NAS-91: dispatcher delivery (see write_exec_stub); body verbatim.
     let body = format!(
         r#"#!/bin/bash
 echo "ip $*" >> "{calls}"
@@ -1777,9 +1786,9 @@ exit 0
         calls = calls.to_string_lossy(),
         state = state.to_string_lossy()
     );
-    std::fs::write(&stub, body).unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let stub = stub.to_string_lossy().into_owned();
+    let stub = write_exec_stub(&dir, "ip", &body)
+        .to_string_lossy()
+        .into_owned();
     let spec = || EntrySpec {
         app: "dir".into(),
         switch: "single-writer".into(),
