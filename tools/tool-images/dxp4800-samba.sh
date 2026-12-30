@@ -843,7 +843,13 @@ ldap_sync_serve() { # $1 = resubscribe trigger FIFO path; the serving loop, extr
         # errexit.
         _stream_rc=0
         run_subscribed_stream || _stream_rc=$?
+        # Every stream end is an event worth one line: a healthy
+        # subscription ends only on disconnect (resubscribe or DOWN
+        # follows), and a silent loop exit here would otherwise be
+        # indistinguishable from healthy silence.
+        log "LDAP subscription stream ended (rc=${_stream_rc})"
         if (( _stream_rc == 2 )); then
+            log "LDAP sync loop stopping (fenced)"
             break
         fi
         if ldap_probe_once; then
@@ -876,6 +882,9 @@ run_subscribed_stream() {
     # would ever reconcile. Unbuffered delivery only; never a timer.
     command -v stdbuf >/dev/null 2>&1 \
         || die "stdbuf is missing (LDAP subscription needs unbuffered delivery; refusing unwatched serving)"
+    # One line per attempt: reaching the pipeline at all distinguishes
+    # "loop never runs" from "stream connects but never delivers".
+    log "LDAP subscription stream starting (refreshAndPersist)"
     LDAPCONF="${LDAP_CONF}" stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" \
         -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no \
         -E sync=rp -b "${WANT_SUFFIX}" -s sub \
@@ -915,10 +924,16 @@ run_subscribed_stream() {
 # Startup preflight: prove a real refreshAndPersist subscription works
 # with the reader credentials (RFC 4533) — one bounded attempt, never a
 # retry loop. A sizelimit of 1 keeps it short: the server either accepts
-# the sync control (entries flow, or the connection stays open and the
-# timeout ends it) or rejects it immediately (critical extension
-# unavailable). Loud and fail-closed — without the control there is no
-# event path, and polling is not an acceptable substitute.
+# the sync control (entries flow) or rejects it immediately (critical
+# extension unavailable). DELIVERY IS REQUIRED, not just an open
+# connection: a server that accepts the control but never emits the
+# refresh (or a buffered client that never delivers it) would park the
+# serving stream in silent healthy-looking death — the timeout-killed
+# persist connection (rc 124) with zero bytes proves nothing and fails
+# loud. Startup already guaranteed a non-empty directory, so a working
+# subscription always has entry bytes to show. Loud and fail-closed —
+# without the control there is no event path, and polling is not an
+# acceptable substitute.
 ldap_sync_preflight() {
     command -v ldapsearch >/dev/null 2>&1 \
         || die "ldapsearch is missing (no subscription path without it; refusing unwatched serving)"
@@ -935,23 +950,22 @@ ldap_sync_preflight() {
     else
         _probe_rc=$?
     fi
-    # Entries (or SyncInfo) on the wire prove the control was accepted,
-    # whatever the exit code. A clean done (rc 0), a sizelimit-truncated
-    # done (rc 4 — expected with -z 1 on a non-empty directory), or a
-    # still-open persist connection ended by the timeout (rc 124) all
-    # prove the same. Anything else is loud and fail-closed.
+    # Entries (or SyncInfo) on the wire prove the control was accepted
+    # AND delivered, whatever the exit code: a clean done (rc 0), a
+    # sizelimit-truncated done (rc 4 — expected with -z 1 on the
+    # guaranteed-non-empty directory), or a still-open persist
+    # connection ended by the timeout (rc 124) that still flushed
+    # entries first. A bare rc with zero bytes proves nothing (a held
+    # connection that never delivers parks the serving stream silent)
+    # and fails loud below. Anything else is loud and fail-closed.
     if grep -qiE '^dn: |syncinfo' <<<"${_probe_out}"; then
-        log "directory supports persistent sync subscription (RFC 4533 refreshAndPersist)"
-        return 0
-    fi
-    if (( _probe_rc == 0 )) || (( _probe_rc == 4 )) || (( _probe_rc == 124 )); then
         log "directory supports persistent sync subscription (RFC 4533 refreshAndPersist)"
         return 0
     fi
     if grep -qiE 'critical extension|unavailable|unsupported.*control|unknown.*control' <<<"${_probe_out}"; then
         die "directory rejects the sync request control (RFC 4533 refreshAndPersist unavailable; refusing unwatched serving)"
     fi
-    die "subscription probe failed (rc=${_probe_rc}; refusing unwatched serving): ${_probe_out:0:500}"
+    die "subscription probe delivered no entries (rc=${_probe_rc}; a held sync connection without refresh bytes would park serving silent; refusing unwatched serving): ${_probe_out:0:500}"
 }
 
 sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)

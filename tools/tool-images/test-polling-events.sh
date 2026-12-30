@@ -317,6 +317,13 @@ case "${FAKE_LDAP_MODE:-burst}" in
         echo "ldapsearch: critical extension is unavailable" >&2
         exit 12
         ;;
+    preflight-hung)
+        # Held sync connection that never delivers the refresh: the
+        # probe timeout kills us (rc 124) with zero bytes on the wire.
+        # Accepting that as "supported" parks the serving stream in
+        # silent healthy-looking death, so it must fail loud.
+        sleep 30
+        ;;
 esac
 EOF
 chmod +x "${FAKEBIN}/ldapsearch"
@@ -395,7 +402,19 @@ export STUB_LDAP_PROBE_RC=1
 : >"${FAKE_LDAP_COUNT}"
 ( ldap_sync_serve "${REQFIFO}" >>"${TEST_TMP}/serve-c.log" 2>&1 ) &
 SERVE_C=$!
-if wait_for_lines "${TEST_TMP}/serve-c.log" 1 10 && grep -q 'serving last-good state' "${TEST_TMP}/serve-c.log"; then
+# Wait for the DOWN marker itself, not just any line: the stream now
+# logs lifecycle lines (starting/ended) before the park, so a first-line
+# check would race the DOWN marker that follows milliseconds later.
+_down_end=$((SECONDS + 10))
+_down_ok=0
+while (( SECONDS < _down_end )); do
+    if grep -q 'serving last-good state' "${TEST_TMP}/serve-c.log" 2>/dev/null; then
+        _down_ok=1
+        break
+    fi
+    sleep 0.2
+done
+if (( _down_ok == 1 )); then
     ok "LDAP: unreachable directory parks DOWN serving last-good state"
 else
     bad "LDAP: no DOWN park on unreachable directory"
@@ -435,6 +454,15 @@ if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-limit.log" 2>&1 ); then
     ok "LDAP: preflight accepts a sizelimit-truncated probe (rc 4 with entries)"
 else
     bad "LDAP: preflight rejected a sizelimit-truncated probe"
+fi
+# Regression (samba smoke 2026-12-30): a held sync connection with zero
+# refresh bytes (rc 124, no output) must NOT pass as "supported" — that
+# false positive parks the serving stream silent forever.
+export FAKE_LDAP_MODE=preflight-hung
+if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-hung.log" 2>&1 ); then
+    bad "LDAP: preflight accepted a held connection with no refresh bytes (silent-death false positive)"
+else
+    ok "LDAP: preflight fails loud on a held connection with no refresh bytes"
 fi
 
 # --- event script: counts unhealthy ticks, pokes at three ------------
