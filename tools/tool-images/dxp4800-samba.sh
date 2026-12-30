@@ -2009,14 +2009,21 @@ run_member() {
     set -m
     ldap_sync_serve "$(ldap_sync_reqfifo people)" people &
     local _sync_loop_pgid=$!
-    ldap_sync_serve "$(ldap_sync_reqfifo groups)" groups &
-    local _sync_loop_groups_pgid=$!
+    # DIAGNOSTIC CYCLE (samba smoke 2026-12-30): the groups stream is
+    # deliberately NOT started. RefreshOnly presents deliver instantly
+    # on both scopes while refreshAndPersist streams hang silent, and
+    # every hang so far involved >=2 concurrent rp searches (a leaked
+    # -z 1 probe plus the stream, or two live streams) while a lone rp
+    # search works — so this cycle runs exactly one rp search lifetime-
+    # total to falsify the concurrent-rp wedge theory. Groups coverage
+    # is knowingly degraded: the group-change smoke cells are expected
+    # to fail; the verdict is the initial burst marker only.
+    local _sync_loop_groups_pgid=""
     set +m
     # Track both sync loop process groups so the smoke can reap them
     # with the bad cell (an orphaned bad loop would otherwise keep
     # rewriting Unix state after its smbd is killed).
     echo "${_sync_loop_pgid}" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
-    echo "${_sync_loop_groups_pgid}" >"${CTDB_GEN_DIR}/sync-loop-groups.pid" 2>/dev/null || true
     # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
     # terminate smbd and exit non-zero loudly (container stops; both
     # generations observe the shared cluster and fence).
