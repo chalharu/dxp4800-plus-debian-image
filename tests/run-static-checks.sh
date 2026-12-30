@@ -3522,6 +3522,36 @@ if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 25:00 "${_NOW_BEFORE}"
 else
     ok "ldap refuses a non-HH:MM backup_time loud (NAS-88)"
 fi
+# NAS-92: ISO 8601 offset spelling (container-TZ-independent). The
+# container fleet runs UTC while the declaration means JST, so the drill
+# pins TZ=UTC and still expects the JST wall time.
+_NOW_JST_BEFORE="$(date -u -d '2025-12-31 16:00' +%s)"
+_WANT_JST_BEFORE="$(date -u -d '2025-12-31 17:00' +%s)"
+_GOT_JST_BEFORE="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:00' "${_NOW_JST_BEFORE}")"
+_NOW_JST_AFTER="$(date -u -d '2025-12-31 18:00' +%s)"
+_WANT_JST_AFTER="$(date -u -d '2026-01-01 17:00' +%s)"
+_GOT_JST_AFTER="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:00' "${_NOW_JST_AFTER}")"
+if [[ "${_GOT_JST_BEFORE}" == "${_WANT_JST_BEFORE}" && "${_GOT_JST_AFTER}" == "${_WANT_JST_AFTER}" ]]; then
+    ok "ldap next-backup math hits 02:00+09:00 under TZ=UTC before/after it (NAS-92)"
+else
+    bad "ldap offset backup math missed (before ${_GOT_JST_BEFORE}!=${_WANT_JST_BEFORE} or after ${_GOT_JST_AFTER}!=${_WANT_JST_AFTER})"
+fi
+_GOT_JST_TZ_INDEPENDENT="$(TZ=Pacific/Kiritimati ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:00' "${_NOW_JST_BEFORE}")"
+if [[ "${_GOT_JST_TZ_INDEPENDENT}" == "${_WANT_JST_BEFORE}" ]]; then
+    ok "ldap offset backup math is TZ-independent (NAS-92)"
+else
+    bad "ldap offset backup math moved with TZ (${_GOT_JST_TZ_INDEPENDENT}!=${_WANT_JST_BEFORE})"
+fi
+if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+25:00' "${_NOW_BEFORE}" >/dev/null 2>&1; then
+    bad "ldap accepted backup_time 02:00+25:00 (must refuse loud)"
+else
+    ok "ldap refuses an out-of-range UTC offset loud (NAS-92)"
+fi
+if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:60' "${_NOW_BEFORE}" >/dev/null 2>&1; then
+    bad "ldap accepted backup_time 02:00+09:60 (must refuse loud)"
+else
+    ok "ldap refuses an out-of-range offset minute loud (NAS-92)"
+fi
 if ./tools/tool-images/dxp4800-ldap.sh --test-supervise-fast >/tmp/nas88-drill.log 2>&1; then
     ok "ldap supervisor fails loud at once on child death (NAS-88 wait-event drill)"
 else
