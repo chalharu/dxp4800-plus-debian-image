@@ -200,6 +200,7 @@ jobs:
           echo "${LEAN_VERSION}"
           [[ "${LEAN_VERSION}" == *"${WANT_LEAN}"* ]] \
             || { echo "error: lean --version does not match pinned ${TOOLCHAIN}" >&2; exit 1; }
+          # shellcheck disable=SC2016  # ${f} expands in the inner bash -c, not here.
           ./tools/ci/run-with-cancel-kill.sh -- bash -euo pipefail -c \
             'for f in proofs/alpha16/*.lean; do echo "== lean ${f}"; lean "${f}"; done'
       - name: Install linters
