@@ -984,7 +984,13 @@ fn deliver_plugin_uses_non_root_own_secret_and_permanent_failure_deadletters_cri
 }
 
 #[test]
-fn deliver_without_contract_pinned_channel_plugin_is_loud_and_retains_queue() {
+fn deliver_without_any_channel_plugin_is_noop_and_retains_queue() {
+    // NAS-93: no delivery channels configured (no channel plugin app
+    // enabled) — delivery is a no-op that succeeds, never a failure.
+    // The queue is retained, the pass stays loud (retained depth on
+    // stderr), and the timer stops failing every minute. Covers both
+    // absence shapes: the file missing entirely (generation wrote none)
+    // and a present-but-empty map.
     let root = tmp("plugin-missing");
     let spool_root = root.join("spool");
     let spool = Spool::new(&spool_root).unwrap();
@@ -1000,7 +1006,92 @@ fn deliver_without_contract_pinned_channel_plugin_is_loud_and_retains_queue() {
     let routing = root.join("routing.json");
     std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
     let channels = root.join("channels.json");
+    let run_noop = |extra: &[String]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"));
+        cmd.args([
+            "deliver",
+            "--spool",
+            &spool_root.to_string_lossy(),
+            "--routing",
+            &routing.to_string_lossy(),
+            "--config",
+            &config.to_string_lossy(),
+            "--channels-config",
+            &channels.to_string_lossy(),
+        ]);
+        for a in extra {
+            cmd.arg(a);
+        }
+        cmd.output().unwrap()
+    };
+    // Shape 1: channels.json absent (the field case — generation wrote
+    // none because no channel plugin is enabled).
+    assert!(!channels.is_file());
+    let out = run_noop(&["--channel".to_string(), "gmail".to_string()]);
+    assert!(
+        out.status.success(),
+        "absent channels.json must be a no-op success, not a failure: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no delivery channels configured") && stderr.contains("queue retained"),
+        "{stderr}"
+    );
+    assert!(
+        spool_root.join("new").read_dir().unwrap().next().is_some(),
+        "no-op must not ack/drop the queued message"
+    );
+    // Shape 2: present-but-empty map behaves the same.
     std::fs::write(&channels, "{}").unwrap();
+    let out = run_noop(&[]);
+    assert!(
+        out.status.success(),
+        "empty channel map must be a no-op success: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no delivery channels configured") && stderr.contains("queue retained"),
+        "{stderr}"
+    );
+    assert!(
+        spool_root.join("new").read_dir().unwrap().next().is_some(),
+        "no-op must not ack/drop the queued message"
+    );
+    // A corrupt/invalid map is misconfiguration, never absence: still loud.
+    std::fs::write(&channels, "{not json").unwrap();
+    let out = run_noop(&[]);
+    assert!(!out.status.success(), "corrupt channel map must fail loud");
+    assert!(
+        spool_root.join("new").read_dir().unwrap().next().is_some(),
+        "corrupt map must not ack/drop the queued message"
+    );
+}
+
+#[test]
+fn retained_queue_drains_once_channel_plugin_is_configured() {
+    // NAS-93: a queue retained through the channel-less no-op period
+    // delivers once a channel plugin is enabled (channels.json present
+    // again) — nothing is lost by the no-op.
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("plugin-reenabled");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    let mut m = msg("retained-then-drained", 3, 1);
+    m.subject = "retained subject".into();
+    m.body = "retained body".into();
+    spool.enqueue(&m, "gmail", 100).unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
+    let channels = root.join("channels.json");
+    // No-op pass while channel-less: succeeds, queue retained.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
         .args([
             "deliver",
@@ -1012,20 +1103,72 @@ fn deliver_without_contract_pinned_channel_plugin_is_loud_and_retains_queue() {
             &config.to_string_lossy(),
             "--channels-config",
             &channels.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        spool_root.join("new").read_dir().unwrap().next().is_some(),
+        "no-op must retain the queue"
+    );
+    // "Enable" the gmail channel plugin: a valid contract-pinned map
+    // plus a succeeding podman stub drains the retained notice.
+    std::fs::write(
+        &channels,
+        serde_json::json!({
+            "gmail": {
+                "channel": "gmail",
+                "image": format!("ghcr.io/chalharu/dxp4800-notify-gmail@sha256:{}", "c".repeat(64)),
+                "user": 1740,
+                "secrets_file": "/run/dxp4800/secrets/notify-gmail.env",
+                "network": "host"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let podman = root.join("podman-stub");
+    std::fs::write(&podman, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
+        .args([
+            "deliver",
+            "--spool",
+            &spool_root.to_string_lossy(),
+            "--routing",
+            &routing.to_string_lossy(),
+            "--config",
+            &config.to_string_lossy(),
+            "--channels-config",
+            &channels.to_string_lossy(),
+            "--podman",
+            &podman.to_string_lossy(),
             "--channel",
             "gmail",
         ])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "missing plugin must fail loud");
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("no contract-pinned plugin") || stderr.contains("queue retained"),
-        "{stderr}"
+        out.status.success(),
+        "drain after enabling must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        spool_root.join("new").read_dir().unwrap().next().is_some(),
-        "missing plugin must not ack/drop the queued message"
+        spool_root.join("new").read_dir().unwrap().next().is_none(),
+        "enabling the channel must drain the retained queue"
+    );
+    assert!(
+        spool_root
+            .join("delivered")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some(),
+        "drained notice must be recorded delivered"
     );
 }
 

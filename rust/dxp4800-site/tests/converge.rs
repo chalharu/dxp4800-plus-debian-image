@@ -5947,7 +5947,14 @@ fn ntlm_disable_app_sends_no_enable_mail() {
         fx.calls()
     );
     let rec2 = latest_receipt(&fx.state, "converge-*.json");
-    assert_eq!(rec2["samba_ntlm_auth"], json!("ntlmv2-only"), "{rec2}");
+    // NAS-93: a disabled app is excluded from convergence entirely (no
+    // contract read), so its opt-in value is no longer recorded either
+    // (the opt-out posture itself — no mail, no ntlm_notify, marker
+    // cleared — is asserted below and unchanged).
+    assert!(
+        rec2.get("samba_ntlm_auth").is_none(),
+        "disabled app must record no opt-in value (no contract read): {rec2}"
+    );
     assert!(
         rec2.get("ntlm_notify").is_none(),
         "disabled app must record no ntlm_notify: {rec2}"
@@ -19360,5 +19367,98 @@ fn tank_mount_failure_is_loud_no_success_no_start() {
     assert!(
         rec_str.contains("zfs mount -a"),
         "the failed receipt must carry the mount cause: {rec_str}"
+    );
+}
+
+#[test]
+fn nas93_disabled_apps_are_fully_excluded_from_convergence() {
+    // NAS-93: a disabled app is excluded from convergence entirely — no
+    // contract read, no image fetch, no generation. The disabled app's
+    // image is deliberately unresolvable here (empty local contract tree
+    // for it, and podman create fails loud like a locally missing image
+    // would): the run must still converge green with no pull of the
+    // disabled image and no per-app contract error, and the receipt must
+    // show the delivery channel set explicitly (empty here) instead of
+    // staying silent about undeliverable notifications.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let contracts = fx.tmp.join("contracts");
+    std::fs::create_dir_all(&contracts).unwrap();
+    std::fs::write(
+        contracts.join("dxp4800-other.app.yaml"),
+        r#"contract_schema: 1
+app: other
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-other:0.1.0-p0
+containerfile: dxp4800-other.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {allow: [none], default: none}
+devices: {patterns: []}
+volumes: []
+ports: []
+params: []
+smoke: {run: --version, expect: other}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+"#,
+    )
+    .unwrap();
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"other","image":format!("ghcr.io/chalharu/dxp4800-other@sha256:{DIGEST_A}"),"enabled":true},
+        {"name":"ghost","image":format!("ghcr.io/chalharu/dxp4800-ghost@sha256:{DIGEST_B}"),"enabled":false}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        contracts.to_string_lossy().into_owned(),
+    );
+    // Pulls succeed; image contract reads fail loud (the disabled app's
+    // image is "not known" locally, the field shape).
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == pull ]]; then exit 0; fi\nif [[ \"$1\" == create ]]; then echo 'Error: image not known (pull it first)' >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    env.insert(
+        "DXP4800_PODMAN".into(),
+        fx.bin.join("podman").to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("ghost"),
+        "disabled app must see no contract read, pull or unit op: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec.get("apps_contract_failed").is_none(),
+        "disabled app must not appear in contract failures: {rec}"
+    );
+    assert_eq!(
+        rec["notify_channels"],
+        json!([]),
+        "receipt must show the (empty) delivery channel set explicitly: {rec}"
+    );
+    let notes = rec
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .unwrap_or("")
+            .contains("no delivery channels configured")),
+        "receipt must note the channel-less queue retention: {notes:?}"
     );
 }

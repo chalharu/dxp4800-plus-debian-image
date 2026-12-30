@@ -245,24 +245,52 @@ fn main() {
             let plugin_map: serde_json::Map<String, serde_json::Value> = if channel_cmd.is_some() {
                 serde_json::Map::new()
             } else {
-                match std::fs::read_to_string(&channels_config)
-                    .map_err(|e| {
-                        format!(
-                            "channels config {} unreadable: {e}",
-                            channels_config.display()
-                        )
-                    })
-                    .and_then(|t| validate_channels_map(&t, &channels_config))
-                {
-                    Ok(m) => m,
+                // NAS-93: a missing channels.json is absence (no channel
+                // plugin app enabled, so generation wrote none) — the
+                // same empty map as `{}`. Any other read/parse/validation
+                // failure stays a loud failure (misconfiguration or a
+                // corrupt map is never mistaken for "no channels").
+                let text = match std::fs::read_to_string(&channels_config) {
+                    Ok(t) => Some(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => {
                         eprintln!(
-                            "notify-core: {e} (queue retained; contract-pinned plugin map invalid)"
+                            "notify-core: channels config {} unreadable: {e} (queue retained; contract-pinned plugin map invalid)",
+                            channels_config.display()
                         );
                         std::process::exit(1);
                     }
+                };
+                match text {
+                    None => serde_json::Map::new(),
+                    Some(t) => match validate_channels_map(&t, &channels_config) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!(
+                                "notify-core: {e} (queue retained; contract-pinned plugin map invalid)"
+                            );
+                            std::process::exit(1);
+                        }
+                    },
                 }
             };
+            // NAS-93: no delivery channels configured (no channel plugin
+            // app enabled, so no channels.json was generated) — delivery
+            // is a no-op, never a failure. The queue is retained and the
+            // pass succeeds, so the minutely timer stops failing while
+            // remaining loud: the retained depth is logged every pass
+            // (and visible via `notify-core metrics` and the converge
+            // receipt's notify_channels) until a channel plugin is
+            // enabled and drains it. A present-but-incomplete map stays
+            // a loud failure below (misconfiguration, not absence).
+            if channel_cmd.is_none() && plugin_map.is_empty() {
+                let m = spool.metrics(monotonic_now());
+                eprintln!(
+                    "notify-core: no delivery channels configured ({} queued, oldest {}s, {} dead; queue retained, delivery deferred; enable a channel plugin app to drain)",
+                    m.queued, m.oldest_age_secs, m.dead
+                );
+                std::process::exit(0);
+            }
             let mut any_failed = false;
             for ch in channels {
                 if channel_cmd.is_none() && !plugin_map.contains_key(&ch) {
