@@ -28,7 +28,7 @@ if (( $(grep -cF 'sleep 60' <<<"${RUN_BODY}" || true) > 0 )); then
 else
     ok "NAS-89: no periodic sleep probe in run_heimdal"
 fi
-if (( $(grep -cF 'wait "${kdc_pid}"' <<<"${RUN_BODY}" || true) > 0 )); then
+if (( $(grep -cF "wait \"\${kdc_pid}\"" <<<"${RUN_BODY}" || true) > 0 )); then
     ok "NAS-89: KDC process is supervised with wait"
 else
     bad "NAS-89: no wait supervision of the KDC process"
