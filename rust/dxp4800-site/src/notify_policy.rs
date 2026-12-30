@@ -437,7 +437,7 @@ mod tests {
         let big = serde_json::json!({"a": vec![1; 500]}).to_string();
         let (mail, line) = summarize(
             "dxp4800 converge failed (schema)",
-            &[big.clone()],
+            std::slice::from_ref(&big),
             "converge-XYZ-invalid.json",
         );
         assert!(mail.contains("receipt: converge-XYZ-invalid.json"));

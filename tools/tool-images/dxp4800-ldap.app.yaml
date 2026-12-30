@@ -114,7 +114,7 @@ params:
     description: "failover ldaps name (SAN + ldaps bind alias; e.g. ldap.example.test)"
   - name: backup_time
     type: string
-    description: "Slapcat time, ISO 8601 time-of-day (e.g. 02:00+09:00, 17:00, 18:30:09.57). No offset means UTC. Parsed by the time crate and normalized to RFC 3339; unset disables backup."
+    description: "Slapcat time, ISO 8601 time-of-day. No offset means UTC. Parsed and normalized to RFC 3339."
   - name: tls_source
     type: string
     default: site-ca

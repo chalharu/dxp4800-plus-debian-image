@@ -156,12 +156,11 @@ fn classify_captured(status: u16, body: &str, what: &str) -> SendError {
             "{what} rate-limited (HTTPError(429); backing off; body: {snippet})"
         ));
     }
-    let err = SendError {
+    SendError {
         message: format!("{what} failed (HTTPError({status}); body: {snippet})"),
         permanent: permanent_http_status(status),
         quota_held: false,
-    };
-    err
+    }
 }
 
 /// Read KEY=VALUE secrets file. There is deliberately NO environment
