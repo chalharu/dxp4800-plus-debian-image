@@ -1038,6 +1038,57 @@ ldap_walk_probe() { # $1 = people|groups
     log "directory ${_stream} walk ok (candidate walk completes; sync present probed next)"
 }
 
+# DIAGNOSTIC CYCLE (samba smoke 2026-12-30): filter bisection for the
+# silent rp present. refreshOnly delivers instantly and the plain walk
+# completes, yet full refreshAndPersist emits zero bytes while the
+# server idles with the connection held (slapd-state: worker
+# futex-idle, conn ESTABLISHED, no CPU burn — the op is parked
+# pre-emit, never dispatched, not spinning). Probe bounded full-rp
+# searches with narrowing people filters and LOG deliver-vs-hang per
+# filter. Log-only, never fails: the PATTERN is the data. Delivery is
+# judged by BYTES ONLY (one line through head -1); exit codes are
+# meaningless here (persist never closes: delivery ends by
+# SIGPIPE-abandon, hang ends by timeout-kill — both unwind
+# server-side via abandon). Uids come from the just-read ledger map
+# (validated safe at ledger build), so no filter hardcodes smoke
+# names. Groups scope skipped: people carries the entries.
+# Expected patterns: singletons deliver + exclusions hang =
+# later-entry poison (quarantine the entry); every proper subset
+# delivers + full set hangs = count-structural; singletons hang =
+# per-connection structural (server-side debug next).
+ldap_bisect_present() {
+    local _base _u _out
+    local -a _keys=()
+    _base="$(ldap_stream_base people)"
+    for _u in "${!LDAP_UIDS[@]}"; do _keys+=("${_u}"); done
+    local _i
+    for _i in 0 1 2; do
+        (( _i < ${#_keys[@]} )) || break
+        _u="${_keys[${_i}]}"
+        _out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 2 8 ldapsearch -x \
+            -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
+            -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s one \
+            "(&(objectClass=posixAccount)(uid=${_u}))" 1.1 2>/dev/null | head -1 || true)"
+        if [[ -n "${_out}" ]]; then
+            log "bisect rp singleton (uid=${_u}): DELIVERED"
+        else
+            log "bisect rp singleton (uid=${_u}): silent"
+        fi
+    done
+    if (( ${#_keys[@]} > 1 )); then
+        _out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 2 8 ldapsearch -x \
+            -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
+            -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s one \
+            "(&(|(objectClass=posixAccount)(objectClass=posixGroup))(!(uid=${_keys[0]})))" 1.1 2>/dev/null | head -1 || true)"
+        if [[ -n "${_out}" ]]; then
+            log "bisect rp exclusion (not uid=${_keys[0]}): DELIVERED"
+        else
+            log "bisect rp exclusion (not uid=${_keys[0]}): silent"
+        fi
+    fi
+    return 0
+}
+
 sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)
     fetch_ldap_ledger || return 1
     ensure_unix_accounts_from_ldap || return 1
@@ -1979,6 +2030,9 @@ run_member() {
     ldap_walk_probe groups
     ldap_sync_preflight people
     ldap_sync_preflight groups
+    # Diagnostic filter bisection (log-only, never fails): maps which
+    # candidate subsets deliver under full refreshAndPersist.
+    ldap_bisect_present
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, LDAP sync via persistent subscription)"
     # Persistent-subscription LDAP sync in the background: one serving
     # loop per ledger scope (people, groups). The directory pushes
@@ -2009,21 +2063,14 @@ run_member() {
     set -m
     ldap_sync_serve "$(ldap_sync_reqfifo people)" people &
     local _sync_loop_pgid=$!
-    # DIAGNOSTIC CYCLE (samba smoke 2026-12-30): the groups stream is
-    # deliberately NOT started. RefreshOnly presents deliver instantly
-    # on both scopes while refreshAndPersist streams hang silent, and
-    # every hang so far involved >=2 concurrent rp searches (a leaked
-    # -z 1 probe plus the stream, or two live streams) while a lone rp
-    # search works — so this cycle runs exactly one rp search lifetime-
-    # total to falsify the concurrent-rp wedge theory. Groups coverage
-    # is knowingly degraded: the group-change smoke cells are expected
-    # to fail; the verdict is the initial burst marker only.
-    local _sync_loop_groups_pgid=""
+    ldap_sync_serve "$(ldap_sync_reqfifo groups)" groups &
+    local _sync_loop_groups_pgid=$!
     set +m
     # Track both sync loop process groups so the smoke can reap them
     # with the bad cell (an orphaned bad loop would otherwise keep
     # rewriting Unix state after its smbd is killed).
     echo "${_sync_loop_pgid}" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
+    echo "${_sync_loop_groups_pgid}" >"${CTDB_GEN_DIR}/sync-loop-groups.pid" 2>/dev/null || true
     # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
     # terminate smbd and exit non-zero loudly (container stops; both
     # generations observe the shared cluster and fence).
