@@ -20,6 +20,87 @@ pub const IMAGE_CONTRACT_PATH: &str = "/app-contract/app.yaml";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Name prefix for throwaway contract-read containers (NAS-85).
+pub const CONTRACT_CONTAINER_PREFIX: &str = "dxp4800-contract-";
+
+/// True for containers owned by contract reads (exact prefix match).
+pub fn is_contract_container_name(name: &str) -> bool {
+    name.starts_with(CONTRACT_CONTAINER_PREFIX)
+}
+
+fn contract_podman() -> String {
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
+        std::env::var("DXP4800_PODMAN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "podman".to_string())
+    } else {
+        "podman".to_string()
+    }
+}
+
+/// Reap leaked contract-read containers (NAS-85 backstop).
+///
+/// Lists `podman ps -a` and force-removes every `dxp4800-contract-*`
+/// container — e.g. left behind when a previous read crashed between
+/// `create` and `rm`, which would otherwise also collide with a future
+/// `create --name`. Returns the number reaped. A listing failure
+/// returns 0 without failing the caller: post-use removal in
+/// `load_contract_from_image` is the primary path and this is the
+/// next-convergence backstop, so it must never fail convergence.
+pub fn reap_stale_contract_containers() -> usize {
+    let podman = contract_podman();
+    let list = std::process::Command::new(&podman)
+        .args(["ps", "-a", "--format", "{{.Names}}"])
+        .output();
+    let list = match list {
+        Ok(o) if o.status.success() => o,
+        _ => return 0,
+    };
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    let mut reaped = 0;
+    for name in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_contract_container_name(name) {
+            continue;
+        }
+        let rm = std::process::Command::new(&podman)
+            .args(["rm", "-f", name])
+            .output();
+        match rm {
+            Ok(o) if o.status.success() => reaped += 1,
+            _ => eprintln!("dxp4800-site: WARN: cannot reap stale contract container {name}"),
+        }
+    }
+    reaped
+}
+
+/// Force-remove one contract container, loud on failure (NAS-85: the
+/// post-use removal must not fail silently; the reaper backstop
+/// collects anything this still misses on the next run).
+fn remove_contract_container(podman: &str, cid: &str) {
+    match std::process::Command::new(podman)
+        .args(["rm", "-f", cid])
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let detail = String::from_utf8_lossy(&o.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>();
+            eprintln!(
+                "dxp4800-site: WARN: contract container {cid} removal failed (will be reaped next run: {detail})"
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "dxp4800-site: WARN: contract container {cid} removal failed (will be reaped next run: {e})"
+            );
+        }
+    }
+}
+
 fn secret_patterns() -> Vec<Regex> {
     vec![
         // Detector pattern, not key material (matches the Python source
@@ -535,14 +616,15 @@ fn load_contract_file(
 /// (`podman create --pull=never` + `podman cp` + `rm`). A missing image or
 /// read failure is a loud error for this app only.
 pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, ContractError> {
-    let podman = if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
-        std::env::var("DXP4800_PODMAN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "podman".to_string())
-    } else {
-        "podman".to_string()
-    };
+    let podman = contract_podman();
+    // NAS-85: collect residuals from crashed/interrupted reads before
+    // creating our own container (also frees a colliding --name).
+    let reaped = reap_stale_contract_containers();
+    if reaped > 0 {
+        eprintln!(
+            "dxp4800-site: reaped {reaped} stale contract container(s) before reading app {app:?}"
+        );
+    }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("dxp4800-contract-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -592,9 +674,7 @@ pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, Cont
             &tmp.to_string_lossy(),
         ])
         .output();
-    let _ = std::process::Command::new(&podman)
-        .args(["rm", "-f", &cid])
-        .output();
+    remove_contract_container(&podman, &cid);
     match cp {
         Ok(o) if o.status.success() => {}
         Ok(o) => {

@@ -454,6 +454,82 @@ fn bootstrap_validation_keeps_unknown_keys_as_loud_warnings() {
 }
 
 #[test]
+fn nas85_contract_container_names_are_recognised_by_exact_prefix() {
+    use dxp4800_site::app_contract::is_contract_container_name;
+    assert!(is_contract_container_name("dxp4800-contract-123-0"));
+    assert!(is_contract_container_name("dxp4800-contract-999-42"));
+    assert!(!is_contract_container_name("dxp4800-app-samba-abcdef12"));
+    assert!(!is_contract_container_name("dxp4800-contractor-1"));
+    assert!(!is_contract_container_name(""));
+}
+
+#[test]
+fn nas85_injected_stale_contract_container_is_reaped() {
+    // NAS-85 acceptance: inject a residual dxp4800-contract-* container
+    // (as a crashed read would leave) and prove the next convergence
+    // entry point (reap_stale_contract_containers, called at the top of
+    // load_contract_from_image) collects it while leaving app
+    // containers alone.
+    use dxp4800_site::app_contract::reap_stale_contract_containers;
+    let dir = std::env::temp_dir().join(format!(
+        "dxp4800-nas85-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("containers.txt");
+    std::fs::write(
+        &state,
+        "dxp4800-contract-4242-7\ndxp4800-app-samba-abcdef12\n",
+    )
+    .unwrap();
+    let fake = dir.join("podman");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nstate={state:?}\nif [[ \"$1\" == \"ps\" ]]; then\n  cat \"$state\"\n  exit 0\nfi\nif [[ \"$1\" == \"rm\" ]]; then\n  name=\"${{@: -1}}\"\n  grep -vxF \"$name\" \"$state\" > \"$state.tmp\" || true\n  mv \"$state.tmp\" \"$state\"\n  exit 0\nfi\necho \"unexpected: $*\" >&2\nexit 99\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    let old_podman = std::env::var("DXP4800_PODMAN").ok();
+    unsafe {
+        std::env::set_var("DXP4800_ALLOW_ENV", "1");
+        std::env::set_var("DXP4800_PODMAN", &fake);
+    }
+    let reaped = reap_stale_contract_containers();
+    if let Some(v) = old_allow {
+        unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) };
+    } else {
+        unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") };
+    }
+    if let Some(v) = old_podman {
+        unsafe { std::env::set_var("DXP4800_PODMAN", v) };
+    } else {
+        unsafe { std::env::remove_var("DXP4800_PODMAN") };
+    }
+    assert_eq!(reaped, 1, "exactly the stale contract container is reaped");
+    let rest = std::fs::read_to_string(&state).unwrap();
+    assert!(
+        rest.contains("dxp4800-app-samba-abcdef12"),
+        "app containers are never reaped: {rest:?}"
+    );
+    assert!(
+        !rest.contains("dxp4800-contract-"),
+        "no contract residual remains: {rest:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn thirty_three_consecutive_comment_lines_parse_with_explicit_budget() {
     let mut text = String::new();
     for i in 0..33 {

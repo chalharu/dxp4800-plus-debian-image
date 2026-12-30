@@ -63,6 +63,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 IMG_DIR="${SCRIPT_DIR}/tool-images"
+# NAS-84: builder error classification (transient store-race retry vs
+# loud fail). Sourced for classify_builder_error/run_with_classified_retry.
+# shellcheck disable=SC1091
+source "${IMG_DIR}/build-retry-classify.sh"
+# NAS-84: bounded retry budget for transient builder flakes. Attempts are
+# logged per-try (never silent); persistent/unclassified errors fail fast.
+BUILD_RETRY_MAX_ATTEMPTS="${DXP4800_BUILD_RETRY_MAX_ATTEMPTS:-2}"
 
 VERSION=""
 OUTPUT_DIR="${REPO_ROOT}/out"
@@ -1537,7 +1544,19 @@ for job in ${JOBS}; do
         echo "==> using preloaded ${img} (cell tarball dir, no rebuild)"
     else
         echo "==> building ${img}"
-        "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+        # NAS-84: classified retry — transient store races (e.g. `layer
+        # not known`) retry loudly up to BUILD_RETRY_MAX_ATTEMPTS;
+        # persistent/unclassified errors fail loud with no retry.
+        _build_log="$(mktemp)"
+        if ! run_with_classified_retry "${_build_log}" "${BUILD_RETRY_MAX_ATTEMPTS}" -- \
+            "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"; then
+            echo "--- failed build log (${img}) ---" >&2
+            cat "${_build_log}" >&2 || true
+            rm -f "${_build_log}" || true
+            exit 1
+        fi
+        cat "${_build_log}" || true
+        rm -f "${_build_log}" || true
     fi
     healthcheck_kept "${job}" "${img}"
     # Fifteenth-review item 4: handoff copies skip the smoke — their

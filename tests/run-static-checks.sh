@@ -30,6 +30,9 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/ci/run-with-cancel-kill.sh tools/ci/test-cancel-kill.sh \
             tools/tool-images/test-dxp4800-samba-waits.sh \
+            tools/tool-images/test-polling-events.sh \
+            tools/tool-images/test-build-retry-classify.sh \
+            tools/tool-images/build-retry-classify.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/pebble/run-e2e.sh \
             tools/tool-images/dxp4800-samba.sh \
@@ -180,6 +183,18 @@ if ./tools/tool-images/test-dxp4800-samba-waits.sh >/tmp/samba-waits.log 2>&1; t
 else
     bad "samba LDAP-wait unit tests fail (see /tmp/samba-waits.log)"
     tail -n 10 /tmp/samba-waits.log || true
+fi
+if ./tools/tool-images/test-polling-events.sh >/tmp/polling-events.log 2>&1; then
+    ok "polling-events tests pass (NAS-89 wait supervision + NAS-90 event wakes)"
+else
+    bad "polling-events tests fail (see /tmp/polling-events.log)"
+    tail -n 10 /tmp/polling-events.log || true
+fi
+if ./tools/tool-images/test-build-retry-classify.sh >/tmp/build-retry-classify.log 2>&1; then
+    ok "builder-error classifier tests pass (NAS-84 transient vs loud fail)"
+else
+    bad "builder-error classifier tests fail (see /tmp/build-retry-classify.log)"
+    tail -n 10 /tmp/build-retry-classify.log || true
 fi
 if ./tests/dataset-gate-fixture.sh >/tmp/dataset-gate-fixture.log 2>&1; then
     ok "declared-dataset gate fixtures pass (child-only unmounted, source mismatch, no-pool)"

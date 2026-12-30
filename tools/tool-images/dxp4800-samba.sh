@@ -25,10 +25,11 @@
 # passdb entry are removed so SMB denies (including Kerberos tickets),
 # while its Private dir/data stay; re-enabling restores the Unix login
 # and passdb. Sync runs at startup
-# (first iteration, fail-closed) and then every ldap_sync_interval seconds
-# (each iteration isolated in a subshell; an LDAP outage after startup
+# (first iteration, fail-closed) and then on change events
+# (NAS-90: inotify trigger + ldap_sync_interval missed-event backstop;
+# each iteration isolated in a subshell; an LDAP outage after startup
 # warns loud and keeps serving the last good state, then recovers on a
-# later iteration — SMB never falls with LDAP), while a startup outage
+# later event — SMB never falls with LDAP), while a startup outage
 # fails loud (never serve empty shares).
 #
 # The keytab is produced by the KDC app and mounted read-only at
@@ -766,6 +767,15 @@ EOF
 
 # -------------------------------------------------------------- main path --
 
+request_ldap_sync() {
+    # NAS-90: event path for the LDAP sync loop (lifecycle/converge or an
+    # LDAP-change hook touches the trigger so the next sync runs now
+    # instead of waiting for the missed-event backstop).
+    : >>"${STATE_DIR}/ldap-sync.trigger" 2>/dev/null \
+        || : >"${STATE_DIR}/ldap-sync.trigger" 2>/dev/null \
+        || log "WARN: cannot signal the LDAP sync trigger"
+}
+
 sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)
     fetch_ldap_ledger || return 1
     ensure_unix_accounts_from_ldap || return 1
@@ -930,6 +940,64 @@ merge_ctdb_nodes() { # $1 = last acknowledged file content, $2 = desired active 
     printf '%s' "${out%$'\n'}"
 }
 
+peers_wait_event() {
+    # NAS-90: event-driven wake for the peers watch (inotify on the
+    # shared peers file and the acknowledged nodes file). The 30s
+    # --timeout is a documented missed-event backstop (inotify queue
+    # overflow / shared-volume notification loss), not the driver:
+    # every real change wakes immediately via the filesystem event.
+    # Without inotifywait the fallback poll is loud and documented.
+    if command -v inotifywait >/dev/null 2>&1; then
+        local _watch=()
+        [[ -e "${CTDB_BASE}/peers" ]] && _watch+=("${CTDB_BASE}/peers")
+        [[ -e /etc/ctdb/nodes ]] && _watch+=(/etc/ctdb/nodes)
+        if (( ${#_watch[@]} == 0 )); then
+            _watch=("${CTDB_BASE}" /etc/ctdb)
+        fi
+        inotifywait -qq -e modify,close_write,moved_to,create,delete --timeout 30 "${_watch[@]}" 2>/dev/null || true
+    else
+        log "WARN: inotifywait missing; peers watch uses the documented 10s fallback poll"
+        sleep 10
+    fi
+}
+
+fence_wait_event() {
+    # NAS-90: event-first wake for the fence (ctdb socket/config
+    # change, plus the shared peers dir feeding desired_ctdb_nodes);
+    # the 5s --timeout is a documented staleness bound, not a poll
+    # driver: ctdb exposes no blocking health notification, so
+    # socket/config events wake early and the timeout catches silent
+    # daemon death.
+    if command -v inotifywait >/dev/null 2>&1; then
+        local _fw=() _d
+        for _d in /run/ctdb /etc/ctdb "${CTDB_BASE:-}"; do
+            [[ -n "${_d}" && -e "${_d}" ]] && _fw+=("${_d}")
+        done
+        if (( ${#_fw[@]} == 0 )); then
+            log "WARN: fence watch paths missing; using the documented 5s fallback poll"
+            sleep 5
+            return 0
+        fi
+        inotifywait -qq -e modify,close_write,moved_to,create,delete,attrib --timeout 5 "${_fw[@]}" 2>/dev/null || true
+    else
+        log "WARN: inotifywait missing; fence watch uses the documented 5s fallback poll"
+        sleep 5
+    fi
+}
+
+ldap_sync_wait_event() {
+    # NAS-90: event-first wake for the LDAP sync (explicit
+    # request_ldap_sync trigger or SYNC_STATE ledger change); the
+    # ldap_sync_interval --timeout is the documented missed-event
+    # backstop (LDAP offers no local change feed on this host).
+    if command -v inotifywait >/dev/null 2>&1; then
+        inotifywait -qq -e modify,close_write,moved_to,create --timeout "${ldap_sync_interval}" "${LDAP_SYNC_TRIGGER}" "${STATE_DIR}" 2>/dev/null || true
+    else
+        log "WARN: inotifywait missing; LDAP sync uses the documented ${ldap_sync_interval}s fallback poll"
+        sleep "${ldap_sync_interval}"
+    fi
+}
+
 watch_ctdb_peers() {
     # A generation started earlier must learn about the new peer through
     # the shared state volume without being restarted; reloadnodes makes
@@ -937,10 +1005,19 @@ watch_ctdb_peers() {
     local last="" cur merged="" reload_out=""
     # Seed from the on-disk nodes file (what the daemon last
     # acknowledged): a reloadnodes failure below reverts the file to
-    # this so the mismatch — and the retry — survives the next poll.
+    # this so the mismatch — and the retry — survives the next event.
     last="$(cat /etc/ctdb/nodes 2>/dev/null || true)"
+    # NAS-90: reconcile on filesystem events (peers_wait_event below),
+    # never on a bare sleep poll. peers_wait_event blocks on inotify;
+    # the first iteration below runs immediately, then each wake
+    # re-reconciles.
+    local _first_peers=1
     while true; do
-        sleep 2
+        if (( _first_peers == 1 )); then
+            _first_peers=0
+        else
+            peers_wait_event
+        fi
         cur="$(desired_ctdb_nodes 2>/dev/null || true)"
         [[ -n "${cur}" ]] || continue
         merged="$(merge_ctdb_nodes "${last}" "${cur}")"
@@ -1315,7 +1392,9 @@ fence_on_ctdb_lock_loss() {
         exit 1
     fi
     while true; do
-        sleep 5
+        # NAS-90: event-first wake (socket/config change); the 5s
+        # --timeout is a documented staleness bound, not a poll driver.
+        fence_wait_event
         if ! pgrep -x ctdbd >/dev/null 2>&1; then
             log "ERROR: CTDB cluster lock loss (ctdbd gone); fencing local Samba writes + passdb sync and exiting loud"
             fence_local_samba_writes
@@ -1483,18 +1562,24 @@ run_member() {
     require_ctdb_lock_for_first_sync
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
-    # Periodic LDAP sync in the background (the LDAP-first immediacy):
-    # additions, group changes, disables and removals take effect within
-    # one interval with NO restart and NO secrets change. A failed
+    # NAS-90: event-driven LDAP sync. The loop wakes on change events
+    # (explicit request_ldap_sync trigger file under STATE_DIR, or the
+    # SYNC_STATE ledger changing underneath it); the ldap_sync_interval
+    # --timeout is a documented missed-event backstop (LDAP offers no
+    # local change feed on this host), not the driver. A failed
     # iteration warns loud and keeps serving. smbd stays the foreground
     # process (exec) so the supervisor PID is smbd itself (the smoke
     # proves the bad conf via the live cmdline).
     # The loop runs in its own process group (scoped job control) so the
     # fence can stop an in-flight sync_cycle child together with the loop
     # parent; killing the parent PID alone would orphan the child.
+    LDAP_SYNC_TRIGGER="${STATE_DIR}/ldap-sync.trigger"
+    : >"${LDAP_SYNC_TRIGGER}" 2>/dev/null || true
     set -m
     ( while true; do
-        sleep "${ldap_sync_interval}"
+        # NAS-90: event-first wake; the interval --timeout is the
+        # documented missed-event backstop.
+        ldap_sync_wait_event
         if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
             log "ERROR: CTDB fence flag present; stopping periodic passdb sync"
             break
@@ -1502,7 +1587,7 @@ run_member() {
         # Each iteration runs in its own subshell with errexit active
         # (the outer `set +e` allows capturing the status instead of
         # exiting the loop): a die/exit or unguarded failure kills only
-        # that attempt. The failure is loud and the next interval retries.
+        # that attempt. The failure is loud and the next event retries.
         set +e
         ( set -e; sync_cycle )
         _sync_rc=$?
@@ -1510,7 +1595,7 @@ run_member() {
         if (( _sync_rc == 0 )); then
             log "periodic LDAP sync ok"
         else
-            log "ERROR: periodic LDAP sync failed (keeping previous state; will retry in ${ldap_sync_interval}s)"
+            log "ERROR: periodic LDAP sync failed (keeping previous state; will retry on next sync event)"
         fi
     done ) &
     local _sync_loop_pgid=$!

@@ -62,6 +62,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssl \
         iproute2 \
         procps \
+        inotify-tools \
         acl \
         attr \
         ca-certificates \
