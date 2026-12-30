@@ -1038,54 +1038,42 @@ ldap_walk_probe() { # $1 = people|groups
     log "directory ${_stream} walk ok (candidate walk completes; sync present probed next)"
 }
 
-# DIAGNOSTIC CYCLE (samba smoke 2026-12-30): filter bisection for the
-# silent rp present. refreshOnly delivers instantly and the plain walk
-# completes, yet full refreshAndPersist emits zero bytes while the
-# server idles with the connection held (slapd-state: worker
-# futex-idle, conn ESTABLISHED, no CPU burn — the op is parked
-# pre-emit, never dispatched, not spinning). Probe bounded full-rp
-# searches with narrowing people filters and LOG deliver-vs-hang per
-# filter. Log-only, never fails: the PATTERN is the data. Delivery is
-# judged by BYTES ONLY (one line through head -1); exit codes are
-# meaningless here (persist never closes: delivery ends by
-# SIGPIPE-abandon, hang ends by timeout-kill — both unwind
-# server-side via abandon). Uids come from the just-read ledger map
-# (validated safe at ledger build), so no filter hardcodes smoke
-# names. Groups scope skipped: people carries the entries.
-# Expected patterns: singletons deliver + exclusions hang =
-# later-entry poison (quarantine the entry); every proper subset
-# delivers + full set hangs = count-structural; singletons hang =
-# per-connection structural (server-side debug next).
+# DIAGNOSTIC CYCLE (samba smoke 2026-12-30): candidate-filter probes
+# for the silent rp present. Narrowed rp filters (singletons,
+# exclusion) deliver instantly while the full
+# (|(objectClass=posixAccount)(objectClass=posixGroup)) filter hangs
+# silent on BOTH scopes — and both scopes hang on that same OR shape.
+# Prime suspect is the OR shape itself (index-union/completion path
+# the full present takes but -z 1 abandons and narrowed filters
+# dodge). Probe single-class filters per scope (each scope's natural
+# class = exact coverage by construction: the ledger reads posix
+# people from ou=people and posix groups from ou=groups, nothing
+# else) plus full-filter controls on both scopes. Log-only, never
+# fails: the PATTERN is the data. Delivery judged by BYTES ONLY (one
+# line through head -1); exit codes are meaningless (persist never
+# closes: delivery ends by SIGPIPE-abandon, hang by timeout-kill).
+# If single-class delivers on both scopes, it ships as the
+# subscription filter with fail-closed per-boot delivery gates.
 ldap_bisect_present() {
-    local _base _u _out
-    local -a _keys=()
-    _base="$(ldap_stream_base people)"
-    for _u in "${!LDAP_UIDS[@]}"; do _keys+=("${_u}"); done
-    local _i
-    for _i in 0 1 2; do
-        (( _i < ${#_keys[@]} )) || break
-        _u="${_keys[${_i}]}"
+    local _pbase _gbase _out
+    _pbase="$(ldap_stream_base people)"
+    _gbase="$(ldap_stream_base groups)"
+    _probe() { # $1 = label, $2 = base, $3 = filter
+        local _label="$1" _b="$2" _f="$3"
         _out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 2 8 ldapsearch -x \
             -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
-            -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s one \
-            "(&(objectClass=posixAccount)(uid=${_u}))" 1.1 2>/dev/null | head -1 || true)"
+            -LLL -o ldif-wrap=no -E sync=rp -b "${_b}" -s one \
+            "${_f}" 1.1 2>/dev/null | head -1 || true)"
         if [[ -n "${_out}" ]]; then
-            log "bisect rp singleton (uid=${_u}): DELIVERED"
+            log "bisect rp ${_label}: DELIVERED"
         else
-            log "bisect rp singleton (uid=${_u}): silent"
+            log "bisect rp ${_label}: silent"
         fi
-    done
-    if (( ${#_keys[@]} > 1 )); then
-        _out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 2 8 ldapsearch -x \
-            -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
-            -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s one \
-            "(&(|(objectClass=posixAccount)(objectClass=posixGroup))(!(uid=${_keys[0]})))" 1.1 2>/dev/null | head -1 || true)"
-        if [[ -n "${_out}" ]]; then
-            log "bisect rp exclusion (not uid=${_keys[0]}): DELIVERED"
-        else
-            log "bisect rp exclusion (not uid=${_keys[0]}): silent"
-        fi
-    fi
+    }
+    _probe "people single-class" "${_pbase}" "(objectClass=posixAccount)"
+    _probe "groups single-class" "${_gbase}" "(objectClass=posixGroup)"
+    _probe "people full-filter control" "${_pbase}" "(|(objectClass=posixAccount)(objectClass=posixGroup))"
+    _probe "groups full-filter control" "${_gbase}" "(|(objectClass=posixAccount)(objectClass=posixGroup))"
     return 0
 }
 
