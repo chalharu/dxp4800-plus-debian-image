@@ -305,6 +305,14 @@ case "${FAKE_LDAP_MODE:-burst}" in
         printf '# SyncInfoValue = refreshDone\n'
         exit 0
         ;;
+    preflight-limit)
+        # -z 1 on a non-empty directory: one entry, then the server
+        # closes with sizelimitExceeded (rc 4). The entry on the wire
+        # still proves the control was accepted.
+        printf 'dn: uid=alice,ou=people,dc=test,dc=invalid\n\n'
+        echo "ldap_result: Size limit exceeded (4)" >&2
+        exit 4
+        ;;
     preflight-bad)
         echo "ldapsearch: critical extension is unavailable" >&2
         exit 12
@@ -396,6 +404,12 @@ if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-bad.log" 2>&1 ); then
     bad "LDAP: preflight accepted a directory without sync support"
 else
     ok "LDAP: preflight fails loud without the sync control"
+fi
+export FAKE_LDAP_MODE=preflight-limit
+if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-limit.log" 2>&1 ); then
+    ok "LDAP: preflight accepts a sizelimit-truncated probe (rc 4 with entries)"
+else
+    bad "LDAP: preflight rejected a sizelimit-truncated probe"
 fi
 
 # --- event script: counts unhealthy ticks, pokes at three ------------

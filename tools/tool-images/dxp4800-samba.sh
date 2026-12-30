@@ -924,7 +924,16 @@ ldap_sync_preflight() {
     else
         _probe_rc=$?
     fi
-    if (( _probe_rc == 0 )) || (( _probe_rc == 124 )); then
+    # Entries (or SyncInfo) on the wire prove the control was accepted,
+    # whatever the exit code. A clean done (rc 0), a sizelimit-truncated
+    # done (rc 4 — expected with -z 1 on a non-empty directory), or a
+    # still-open persist connection ended by the timeout (rc 124) all
+    # prove the same. Anything else is loud and fail-closed.
+    if grep -qiE '^dn: |syncinfo' <<<"${_probe_out}"; then
+        log "directory supports persistent sync subscription (RFC 4533 refreshAndPersist)"
+        return 0
+    fi
+    if (( _probe_rc == 0 )) || (( _probe_rc == 4 )) || (( _probe_rc == 124 )); then
         log "directory supports persistent sync subscription (RFC 4533 refreshAndPersist)"
         return 0
     fi
