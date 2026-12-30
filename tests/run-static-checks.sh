@@ -4542,11 +4542,12 @@ check_grep rust/dxp4800-site/src/converge/base.rs 'generation reuse' "same-finge
 check_grep rust/dxp4800-site/tests/converge.rs 'fn secret_ownership_correct_or_loud' "real-file owner/mode cell exists (or loud refusal)"
 # Fast path includes cleared_hold (loud, never a quiet no-change).
 check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuses quiet success on cleared_hold (post-reboot missing bake is loud)"
-# LDAP-canonical sync: startup is the first periodic iteration
-# (fail-closed), later outages warn and keep serving; every iteration
-# reconciles Unix + passdb from LDAP (no secrets hash anymore).
-check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb every interval (startup is the first iteration)"
-check_grep tools/tool-images/dxp4800-samba.sh 'periodic LDAP sync' "samba periodic sync warns loud and keeps serving on LDAP outage"
+# LDAP-canonical sync: startup is the first reconcile
+# (fail-closed), later outages park DOWN loud and keep serving; every
+# subscribed change reconciles Unix + passdb from LDAP (no secrets hash
+# anymore, no timer).
+check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb on every subscribed change (startup is the first reconcile)"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP sync ok (subscribed change event)' "samba subscribed sync marks each change reconcile and keeps serving on LDAP outage"
 check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samba reconciles the passdb from LDAP (random unknown password, Kerberos-only)"
 # Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
 # survival, disable reflection, LDAP-derived validation, secrets
@@ -4559,7 +4560,7 @@ if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dx
 else
     ok "no broad read-any ACL on the directory"
 fi
-check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \)' "samba periodic sync runs each iteration in a subshell (die cannot kill the loop)"
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \)' "samba subscribed sync runs each reconcile in a subshell (die cannot kill the loop)"
 check_grep tools/tool-images/dxp4800-samba.sh 'sambaAcctFlags' "samba reads sambaAcctFlags for disable reflection"
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_DISABLED' "samba removes passdb entries for disabled LDAP users"
 check_grep tools/tool-images/dxp4800-samba.sh 'allocation floor 3000' "samba validates uidNumber/gidNumber allocation floor"

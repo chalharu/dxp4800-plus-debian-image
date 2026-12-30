@@ -869,7 +869,14 @@ run_subscribed_stream() {
     # (disconnect; the caller probes and resubscribes or parks DOWN),
     # 2 = fenced stop requested.
     local line _drain _sync_rc=0 _fenced=0
-    LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" \
+    # stdbuf is load-bearing, not cosmetic: ldapsearch block-buffers a
+    # pipe, and a healthy refreshAndPersist connection never closes to
+    # flush it — the initial refresh burst would sit in libc's buffer
+    # forever, no line would ever reach the loop below, and no change
+    # would ever reconcile. Unbuffered delivery only; never a timer.
+    command -v stdbuf >/dev/null 2>&1 \
+        || die "stdbuf is missing (LDAP subscription needs unbuffered delivery; refusing unwatched serving)"
+    LDAPCONF="${LDAP_CONF}" stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" \
         -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no \
         -E sync=rp -b "${WANT_SUFFIX}" -s sub \
         '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 \
@@ -895,9 +902,9 @@ run_subscribed_stream() {
             ( set -e; sync_cycle )
             _sync_rc=$?
             if (( _sync_rc == 0 )); then
-                log "periodic LDAP sync ok"
+                log "LDAP sync ok (subscribed change event)"
             else
-                log "ERROR: periodic LDAP sync failed (keeping previous state; will retry on next change event)"
+                log "ERROR: LDAP sync failed on change event (keeping previous state; will retry on next change event)"
             fi
         done
         (( _fenced == 1 )) && exit 2
@@ -915,8 +922,12 @@ run_subscribed_stream() {
 ldap_sync_preflight() {
     command -v ldapsearch >/dev/null 2>&1 \
         || die "ldapsearch is missing (no subscription path without it; refusing unwatched serving)"
+    command -v stdbuf >/dev/null 2>&1 \
+        || die "stdbuf is missing (subscription probe needs unbuffered delivery; refusing unwatched serving)"
     local _probe_out="" _probe_rc=0
-    if _probe_out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 15 ldapsearch -x \
+    # stdbuf like the serving stream: entries must reach the pipe before
+    # the timeout kills the persist connection (a kill flushes nothing).
+    if _probe_out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 15 stdbuf -o0 -e0 ldapsearch -x \
         -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
         -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
         '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 2>&1)"; then
@@ -1365,7 +1376,7 @@ _fence_group_live() { # $1 = pgid; 0 = a non-reaped member exists
 }
 
 fence_local_samba_writes() {
-    # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
+    # Fence BOTH smbd and the subscribed passdb/Unix sync loop: killing smbd
     # alone would leave the sync loop writing passdb.tdb against the shared
     # state after the cluster lock is lost.
     # Eleventh-review finding 1, hardened by twelfth-review finding 2:
@@ -1850,7 +1861,7 @@ run_member() {
         echo "${_fence_pid}" >"${CTDB_GEN_DIR}/ctdb-fence.pid" 2>/dev/null || true
     fi
     start_ctdbd
-    # Startup sync is the first periodic iteration, fail-closed: LDAP
+    # Startup sync is the first reconcile, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
     # NAS-83: wait (bounded) for the people search to return entries
@@ -2140,7 +2151,7 @@ CTDB_EOF
     grep -q 'active nodes.*differ from /etc/ctdb/nodes active lines' "${tmp}/ctdb-partial.out" \
         || { cat "${tmp}/ctdb-partial.out" >&2; die "smoke: partial live set failed for the wrong reason"; }
 
-    # 4) Fence stops the periodic passdb sync loop and sets the fence flag.
+    # 4) Fence stops the subscribed passdb sync loop and sets the fence flag.
     fakebin="${tmp}/fake-fence-bin"
     mkdir -p "${fakebin}" "${tmp}/ctdb-fence"
     cat >"${fakebin}/pkill" <<PKILL_EOF
@@ -2190,7 +2201,7 @@ PGREP_EOF
         sleep 0.1
     done
     [[ "${dead}" == "1" ]] \
-        || die "smoke: fence did not terminate the periodic passdb sync loop"
+        || die "smoke: fence did not terminate the subscribed passdb sync loop"
     wait "${syncpid}" 2>/dev/null || true
     [[ -e "${tmp}/ctdb-fence/fenced" ]] \
         || die "smoke: fence did not write the fence flag"
@@ -3172,13 +3183,22 @@ smoke() {
         die "smoke: smokeuser2 SEES smokeuser's probe.txt (Private/%U isolation broken)"
     fi
     log "smoke: Private/%U isolation proven (smokeuser2 cannot see smokeuser's files)"
-    # Periodic sync proof (LDAP-first immediacy): the background
-    # run_member must complete at least one periodic iteration without
-    # LDAP errors (users came from LDAP, no restart needed).
-    sleep $(( ldap_sync_interval + 5 ))
-    grep -q "periodic LDAP sync ok" "${tmp}/smbd.log" \
-        || { tail -20 "${tmp}/smbd.log" >&2; die "smoke: no periodic LDAP sync completed (interval ${ldap_sync_interval}s)"; }
-    log "smoke: periodic LDAP sync proven (no-restart immediacy)"
+    # Subscription proof (LDAP-first immediacy): the persistent
+    # subscription's initial refresh burst must already have reconciled
+    # exactly once above (marker below) — users came from LDAP with no
+    # restart and no timer. Bounded wait for the async event only; a
+    # missing marker is loud.
+    _sync_seen=0
+    for _i in $(seq 1 $(( ldap_sync_interval + 15 ))); do
+        if grep -q "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null; then
+            _sync_seen=1
+            break
+        fi
+        sleep 1
+    done
+    (( _sync_seen == 1 )) \
+        || { tail -20 "${tmp}/smbd.log" >&2; die "smoke: no subscribed LDAP sync completed (initial refresh burst never reconciled)"; }
+    log "smoke: subscribed LDAP sync proven (no-restart immediacy, no timer)"
 
     # Negative proofs on the production keytab path (loud failures, no
     # silent success): missing and empty keytabs refuse loud through the
@@ -3429,30 +3449,32 @@ EOF
     fi
     log "smoke: good keytab still authenticates after the wrong-service failure"
 
-    # --- LDAP-first dynamic reconciliation proofs (periodic sync) -----
+    # --- LDAP-first dynamic reconciliation proofs (subscribed sync) ----
     # The host-side operator proxy applies admin LDAP modifies/deletes in
     # the throwaway LDAP container; Samba never holds the admin
     # credential.
     local ctl_dir="${DXP4800_SAMBA_SMOKE_CTL_DIR:-}"
     [[ -n "${ctl_dir}" && -d "${ctl_dir}" ]] \
-        || die "smoke: DXP4800_SAMBA_SMOKE_CTL_DIR is required (LDAP operator proxy for periodic-sync change proofs)"
-    local _i _pdb _grp_now _fail_before _fail_after=0 _ok_before _ok_after=0
+        || die "smoke: DXP4800_SAMBA_SMOKE_CTL_DIR is required (LDAP operator proxy for subscribed-sync change proofs)"
+    local _i _pdb _grp_now _down_before _down_after=0 _ok_before _ok_after=0
     local _grp_deny_out _disabled_out _departed_out
-    # 1) Periodic loop survival: stop the LDAP container (real outage),
-    # prove a loud failed iteration while smbd stays up and listening,
-    # then start LDAP again and prove sync + SMB recover on their own.
+    # 1) Subscription survival: stop the LDAP container (real outage).
+    # The dropped subscription must park DOWN loud (serving last-good
+    # state, no phantom reconcile) while smbd stays up and listening;
+    # after LDAP returns, exactly one explicit resubscribe trigger must
+    # resubscribe, and the refresh burst must reconcile exactly once.
     smoke_ldap_admin stop ""
-    _fail_before="$(grep -c "ERROR: periodic LDAP sync failed" "${tmp}/smbd.log" 2>/dev/null || true)"
-    [[ -n "${_fail_before}" ]] || _fail_before=0
+    _down_before="$(grep -c "serving last-good state until a resubscribe trigger arrives" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_down_before}" ]] || _down_before=0
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _fail_after="$(grep -c "ERROR: periodic LDAP sync failed" "${tmp}/smbd.log" 2>/dev/null || true)"
-        [[ -n "${_fail_after}" ]] || _fail_after=0
-        if (( _fail_after > _fail_before )); then break; fi
+        _down_after="$(grep -c "serving last-good state until a resubscribe trigger arrives" "${tmp}/smbd.log" 2>/dev/null || true)"
+        [[ -n "${_down_after}" ]] || _down_after=0
+        if (( _down_after > _down_before )); then break; fi
         sleep 1
     done
-    if (( _fail_after <= _fail_before )); then
+    if (( _down_after <= _down_before )); then
         tail -30 "${tmp}/smbd.log" >&2
-        die "smoke: periodic sync did not log a failure during the LDAP outage"
+        die "smoke: subscription did not park DOWN loud during the LDAP outage"
     fi
     kill -0 "${smbd_pid}" 2>/dev/null \
         || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: smbd exited during the LDAP outage (must keep serving)"; }
@@ -3460,27 +3482,28 @@ EOF
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: smbd stopped listening during the LDAP outage (must keep serving)"
     fi
-    log "smoke: periodic LDAP outage warns loud; smbd stays up and listening"
+    log "smoke: LDAP outage parks DOWN loud; smbd stays up and listening"
     smoke_ldap_admin start ""
-    _ok_before="$(grep -c "periodic LDAP sync ok" "${tmp}/smbd.log" 2>/dev/null || true)"
+    request_ldap_sync
+    _ok_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_before}" ]] || _ok_before=0
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _ok_after="$(grep -c "periodic LDAP sync ok" "${tmp}/smbd.log" 2>/dev/null || true)"
+        _ok_after="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
         [[ -n "${_ok_after}" ]] || _ok_after=0
         if (( _ok_after > _ok_before )); then break; fi
         sleep 1
     done
     if (( _ok_after <= _ok_before )); then
         tail -30 "${tmp}/smbd.log" >&2
-        die "smoke: periodic sync did not recover after the LDAP outage returned"
+        die "smoke: subscription did not resubscribe after the LDAP outage returned"
     fi
     printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser failed after LDAP recovered"
     timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
         || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
-    log "smoke: periodic sync loop survived the failure and recovered"
+    log "smoke: subscribed sync loop survived the failure and recovered"
 
-    # 2) Group membership change reflected by periodic sync (remove then
+    # 2) Group membership change reflected by subscribed sync (remove then
     # restore): Unix supplementary groups update and @smoke access follows.
     smoke_ldap_admin modify "dn: cn=smoke,ou=groups,${suffix}
 changetype: modify
@@ -3590,7 +3613,7 @@ sambaAcctFlags: [U          ]"
     KRB5CCNAME="${tmp}/reenabled.ccache" timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
         "//${fqdn}/smoke" -c 'ls' >"${tmp}/reenabled.out" 2>&1 \
         || { cat "${tmp}/reenabled.out" >&2; die "smoke: re-enabled smokeuser2 SMB login failed"; }
-    log "smoke: LDAP re-enable restores SMB access (periodic sync proven)"
+    log "smoke: LDAP re-enable restores SMB access (subscribed sync proven)"
 
     # 4) Deletion (departure): Unix account + passdb swept, Private
     # dir/data kept; the existing ticket no longer passes SMB and the KDC

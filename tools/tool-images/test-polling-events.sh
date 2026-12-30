@@ -320,6 +320,22 @@ case "${FAKE_LDAP_MODE:-burst}" in
 esac
 EOF
 chmod +x "${FAKEBIN}/ldapsearch"
+# Fake stdbuf: records the requested buffering flags, strips them, and
+# execs the real command. Proves the serving stream (and the preflight
+# probe) run ldapsearch unbuffered; the passthrough keeps the fake
+# ldapsearch behavior identical.
+export STDBUF_LOG="${TEST_TMP}/stdbuf-args.log"
+: >"${STDBUF_LOG}"
+cat >"${FAKEBIN}/stdbuf" <<'EOF'
+#!/usr/bin/env bash
+echo "stdbuf $*" >>"${STDBUF_LOG:?}"
+_args=()
+for _a in "$@"; do
+    case "${_a}" in -o*|-e*) continue ;; *) _args+=("${_a}") ;; esac
+done
+exec "${_args[@]}"
+EOF
+chmod +x "${FAKEBIN}/stdbuf"
 export FAKE_LDAP_COUNT="${TEST_TMP}/ldap-runs.log"
 : >"${FAKE_LDAP_COUNT}"
 SYNC_LOG="${TEST_TMP}/sync.log"
@@ -340,6 +356,15 @@ if (( $(wc -l <"${SYNC_LOG}") == 1 )); then
     ok "LDAP: one change burst reconciles exactly once"
 else
     bad "LDAP: $(wc -l <"${SYNC_LOG}") syncs for one burst (want 1)"
+fi
+# Regression (samba smoke 2026-12-30): ldapsearch block-buffers a pipe
+# and a healthy persist connection never closes to flush it, so the
+# burst must be delivered unbuffered — the stream has to run under
+# stdbuf -o0 -e0, never bare.
+if grep -q '^stdbuf -o0 -e0 ldapsearch' "${STDBUF_LOG}"; then
+    ok "LDAP: subscription stream runs ldapsearch unbuffered (stdbuf -o0 -e0)"
+else
+    bad "LDAP: stream did not run ldapsearch under stdbuf -o0 -e0 (log: $(cat "${STDBUF_LOG}" 2>/dev/null))"
 fi
 
 # Case B: disconnect with a reachable directory resubscribes at once.
