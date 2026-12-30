@@ -2001,6 +2001,8 @@ smoke_dump_sync_state() {
         # shellcheck disable=SC2002
         printf '%s\n' "${_tcp_tables}" | awk 'NR>1 && NF>=4 && $2 !~ /local/ {print $2, $3, $4}'
     fi
+    printf '%s\n' '--- ss established (Send-Q/Recv-Q + timers; nonzero Recv-Q = server sent, client not reading) ---'
+    ss -t -n -o state established 2>/dev/null || printf '<ss unavailable>\n'
     printf '%s\n' '--- ldap-subscribe.err ---'
     cat "${STATE_DIR}/ldap-subscribe.err" 2>/dev/null || printf '<unreadable>\n'
     printf '%s\n' '--- resubscribe fifo ---'
@@ -2020,6 +2022,27 @@ smoke_dump_sync_state() {
         printf '<udp tables unreadable or empty>\n'
     else
         printf '%s\n' "${_udp_tables}" | awk 'NR>1 && NF>=4 && $2 !~ /local/ {print $2, $3, $4}'
+    fi
+    # On-hang probes (bounded, best-effort): is the directory answering
+    # NEW connections while the stream sits silent? A working plain
+    # search with a hung stream means the stream's own connection is
+    # wedged (per-flow), not the server. A hung plain search means the
+    # server stopped answering new LDAP ops after the preflight.
+    printf '%s\n' '--- on-hang probes (bounded 8s) ---'
+    if ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+        timeout -k 2 8 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+        -H "${LDAP_URI}" -LLL -o ldif-wrap=no -o nettimeout=5 -b "${PEOPLE}" -s one dn ) >/dev/null 2>&1; then
+        printf 'PLAIN_DURING_HANG=ok\n'
+    else
+        printf 'PLAIN_DURING_HANG=failed\n'
+    fi
+    if ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+        timeout -k 2 8 stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+        -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
+        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 ) 2>/dev/null | grep -aq '^dn: '; then
+        printf 'SYNCZ1_DURING_HANG=ok\n'
+    else
+        printf 'SYNCZ1_DURING_HANG=failed\n'
     fi
     printf '%s\n' '--- end sync-state dump ---'
 }
