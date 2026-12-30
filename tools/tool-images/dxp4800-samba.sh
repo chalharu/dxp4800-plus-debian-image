@@ -2052,6 +2052,20 @@ smoke_dump_sync_state() {
     else
         printf 'SYNCZ1_DURING_HANG=failed\n'
     fi
+    # Debug trace of a fresh sync search during the hang (bounded 8s):
+    # shows exactly where the message flow stops (connect, TLS, bind,
+    # search, entries) — the tiebreaker between "server never answers
+    # sync" and "this one connection is wedged". Debug bytes to files
+    # (bounded, throwaway pod), last lines inline.
+    ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+        timeout -k 2 8 stdbuf -o0 -e0 ldapsearch -d 1 -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+        -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
+        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 ) \
+        >"${STATE_DIR}/syncz1-debug.out" 2>"${STATE_DIR}/syncz1-debug.err" || true
+    printf '%s\n' '--- syncz1 debug tail (stdout) ---'
+    tail -n 15 "${STATE_DIR}/syncz1-debug.out" 2>/dev/null || printf '<unreadable>\n'
+    printf '%s\n' '--- syncz1 debug tail (stderr) ---'
+    tail -n 30 "${STATE_DIR}/syncz1-debug.err" 2>/dev/null || printf '<unreadable>\n'
     printf '%s\n' '--- end sync-state dump ---'
 }
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
