@@ -1969,7 +1969,7 @@ smoke_dump_sync_state() {
     # /proc scan: no ps/pgrep dependency (slim images may lack procps).
     # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
     # idle persist read (pipe_wait) vs a missing process.
-    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables
+    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables _udp_tables
     _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop.pid' 2>/dev/null | head -n 1 || true)"
     printf '%s\n' '--- smoke sync-state dump ---'
     printf 'pidfile: %s\n' "${_pidfile:-<none>}"
@@ -1986,7 +1986,8 @@ smoke_dump_sync_state() {
             _wch="$(cat "${_p}/wchan" 2>/dev/null || true)"
             _ppid="$(awk '/^PPid:/{print $2}' "${_p}/status" 2>/dev/null || true)"
             printf 'pid %s ppid=%s state=%s wchan=%s :: %s\n' "${_p#/proc/}" "${_ppid:-?}" "${_st:-?}" "${_wch:-?}" "${_cmd}"
-            printf '  fds: %s\n' "$(ls -l "${_p}/fd" 2>/dev/null | awk '/socket:/{printf "%s ", $NF}' || true)"
+            printf '  fds: %s\n' "$(ls -l "${_p}/fd" 2>/dev/null | awk '/socket:|pipe:/{printf "%s ", $NF}' || true)"
+            printf '  stack: %s\n' "$(tr '\n' ' ' <"${_p}/stack" 2>/dev/null || true)"
             _found=1
             ;;
         esac
@@ -1998,12 +1999,28 @@ smoke_dump_sync_state() {
         printf '<tcp tables unreadable or empty>\n'
     else
         # shellcheck disable=SC2002
-        printf '%s\n' "${_tcp_tables}" | awk 'NR>1 && NF>=4 {print $2, $3, $4}'
+        printf '%s\n' "${_tcp_tables}" | awk 'NR>1 && NF>=4 && $2 !~ /local/ {print $2, $3, $4}'
     fi
     printf '%s\n' '--- ldap-subscribe.err ---'
     cat "${STATE_DIR}/ldap-subscribe.err" 2>/dev/null || printf '<unreadable>\n'
     printf '%s\n' '--- resubscribe fifo ---'
     ls -l "${STATE_DIR}/ldap-sync.req" 2>/dev/null || printf '<missing>\n'
+    printf '%s\n' '--- name resolution (hosts/resolv/nsswitch/getent) ---'
+    grep -a . /etc/hosts 2>/dev/null | grep -aF "${WANT_FQDN:-nas.smoke.test}" || printf '<fqdn missing from /etc/hosts>\n'
+    cat /etc/resolv.conf 2>/dev/null || printf '<no resolv.conf>\n'
+    grep -a '^hosts:' /etc/nsswitch.conf 2>/dev/null || printf '<no nsswitch hosts line>\n'
+    if command -v getent >/dev/null 2>&1; then
+        timeout -k 2 5 getent hosts "${WANT_FQDN:-nas.smoke.test}" 2>&1 || printf '<getent failed or timed out>\n'
+    else
+        printf '<no getent>\n'
+    fi
+    printf '%s\n' '--- udp sockets ---'
+    _udp_tables="$(cat /proc/net/udp 2>/dev/null; cat /proc/net/udp6 2>/dev/null)"
+    if [[ -z "${_udp_tables}" ]]; then
+        printf '<udp tables unreadable or empty>\n'
+    else
+        printf '%s\n' "${_udp_tables}" | awk 'NR>1 && NF>=4 && $2 !~ /local/ {print $2, $3, $4}'
+    fi
     printf '%s\n' '--- end sync-state dump ---'
 }
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
