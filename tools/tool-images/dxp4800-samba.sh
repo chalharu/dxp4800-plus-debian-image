@@ -1969,7 +1969,7 @@ smoke_dump_sync_state() {
     # /proc scan: no ps/pgrep dependency (slim images may lack procps).
     # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
     # idle persist read (pipe_wait) vs a missing process.
-    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid
+    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables
     _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop.pid' 2>/dev/null | head -n 1 || true)"
     printf '%s\n' '--- smoke sync-state dump ---'
     printf 'pidfile: %s\n' "${_pidfile:-<none>}"
@@ -1993,7 +1993,13 @@ smoke_dump_sync_state() {
     done
     (( _found == 1 )) || printf '<no ldap sync processes>\n'
     printf '%s\n' '--- tcp sockets (01=ESTABLISHED 02=SYN_SENT) ---'
-    grep -ah . /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '{print $2, $3, $4}' || printf '<no tcp table>\n'
+    _tcp_tables="$(cat /proc/net/tcp 2>/dev/null; cat /proc/net/tcp6 2>/dev/null)"
+    if [[ -z "${_tcp_tables}" ]]; then
+        printf '<tcp tables unreadable or empty>\n'
+    else
+        # shellcheck disable=SC2002
+        printf '%s\n' "${_tcp_tables}" | awk 'NR>1 && NF>=4 {print $2, $3, $4}'
+    fi
     printf '%s\n' '--- ldap-subscribe.err ---'
     cat "${STATE_DIR}/ldap-subscribe.err" 2>/dev/null || printf '<unreadable>\n'
     printf '%s\n' '--- resubscribe fifo ---'

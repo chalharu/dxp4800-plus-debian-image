@@ -155,7 +155,8 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
     // PNN (line index) stays stable for both generations across the
     // overlap window and every later switch.
     // Event-channel contract with the in-container peers watcher
-    // (dxp4800-samba.sh watch_ctdb_peers): every running generation
+    // (the file-share member entrypoint's watch_ctdb_peers): every
+    // running generation
     // owns `peers.fifo.<gen-id>` in this directory and holds it open
     // while blocking on reads; after the rename below, the producer
     // notifies every present FIFO so each generation reloads exactly
