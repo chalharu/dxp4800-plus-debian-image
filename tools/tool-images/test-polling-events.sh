@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# NAS-89 + NAS-90 acceptance: no unjustified periodic polling; state
-# changes arrive via events.
+# Event-driven supervision acceptance (NAS-89/90 follow-up, 2026-12-30
+# mandate): no periodic sleeps, no --timeout wakeups. Every serving
+# loop blocks on a genuine event channel:
 #
-# NAS-89 (heimdal KDC): the entrypoint must not TCP-probe on a period;
-# the KDC process is supervised with wait, and startup readiness is
-# checked exactly once. Proves (static) the periodic probe is gone and
-# (dynamic) a KDC stop injected as a dead supervised process is
-# detected loud via wait.
+#   peers watch  — per-generation FIFO, producer-notified on rewrite
+#   fence        — log-stream EOF (daemon death) + CTDB event-script
+#                  POKEs (degraded ticks); reads block, EOF is death
+#   LDAP sync    — persistent refreshAndPersist subscription +
+#                  resubscribe trigger FIFO when DOWN
 #
-# NAS-90 (samba): peers / LDAP-sync / fence wakes are event-first
-# (inotifywait); the only remaining sleeps are documented missed-event
-# fallbacks. Proves (static) no bare sleep poll remains in the serving
-# paths and (dynamic) each wait helper returns on a filesystem change
-# event instead of its timeout.
+# Static part proves no inotifywait/--timeout/sleep remains in the
+# serving paths; dynamic part fires each event path (node change,
+# daemon stop, LDAP change) plus disconnect/reconnect with a single
+# reconcile, all with fakes — never against production daemons.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PASS=0
@@ -20,10 +20,12 @@ FAIL=0
 ok() { PASS=$((PASS + 1)); echo "ok   - $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL - $1"; }
 
-# --- NAS-89 static: periodic TCP probe is gone, wait supervises --------
+SAMBA="${SCRIPT_DIR}/dxp4800-samba.sh"
 HEIMDAL="${SCRIPT_DIR}/dxp4800-heimdal.sh"
+
+# --- NAS-89 (unchanged): no periodic probe, wait supervises ----------
 RUN_BODY="$(awk '/^run_heimdal\(\)/,/^}/' "${HEIMDAL}")"
-if (( $(grep -cF 'sleep 60' <<<"${RUN_BODY}" || true) > 0 )); then
+if grep -q 'sleep 60' <<<"${RUN_BODY}"; then
     bad "NAS-89: run_heimdal still sleeps on a period"
 else
     ok "NAS-89: no periodic sleep probe in run_heimdal"
@@ -33,23 +35,14 @@ if (( $(grep -cF "wait \"\${kdc_pid}\"" <<<"${RUN_BODY}" || true) > 0 )); then
 else
     bad "NAS-89: no wait supervision of the KDC process"
 fi
-# The single startup readiness probe (bounded `for` retry) is the only
-# port check; the daemonize guard runs it once more only when the
-# starter pid is already gone. What matters: no probe sits in a loop.
-# (Strip comments and quoted strings: the loud daemonize message
-# itself contains the word "while".)
 CODE_BODY="$(sed 's/#.*//; s/"[^"]*"//g' <<<"${RUN_BODY}")"
-if (( $(grep -cwE 'while|until' <<<"${CODE_BODY}" || true) > 0 )); then
-    bad "NAS-89: run_heimdal still contains a loop (probe or otherwise)"
+if grep -qwE 'while|until' <<<"${CODE_BODY}"; then
+    bad "NAS-89: run_heimdal still contains a loop"
 elif (( $(grep -E '\bfor\b' <<<"${CODE_BODY}" | grep -cv 'seq' || true) > 0 )); then
     bad "NAS-89: run_heimdal has an unbounded for loop"
 else
     ok "NAS-89: run_heimdal is loop-free (one startup probe, then wait)"
 fi
-
-# --- NAS-89 dynamic: injected KDC stop is detected via wait ------------
-# (fail-before: the old code only noticed a dead KDC at the next 60s
-# port probe; pass-after: the supervising wait returns at once.)
 (sleep 30) &
 FAKE_KDC=$!
 sleep 0.2
@@ -70,192 +63,413 @@ else
     fi
 fi
 
-# --- NAS-90 static: no unjustified sleep polls in serving paths --------
-# Scope is the three serving loops the mandate names (peers watch,
-# LDAP sync, fence monitor). Bounded startup waits (ldap_wait,
-# arming, smoke/test doubles) are one-time readiness, not periodic
-# polling, and are out of scope here.
-SAMBA="${SCRIPT_DIR}/dxp4800-samba.sh"
-# The old peers poll signature ('sleep 2') must not appear in serving
-# code; the one remaining occurrence is a smoke sequencing delay.
-SLEEP2_OWNERS="$(awk '
-    /^[a-z_0-9]+\(\)/ { fn = $0; sub(/\(\).*/, "", fn) }
-    /^[[:space:]]*sleep 2([[:space:]]|$)/ { print fn }
-' "${SAMBA}")"
-if [[ -z "${SLEEP2_OWNERS}" ]]; then
-    ok "NAS-90: bare 'sleep 2' peers poll is gone"
-elif [[ "${SLEEP2_OWNERS}" =~ ^smoke ]] && (( $(wc -l <<<"${SLEEP2_OWNERS}") == 1 )); then
-    ok "NAS-90: 'sleep 2' survives only as a smoke sequencing delay"
-else
-    bad "NAS-90: bare 'sleep 2' poll remains in: ${SLEEP2_OWNERS//$'\n'/,}"
-fi
-# func_range <func>: print the body's line range for containment checks.
-func_range() {
-    awk -v fn="$1" '
-        $0 ~ "^" fn "\(\)" { start = NR; in_fn = 1; next }
-        in_fn && /^\}/ { print start "-" NR; exit }
-    ' "${SAMBA}"
-}
-# sleep_in_func <sleep-pattern> <only-func>: every match must sit
-# inside <only-func> (the documented missed-event fallback).
-sleep_in_func() {
-    local pat="$1" only="$2" range bad=0 n
-    range="$(func_range "${only}")"
-    local lo="${range%-*}" hi="${range#*-}"
-    while IFS= read -r ln; do
-        n="${ln%%:*}"
-        if (( n < lo || n > hi )); then
-            echo "unjustified '${pat}' at ${SAMBA}:${n} (outside ${only} ${range})" >&2
-            bad=$((bad + 1))
-        fi
-    done < <(grep -nE "${pat}" "${SAMBA}" || true)
-    return "${bad}"
-}
-if sleep_in_func '^[[:space:]]*sleep 5([[:space:]]|$)' 'fence_wait_event'; then
-    ok "NAS-90: 'sleep 5' survives only as the fence fallback backstop"
-else
-    bad "NAS-90: 'sleep 5' remains outside the fence fallback"
-fi
-if sleep_in_func 'sleep "\$\{ldap_sync_interval\}"' 'ldap_sync_wait_event'; then
-    ok "NAS-90: interval sleep survives only as the sync fallback backstop"
-else
-    bad "NAS-90: interval sleep remains outside the sync fallback"
-fi
-# Serving loops must not sleep directly. watch_ctdb_peers and
-# run_member are checked whole; fence_on_ctdb_lock_loss keeps one
-# bounded startup-arming sleep, so only its serving `while true` loop
-# is checked (the arming wait is one-time readiness, like the KDC's).
-for loop_fn in watch_ctdb_peers run_member; do
+# --- static proof: no timers in the serving paths --------------------
+for f in "${SAMBA}" "${HEIMDAL}"; do
+    if grep -q 'inotifywait' "${f}"; then
+        bad "no-inotify design violated: inotifywait referenced in $(basename "${f}")"
+    else
+        ok "no inotifywait in $(basename "${f}")"
+    fi
+    if grep -q -- '--timeout' "${f}"; then
+        bad "--timeout periodic wakeup remains in $(basename "${f}")"
+    else
+        ok "no --timeout wakeup in $(basename "${f}")"
+    fi
+done
+# Serving loops must never sleep; every remaining sleep is a bounded
+# one-shot (startup arming/readiness, kill-escalation settle) or lives
+# in the smoke/test harness — never a supervision period.
+for loop_fn in watch_ctdb_peers fence_serve_events ldap_sync_serve run_subscribed_stream spawn_ctdb_log_holder drain_fifo_fd drain_reqfifo; do
     body="$(awk -v fn="${loop_fn}" '
         $0 ~ "^" fn "\(\)" { in_fn = 1; next }
         in_fn && /^\}/ { exit }
         in_fn { print }
     ' "${SAMBA}")"
     if (( $(grep -cE '^[[:space:]]*sleep [0-9]' <<<"${body}" || true) > 0 )); then
-        bad "NAS-90: ${loop_fn} still sleeps directly (must wait on events)"
+        bad "event loop ${loop_fn} still sleeps (must block on events)"
     else
-        ok "NAS-90: ${loop_fn} sleeps no more (event wait only)"
+        ok "event loop ${loop_fn} never sleeps"
     fi
 done
-fence_serving="$(awk '
-    /^fence_on_ctdb_lock_loss\(\)/ { in_fn = 1; next }
-    in_fn && /^[[:space:]]*while true; do/ { in_loop = 1; next }
-    in_loop && /^\}/ && !in_case { exit }
-    in_loop { print }
-' "${SAMBA}")"
-if (( $(grep -cE '^[[:space:]]*sleep [0-9]' <<<"${fence_serving}" || true) > 0 )); then
-    bad "NAS-90: fence serving loop still sleeps directly (must wait on events)"
-else
-    ok "NAS-90: fence serving loop sleeps no more (event wait only)"
-fi
-for fn in peers_wait_event fence_wait_event ldap_sync_wait_event; do
-    if (( $(grep -A12 "^${fn}()" "${SAMBA}" | grep -c 'inotifywait' || true) > 0 )); then
-        ok "NAS-90: ${fn} wakes on inotify events"
-    else
-        bad "NAS-90: ${fn} has no inotify event path"
-    fi
-done
+echo "--- remaining sleeps (all bounded one-shot/test-harness, for the record) ---"
+grep -nE '^[[:space:]]*sleep [0-9]' "${SAMBA}" || true
+grep -nE '^[[:space:]]*sleep [0-9]' "${HEIMDAL}" || true
+echo "--- end of sleep inventory ---"
 
-# --- NAS-90 dynamic: wakes fire on change events -----------------------
+# --- dynamic tests: source the entrypoint with stubs -----------------
 # shellcheck disable=SC1090
 source "${SAMBA}"
-CTDB_TMP="$(mktemp -d)"
-export CTDB_BASE="${CTDB_TMP}/ctdb"
+CTDB_BASE="$(mktemp -d)/ctdb"
+export CTDB_BASE
 mkdir -p "${CTDB_BASE}"
-STATE_TMP="$(mktemp -d)"
-export STATE_DIR="${STATE_TMP}/state"
+export CTDB_GEN_ID="testgen"
+export CTDB_SELF_IP="10.0.9.9"
+DXP4800_CTDB_NODES_FILE="$(mktemp -d)/nodes"
+export DXP4800_CTDB_NODES_FILE
+printf '10.0.9.9\n' >"${DXP4800_CTDB_NODES_FILE}"
+STATE_DIR="$(mktemp -d)/state"
+export STATE_DIR
 mkdir -p "${STATE_DIR}"
-export LDAP_SYNC_TRIGGER="${STATE_DIR}/ldap-sync.trigger"
-: >"${LDAP_SYNC_TRIGGER}"
-export ldap_sync_interval=60
+# shellcheck disable=SC2034
+# Read by the sourced desired_ctdb_nodes (empty cluster config for tests).
+CTDB_CONFIGURED_NODES=()
+export SUFFIX="dc=test,dc=invalid"
+export PEOPLE="ou=people,${SUFFIX}"
+export READER_DN="cn=reader,${SUFFIX}"
+export LDAP_READ_PASS="test"
+export LDAP_URI="ldaps://127.0.0.1:636"
+export LDAP_CONF="${STATE_DIR}/ldap.conf"
+: >"${LDAP_CONF}"
+export CTDB_FENCE_FLAG="${STATE_DIR}/fence/flag"
 export SYNC_STATE="${STATE_DIR}/dxp4800-ldap-users.txt"
 : >"${SYNC_STATE}"
-: >"${CTDB_BASE}/peers"
 
-# Test double for inotifywait (host has no inotify-tools): blocks until
-# a watched file/dir changes or --timeout elapses, like the real tool.
-inotifywait() {
-    local timeout="" paths=() skip_next=0 a
-    for a in "$@"; do
-        if (( skip_next == 1 )); then skip_next=0; continue; fi
-        case "${a}" in
-            --timeout) skip_next=0; want_timeout=1 ;;
-            -e) skip_next=1 ;;
-            -*) : ;;
-            *)
-                if [[ "${want_timeout:-}" == "1" ]]; then
-                    timeout="${a}"; want_timeout=0
-                else
-                    paths+=("${a}")
-                fi
-                ;;
-        esac
-    done
-    timeout="${timeout:-30}"
-    local before="" after="" end=$((SECONDS + timeout))
-    before="$(snapshot_paths "${paths[@]}")"
+TEST_TMP="$(mktemp -d)"
+FAKEBIN="${TEST_TMP}/fakebin"
+mkdir -p "${FAKEBIN}"
+export PATH="${FAKEBIN}:/usr/bin:/bin"
+
+# Fake ctdb: reloadnodes appends to a journal; status prints whatever
+# the mode file says (healthy vs UNHEALTHY words).
+cat >"${FAKEBIN}/ctdb" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "reloadnodes" ]]; then
+    echo "reloadnodes $(date +%s%N)" >>"${FAKE_CTDB_JOURNAL:?}"
+    exit 0
+fi
+if [[ "$1" == "status" ]]; then
+    cat "${FAKE_CTDB_STATUS:?}"
+    exit 0
+fi
+echo "unexpected ctdb args: $*" >&2
+exit 99
+EOF
+chmod +x "${FAKEBIN}/ctdb"
+export FAKE_CTDB_JOURNAL="${TEST_TMP}/ctdb-journal.log"
+: >"${FAKE_CTDB_JOURNAL}"
+export FAKE_CTDB_STATUS="${TEST_TMP}/ctdb-status.txt"
+printf 'Number of nodes:1\npnn:0 10.0.9.9 OK\n' >"${FAKE_CTDB_STATUS}"
+
+# Bounded helper: wait up to N seconds for a file to gain lines.
+wait_for_lines() { # $1 file, $2 min-lines, $3 timeout-s
+    local end=$((SECONDS + $3))
     while (( SECONDS < end )); do
-        sleep 0.05
-        after="$(snapshot_paths "${paths[@]}")"
-        if [[ "${after}" != "${before}" ]]; then
-            return 0 # event wake
+        if (( $(wc -l <"$1" 2>/dev/null || echo 0) >= $2 )); then
+            return 0
         fi
+        sleep 0.2
     done
-    return 2 # timeout (real inotifywait reports timeout distinctly)
-}
-snapshot_paths() {
-    local p
-    for p in "$@"; do
-        if [[ -f "${p}" ]]; then
-            stat -c '%n %Y %s' "${p}" 2>/dev/null || echo "missing ${p}"
-        elif [[ -d "${p}" ]]; then
-            find "${p}" -mindepth 1 -exec stat -c '%n %Y %s' {} + 2>/dev/null | sort
-            echo "dir ${p}"
-        fi
-    done
+    return 1
 }
 
-event_wake_ok() { # $1 desc, $2 helper-call, $3 path-to-change
-    local desc="$1" helper="$2" changepath="$3"
-    local start elapsed rc=0
-    ( "${helper}" ) &
-    local waiter=$!
+# --- peers: producer notify wakes the watcher, exactly once ---------
+printf '10.0.0.1\n' >"${CTDB_BASE}/peers"
+watch_ctdb_peers >>"${TEST_TMP}/peers-watch.log" 2>&1 &
+PEERS_WATCHER=$!
+sleep 0.5
+# The initial pass reconciles the seed (desired has 10.0.0.1+self, the
+# nodes file has self only) without any producer action.
+if wait_for_lines "${FAKE_CTDB_JOURNAL}" 1 10; then
+    ok "peers: initial pass reconciles at startup with no event"
+else
+    bad "peers: no initial reconcile (journal: $(cat "${FAKE_CTDB_JOURNAL}" 2>/dev/null))"
+fi
+BEFORE_RELOADS="$(wc -l <"${FAKE_CTDB_JOURNAL}")"
+printf '10.0.0.1\n10.0.0.2\n' >"${CTDB_BASE}/peers"
+# Producer-style notify: open read-write (never blocks), write, close.
+PEERS_FIFO="${CTDB_BASE}/peers.fifo.${CTDB_GEN_ID}"
+exec {notify_fd}<>"${PEERS_FIFO}"
+printf '\n' >&"${notify_fd}"
+exec {notify_fd}>&-
+if wait_for_lines "${FAKE_CTDB_JOURNAL}" $((BEFORE_RELOADS + 1)) 10; then
+    ok "peers: producer notify wakes exactly one reconcile"
+else
+    bad "peers: no reconcile after producer notify"
+fi
+sleep 1
+AFTER_RELOADS="$(wc -l <"${FAKE_CTDB_JOURNAL}")"
+if (( AFTER_RELOADS == BEFORE_RELOADS + 1 )); then
+    ok "peers: quiet afterwards (no spurious wakes, no polling)"
+else
+    bad "peers: ${AFTER_RELOADS} reloads, want $((BEFORE_RELOADS + 1)) (spurious wake or poll?)"
+fi
+NODES_CONTENT="$(cat "${DXP4800_CTDB_NODES_FILE}")"
+if [[ "${NODES_CONTENT}" == "$(printf '10.0.9.9\n10.0.0.1\n10.0.0.2')" ]]; then
+    ok "peers: newcomer appended after the acknowledged slot (PNN stable)"
+else
+    bad "peers: nodes content wrong: ${NODES_CONTENT//$'\n'/,}"
+fi
+kill "${PEERS_WATCHER}" 2>/dev/null || true
+wait "${PEERS_WATCHER}" 2>/dev/null || true
+
+# --- fence: POKEs verify, EOF means death -----------------------------
+ctdb_switch_overlap() { return 1; }
+FENCE_LOG="${TEST_TMP}/fence.log"
+: >"${FENCE_LOG}"
+fence_local_samba_writes() { echo "FENCED $(date +%s%N)" >>"${FENCE_LOG}"; return 0; }
+
+MON_FIFO="${TEST_TMP}/mon.fifo"
+mkfifo -m 600 "${MON_FIFO}"
+# Hold the write end read-write like the log holder does: the
+# monitor's read-only open then succeeds immediately, and closing
+# this end later delivers EOF. (O_WRONLY would block here until the
+# reader opens; read-write never does.)
+exec {holder_w}<>"${MON_FIFO}"
+exec {mon_fd}<"${MON_FIFO}"
+
+# Case A: three consecutive unhealthy POKEs fence exactly once.
+printf 'Number of nodes:1\npnn:0 10.0.9.9 UNHEALTHY\n' >"${FAKE_CTDB_STATUS}"
+( exec {holder_w}>&- 2>/dev/null; fence_serve_events "${mon_fd}" >>"${TEST_TMP}/fence-serve.log" 2>&1 ) &
+FENCE_SERVE=$!
+for _i in 1 2 3; do
+    exec {poke_w}>"${MON_FIFO}"
+    printf 'POKE unhealthy monitor count=%s\n' "${_i}" >&"${poke_w}"
+    exec {poke_w}>&-
     sleep 0.3
-    echo "change" >>"${changepath}"
-    start="${SECONDS}"
-    set +e
-    wait "${waiter}"
-    rc=$?
-    set -e
-    elapsed=$((SECONDS - start))
-    # Event wake: returns well before the 30s/60s/5s timeout scale.
-    if (( elapsed < 4 )); then
-        ok "NAS-90: ${desc} fired on the change event (${elapsed}s)"
+done
+if wait_for_lines "${FENCE_LOG}" 1 10; then
+    ok "fence: three unhealthy POKEs verify-and-fence"
+else
+    bad "fence: no fence after three unhealthy POKEs"
+fi
+FENCE_RC=0
+wait "${FENCE_SERVE}" 2>/dev/null || FENCE_RC=$?
+if (( FENCE_RC == 1 )); then
+    ok "fence: serving loop exits 1 after fencing"
+else
+    bad "fence: serving loop exit code wrong after fence (${FENCE_RC})"
+fi
+
+# Case B: log lines are discarded, never verified.
+exec {mon_fd2}<"${MON_FIFO}"
+( exec {holder_w}>&- 2>/dev/null; fence_serve_events "${mon_fd2}" >>"${TEST_TMP}/fence-serve2.log" 2>&1 ) &
+FENCE_SERVE2=$!
+exec {log_w}>"${MON_FIFO}"
+printf '2026-01-01 ctdb eventd[1]: monitor event OK\n' >&"${log_w}"
+printf '2026-01-01 ctdbd[1]: recovery finished\n' >&"${log_w}"
+exec {log_w}>&-
+sleep 1
+if kill -0 "${FENCE_SERVE2}" 2>/dev/null; then
+    ok "fence: log lines do not fence and do not kill the loop"
+else
+    bad "fence: loop died on plain log lines"
+fi
+kill "${FENCE_SERVE2}" 2>/dev/null || true
+wait "${FENCE_SERVE2}" 2>/dev/null || true
+exec {mon_fd2}>&- 2>/dev/null || true
+
+# Case C: EOF (holder gone = daemon gone) ends the loop with 0.
+exec {mon_fd3}<"${MON_FIFO}"
+( exec {holder_w}>&- 2>/dev/null; fence_serve_events "${mon_fd3}" >>"${TEST_TMP}/fence-serve3.log" 2>&1; echo "rc=$?" >>"${TEST_TMP}/fence-serve3.rc" ) &
+FENCE_SERVE3=$!
+sleep 0.5
+# Close every writer: the test holder and (no event script running).
+exec {holder_w}>&-
+sleep 0.5
+if wait_for_lines "${TEST_TMP}/fence-serve3.rc" 1 10; then
+    if grep -q 'rc=0' "${TEST_TMP}/fence-serve3.rc"; then
+        ok "fence: log-stream EOF (daemon death) returns 0"
     else
-        bad "NAS-90: ${desc} did not fire on the event (${elapsed}s, rc=${rc})"
+        bad "fence: EOF path returned wrong code: $(cat "${TEST_TMP}/fence-serve3.rc")"
     fi
-}
+else
+    bad "fence: loop did not end on log-stream EOF"
+    kill "${FENCE_SERVE3}" 2>/dev/null || true
+fi
+wait "${FENCE_SERVE3}" 2>/dev/null || true
 
-event_wake_ok "peers watch" peers_wait_event "${CTDB_BASE}/peers"
-event_wake_ok "LDAP sync watch" ldap_sync_wait_event "${LDAP_SYNC_TRIGGER}"
-event_wake_ok "fence watch" fence_wait_event "${CTDB_BASE}/peers"
+# --- LDAP: subscription delivers, disconnect resubscribes ------------
+# Fake ldapsearch: behavior from FAKE_LDAP_MODE; counts invocations.
+cat >"${FAKEBIN}/ldapsearch" <<'EOF'
+#!/usr/bin/env bash
+echo "run $(date +%s%N) $*" >>"${FAKE_LDAP_COUNT:?}"
+case "${FAKE_LDAP_MODE:-burst}" in
+    burst)
+        printf 'dn: uid=alice,ou=people,dc=test,dc=invalid\n\n'
+        printf 'dn: uid=bob,ou=people,dc=test,dc=invalid\n\n'
+        printf 'dn: cn=devs,ou=groups,dc=test,dc=invalid\n\n'
+        exit 0
+        ;;
+    silent-exit) exit 0 ;;
+    flap-once)
+        # First subscription drops at once (idle-timeout shape);
+        # later ones are held open (healthy silence), like a real
+        # refreshAndPersist connection.
+        if (( $(wc -l <"${FAKE_LDAP_COUNT:?}") >= 2 )); then
+            sleep 30
+        fi
+        exit 0
+        ;;
+    preflight-ok)
+        printf 'dn: uid=alice,ou=people,dc=test,dc=invalid\n\n'
+        printf '# SyncInfoValue = refreshDone\n'
+        exit 0
+        ;;
+    preflight-bad)
+        echo "ldapsearch: critical extension is unavailable" >&2
+        exit 12
+        ;;
+esac
+EOF
+chmod +x "${FAKEBIN}/ldapsearch"
+export FAKE_LDAP_COUNT="${TEST_TMP}/ldap-runs.log"
+: >"${FAKE_LDAP_COUNT}"
+SYNC_LOG="${TEST_TMP}/sync.log"
+: >"${SYNC_LOG}"
+sync_cycle() { echo "SYNC $(date +%s%N)" >>"${SYNC_LOG}"; return "${STUB_SYNC_RC:-0}"; }
+ldap_search() { return "${STUB_LDAP_PROBE_RC:-0}"; }
+export -f sync_cycle ldap_search
+export STUB_SYNC_RC=0 STUB_LDAP_PROBE_RC=0
 
-# request_ldap_sync is the explicit event path for the sync loop.
-rm -f "${LDAP_SYNC_TRIGGER}"
+# Case A: one change burst reconciles exactly once.
+export FAKE_LDAP_MODE=burst
+if ( run_subscribed_stream >>"${TEST_TMP}/sub-a.log" 2>&1 ); then
+    ok "LDAP: stream end returns 0"
+else
+    bad "LDAP: stream end returned nonzero"
+fi
+if (( $(wc -l <"${SYNC_LOG}") == 1 )); then
+    ok "LDAP: one change burst reconciles exactly once"
+else
+    bad "LDAP: $(wc -l <"${SYNC_LOG}") syncs for one burst (want 1)"
+fi
+
+# Case B: disconnect with a reachable directory resubscribes at once.
+export FAKE_LDAP_MODE=flap-once
+export STUB_LDAP_PROBE_RC=0
+: >"${SYNC_LOG}"
+: >"${FAKE_LDAP_COUNT}"
+REQFIFO="$(ldap_sync_reqfifo)"
+[[ -p "${REQFIFO}" ]] || mkfifo -m 600 "${REQFIFO}"
+( ldap_sync_serve "${REQFIFO}" >>"${TEST_TMP}/serve-b.log" 2>&1 ) &
+SERVE_B=$!
+if wait_for_lines "${FAKE_LDAP_COUNT}" 2 10; then
+    ok "LDAP: disconnect resubscribes immediately when directory is reachable"
+else
+    bad "LDAP: no immediate resubscribe (runs: $(wc -l <"${FAKE_LDAP_COUNT}"))"
+fi
+sleep 2
+if (( $(wc -l <"${FAKE_LDAP_COUNT}") == 2 )); then
+    ok "LDAP: resubscribed stream parks quietly (no spin)"
+else
+    bad "LDAP: subscribe attempts kept growing ($(wc -l <"${FAKE_LDAP_COUNT}") runs — polling?)"
+fi
+kill "${SERVE_B}" 2>/dev/null || true
+wait "${SERVE_B}" 2>/dev/null || true
+
+# Case C: unreachable directory parks DOWN until a trigger arrives.
+export STUB_LDAP_PROBE_RC=1
+: >"${FAKE_LDAP_COUNT}"
+( ldap_sync_serve "${REQFIFO}" >>"${TEST_TMP}/serve-c.log" 2>&1 ) &
+SERVE_C=$!
+if wait_for_lines "${TEST_TMP}/serve-c.log" 1 10 && grep -q 'serving last-good state' "${TEST_TMP}/serve-c.log"; then
+    ok "LDAP: unreachable directory parks DOWN serving last-good state"
+else
+    bad "LDAP: no DOWN park on unreachable directory"
+fi
+sleep 1
+RUNS_BEFORE_TRIGGER="$(wc -l <"${FAKE_LDAP_COUNT}")"
 request_ldap_sync
-if [[ -e "${LDAP_SYNC_TRIGGER}" ]]; then
-    ok "NAS-90: request_ldap_sync signals the sync trigger"
+if wait_for_lines "${FAKE_LDAP_COUNT}" $((RUNS_BEFORE_TRIGGER + 1)) 10; then
+    ok "LDAP: resubscribe trigger wakes exactly one retry"
 else
-    bad "NAS-90: request_ldap_sync did not create the trigger"
+    bad "LDAP: trigger did not wake a resubscribe"
+fi
+sleep 2
+if (( $(wc -l <"${FAKE_LDAP_COUNT}") == RUNS_BEFORE_TRIGGER + 1 )); then
+    ok "LDAP: DOWN loop stays parked without further triggers (no timer)"
+else
+    bad "LDAP: DOWN loop retried without a trigger (periodic?)"
+fi
+kill "${SERVE_C}" 2>/dev/null || true
+wait "${SERVE_C}" 2>/dev/null || true
+
+# Case D: preflight proves the control, loud when missing.
+export FAKE_LDAP_MODE=preflight-ok
+if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-ok.log" 2>&1 ); then
+    ok "LDAP: preflight accepts a working subscription"
+else
+    bad "LDAP: preflight rejected a working subscription"
+fi
+export FAKE_LDAP_MODE=preflight-bad
+if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-bad.log" 2>&1 ); then
+    bad "LDAP: preflight accepted a directory without sync support"
+else
+    ok "LDAP: preflight fails loud without the sync control"
 fi
 
-# merge keeps PNN slots stable when the event adds a peer (no reorder).
-MERGED="$(merge_ctdb_nodes "$(printf '10.0.0.1\n')" "$(printf '10.0.0.1\n10.0.0.2\n')")"
-if [[ "${MERGED}" == "$(printf '10.0.0.1\n10.0.0.2')" ]]; then
-    ok "NAS-90: event-added peer appends without reordering PNN slots"
+# --- event script: counts unhealthy ticks, pokes at three ------------
+GEN_DIR="${TEST_TMP}/gen"
+mkdir -p "${GEN_DIR}"
+EVT_FIFO="${TEST_TMP}/evt.fifo"
+mkfifo -m 600 "${EVT_FIFO}"
+SCRIPT_BAKED="${TEST_TMP}/health-notify.sh"
+sed -e "s|@CTDB_GEN_DIR@|${GEN_DIR}|g" -e "s|@CTDB_MON_FIFO@|${EVT_FIFO}|g" "${SCRIPT_DIR}/10-dxp4800-fence-health.script" >"${SCRIPT_BAKED}"
+chmod +x "${SCRIPT_BAKED}"
+exec {evt_hold}<>"${EVT_FIFO}"
+export PATH="${FAKEBIN}:/usr/bin:/bin"
+if "${SCRIPT_BAKED}" startup; then
+    ok "event script: non-monitor events are a no-op success"
 else
-    bad "NAS-90: merge reordered slots: ${MERGED//$'\n'/,}"
+    bad "event script: non-monitor event failed"
 fi
+printf 'Number of nodes:1\npnn:0 10.0.9.9 UNHEALTHY\n' >"${FAKE_CTDB_STATUS}"
+"${SCRIPT_BAKED}" monitor
+"${SCRIPT_BAKED}" monitor
+if IFS= read -t 5 -r POKE_LINE <&"${evt_hold}"; then
+    bad "event script: poked before the third tick (line: ${POKE_LINE})"
+else
+    ok "event script: silent on the first two unhealthy ticks"
+fi
+"${SCRIPT_BAKED}" monitor
+if IFS= read -t 5 -r POKE_LINE <&"${evt_hold}"; then
+    if [[ "${POKE_LINE}" == POKE* ]]; then
+        ok "event script: third consecutive unhealthy tick pokes (${POKE_LINE})"
+    else
+        bad "event script: poke line malformed: ${POKE_LINE}"
+    fi
+else
+    bad "event script: no poke on the third unhealthy tick"
+fi
+printf 'Number of nodes:1\npnn:0 10.0.9.9 OK\n' >"${FAKE_CTDB_STATUS}"
+"${SCRIPT_BAKED}" monitor
+if [[ -f "${GEN_DIR}/health-notify.state" ]]; then
+    bad "event script: healthy tick did not reset the count"
+else
+    ok "event script: healthy tick resets the count"
+fi
+# A failing ctdb binary must never fail the event.
+cat >"${FAKEBIN}/ctdb" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "${FAKEBIN}/ctdb"
+if "${SCRIPT_BAKED}" monitor; then
+    ok "event script: always exits 0 (never fails a cluster event)"
+else
+    bad "event script: nonzero exit with a failing ctdb"
+fi
+
+# --- request path: explicit trigger reaches the FIFO -----------------
+# The reader must hold the FIFO open before the writer writes: a byte
+# written with no holding reader is lost with the writer's close, and
+# a later open-for-read would block forever on the trigger that
+# already came and went. The production loop holds its end for life.
+STATE_DIR_SAVED="${STATE_DIR}"
+export STATE_DIR="${TEST_TMP}/reqstate"
+mkdir -p "${STATE_DIR}"
+mkfifo -m 600 "$(ldap_sync_reqfifo)"
+exec {req_hold}<>"$(ldap_sync_reqfifo)"
+( request_ldap_sync ) &
+sleep 0.5
+if IFS= read -t 5 -r _req <&"${req_hold}"; then
+    ok "request_ldap_sync: explicit trigger reaches the FIFO"
+else
+    bad "request_ldap_sync: no byte arrived"
+fi
+wait 2>/dev/null || true
+exec {req_hold}>&- 2>/dev/null || true
+export STATE_DIR="${STATE_DIR_SAVED}"
 
 echo "polling-events: ${PASS} passed, ${FAIL} failed"
 (( FAIL == 0 ))

@@ -62,7 +62,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssl \
         iproute2 \
         procps \
-        inotify-tools \
         acl \
         attr \
         ca-certificates \
@@ -70,7 +69,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && test "$(dpkg-query -W -f='${Version}' passwd)" = "1:4.20.5-1"
 COPY dxp4800-samba.sh /usr/local/sbin/dxp4800-samba
-RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
+COPY 10-dxp4800-fence-health.script /usr/local/sbin/10-dxp4800-fence-health.script
+RUN chmod 0755 /usr/local/sbin/dxp4800-samba /usr/local/sbin/10-dxp4800-fence-health.script \
     && mkdir -p /var/lib/samba /etc/samba/keytab \
     && chmod 0700 /var/lib/samba
 # Samba's own privilege model: smbd must start as root to switch to each

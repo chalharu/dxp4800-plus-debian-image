@@ -25,12 +25,14 @@
 # passdb entry are removed so SMB denies (including Kerberos tickets),
 # while its Private dir/data stay; re-enabling restores the Unix login
 # and passdb. Sync runs at startup
-# (first iteration, fail-closed) and then on change events
-# (NAS-90: inotify trigger + ldap_sync_interval missed-event backstop;
-# each iteration isolated in a subshell; an LDAP outage after startup
-# warns loud and keeps serving the last good state, then recovers on a
-# later event — SMB never falls with LDAP), while a startup outage
-# fails loud (never serve empty shares).
+# (first iteration, fail-closed) and then on change events only: the
+# sync loop holds a persistent LDAP search subscription (refreshAndPersist)
+# and reconciles once per change burst it delivers. No interval, no
+# timeout, no poll. An LDAP outage after startup warns loud and keeps
+# serving the last good state; resubscription is event-driven (a
+# disconnect triggers one probe, a trigger FIFO wakes a DOWN loop) —
+# SMB never falls with LDAP, while a startup outage fails loud (never
+# serve empty shares).
 #
 # The keytab is produced by the KDC app and mounted read-only at
 # /etc/samba/keytab/nas.keytab (the shared keytab_host_dir; KDC writes
@@ -169,10 +171,9 @@ require_site() {
         disabled|ntlmv2-only) : ;;
         *) die "ntlm_auth must be 'disabled' or 'ntlmv2-only' (got '${ntlm_auth}')" ;;
     esac
-    ldap_sync_interval="${ldap_sync_interval:-60}"
-    [[ "${ldap_sync_interval}" =~ ^[0-9]+$ ]] || die "ldap_sync_interval must be an integer number of seconds"
-    (( ldap_sync_interval >= 10 && ldap_sync_interval <= 3600 )) \
-        || die "ldap_sync_interval must be 10..3600 seconds (got ${ldap_sync_interval})"
+    # No sync interval: LDAP sync is purely event-driven (persistent
+    # subscription + trigger FIFO). A leftover ldap_sync_interval knob
+    # is ignored, never paced on.
     [[ "${WANT_DOMAIN}" =~ ^[A-Z0-9]{1,15}$ ]] || die "domain must be 1-15 uppercase alphanumerics"
     [[ "${WANT_REALM}" =~ ^[A-Z0-9][A-Z0-9.-]*$ ]] || die "realm must be uppercase DNS"
     [[ "${WANT_FQDN}" == *.* ]] || die "server_fqdn must be an FQDN"
@@ -767,13 +768,170 @@ EOF
 
 # -------------------------------------------------------------- main path --
 
+# Resubscribe trigger FIFO. A byte written here wakes a DOWN sync
+# loop (LDAP was unreachable) to retry its subscription. The writer
+# opens read-write and never blocks; the loop reads only while DOWN.
+# Trigger sources are operator/host actions (echo into the FIFO) or a
+# future LDAP-side hook — change delivery itself needs no trigger:
+# the persistent subscription below carries every LDAP change live.
+ldap_sync_reqfifo() {
+    printf '%s/ldap-sync.req' "${STATE_DIR}"
+}
+
 request_ldap_sync() {
-    # NAS-90: event path for the LDAP sync loop (lifecycle/converge or an
-    # LDAP-change hook touches the trigger so the next sync runs now
-    # instead of waiting for the missed-event backstop).
-    : >>"${STATE_DIR}/ldap-sync.trigger" 2>/dev/null \
-        || : >"${STATE_DIR}/ldap-sync.trigger" 2>/dev/null \
-        || log "WARN: cannot signal the LDAP sync trigger"
+    local fifo _w
+    fifo="$(ldap_sync_reqfifo)"
+    if [[ ! -p "${fifo}" ]]; then
+        log "WARN: LDAP resubscribe channel is missing (${fifo} is not a FIFO)"
+        return 0
+    fi
+    if exec {_w}<>"${fifo}" 2>/dev/null; then
+        printf '\n' >&"${_w}" \
+            || log "WARN: cannot signal the LDAP resubscribe channel"
+        exec {_w}>&- 2>/dev/null || true
+    else
+        log "WARN: cannot open the LDAP resubscribe channel"
+    fi
+}
+
+# Drain stale bytes queued on a FIFO path (best effort, nonblocking):
+# a trigger that arrived while the loop was subscribed must not fire
+# a phantom resubscribe later. Never blocks, never sleeps.
+drain_reqfifo() { # $1 = fifo path
+    local _f="$1" _d _b
+    exec {_d}<>"${_f}" 2>/dev/null || return 0
+    while IFS= read -t 0 -r _b <&"${_d}" 2>/dev/null; do
+        IFS= read -r _b <&"${_d}" 2>/dev/null || break
+    done
+    exec {_d}>&- 2>/dev/null || true
+}
+
+# One-shot directory reachability probe (bounded, like every startup
+# probe): decides whether a dropped subscription is worth resubscribing
+# immediately or the loop must park DOWN. Never a loop, never a timer.
+ldap_probe_once() {
+    ldap_search -b "${PEOPLE}" -s base dn >/dev/null 2>&1
+}
+
+# Persistent change subscription (RFC 4533 refreshAndPersist): the
+# directory pushes every person/group change down this connection, so
+# the loop below reconciles on delivery instead of on a timer. The
+# initial refresh burst triggers exactly one full reconcile (it IS the
+# current state); reconnects likewise start from a full refresh. No
+# sizelimit, no nettimeout, no client-side idle kill: an idle
+# subscription is healthy silence, and any disconnect surfaces as EOF.
+# Deliberately requests no attributes (1.1): the stream is only the
+# wake-up; every reconcile re-reads the authoritative ledger itself.
+ldap_sync_serve() { # $1 = resubscribe trigger FIFO path; the serving loop, extracted for testing
+    # The serving half of the LDAP sync loop. Blocks on the
+    # subscription stream; on disconnect probes once and either
+    # resubscribes immediately (refresh burst reconciles once) or
+    # parks DOWN until an explicit resubscribe trigger arrives. No
+    # timer, no poll — a quiet directory is healthy silence, and an
+    # unreachable one keeps serving last-good state loudly.
+    local _reqfifo="${1:?}" _stream_rc=0 _req="" _req_hold=""
+    # Hold the trigger FIFO open read-write for the loop's lifetime: a
+    # trigger byte written while nobody reads would be lost with the
+    # writer's close, and a bare open-for-read could then block
+    # forever on a trigger that already came and went. The held end
+    # queues every byte; each DOWN episode below opens (immediate —
+    # a writer is always present) and reads one.
+    exec {_req_hold}<>"${_reqfifo}" \
+        || die "cannot hold LDAP resubscribe channel ${_reqfifo} open (refusing unwatched serving)"
+    while true; do
+        # The `||` capture keeps the nonzero stream end from tripping
+        # errexit.
+        _stream_rc=0
+        run_subscribed_stream || _stream_rc=$?
+        if (( _stream_rc == 2 )); then
+            break
+        fi
+        if ldap_probe_once; then
+            log "LDAP subscription dropped while the directory is reachable; resubscribing"
+            continue
+        fi
+        log "ERROR: LDAP unreachable; serving last-good state until a resubscribe trigger arrives (${_reqfifo})"
+        drain_reqfifo "${_reqfifo}"
+        if [[ ! -p "${_reqfifo}" ]]; then
+            die "LDAP resubscribe channel lost (refusing unwatched serving)"
+        fi
+        if IFS= read -r _req <"${_reqfifo}"; then
+            log "resubscribe triggered; retrying the LDAP subscription"
+        else
+            die "LDAP resubscribe channel lost (refusing unwatched serving)"
+        fi
+    done
+}
+
+run_subscribed_stream() {
+    # The pipeline's right side runs in a subshell, so it communicates
+    # via exit code only (exit, never return): 0 = stream ended
+    # (disconnect; the caller probes and resubscribes or parks DOWN),
+    # 2 = fenced stop requested.
+    local line _drain _sync_rc=0 _fenced=0
+    LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" \
+        -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no \
+        -E sync=rp -b "${SUFFIX}" -s sub \
+        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 \
+        2>"${STATE_DIR}/ldap-subscribe.err" | {
+        set +e
+        while IFS= read -r line; do
+            # One full reconcile per change burst: whatever else is
+            # already queued belongs to the same burst (overflow
+            # collapses to a single pass), so drain it first.
+            while IFS= read -t 0 -r _drain 2>/dev/null; do
+                IFS= read -r _drain 2>/dev/null || break
+            done
+            if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
+                log "ERROR: CTDB fence flag present; stopping LDAP sync"
+                _fenced=1
+                break
+            fi
+            # Each reconcile runs in its own subshell with errexit
+            # active (the outer `set +e` allows capturing the status
+            # instead of exiting the stream): a die/exit or unguarded
+            # failure kills only that attempt. The failure is loud and
+            # the next change event retries; serving never stops.
+            ( set -e; sync_cycle )
+            _sync_rc=$?
+            if (( _sync_rc == 0 )); then
+                log "periodic LDAP sync ok"
+            else
+                log "ERROR: periodic LDAP sync failed (keeping previous state; will retry on next change event)"
+            fi
+        done
+        (( _fenced == 1 )) && exit 2
+        exit 0
+    }
+}
+
+# Startup preflight: prove a real refreshAndPersist subscription works
+# with the reader credentials (RFC 4533) — one bounded attempt, never a
+# retry loop. A sizelimit of 1 keeps it short: the server either accepts
+# the sync control (entries flow, or the connection stays open and the
+# timeout ends it) or rejects it immediately (critical extension
+# unavailable). Loud and fail-closed — without the control there is no
+# event path, and polling is not an acceptable substitute.
+ldap_sync_preflight() {
+    command -v ldapsearch >/dev/null 2>&1 \
+        || die "ldapsearch is missing (no subscription path without it; refusing unwatched serving)"
+    local _probe_out="" _probe_rc=0
+    if _probe_out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 15 ldapsearch -x \
+        -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
+        -LLL -o ldif-wrap=no -E sync=rp -b "${SUFFIX}" -s sub -z 1 \
+        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 2>&1)"; then
+        _probe_rc=0
+    else
+        _probe_rc=$?
+    fi
+    if (( _probe_rc == 0 )) || (( _probe_rc == 124 )); then
+        log "directory supports persistent sync subscription (RFC 4533 refreshAndPersist)"
+        return 0
+    fi
+    if grep -qiE 'critical extension|unavailable|unsupported.*control|unknown.*control' <<<"${_probe_out}"; then
+        die "directory rejects the sync request control (RFC 4533 refreshAndPersist unavailable; refusing unwatched serving)"
+    fi
+    die "subscription probe failed (rc=${_probe_rc}; refusing unwatched serving): ${_probe_out:0:500}"
 }
 
 sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)
@@ -847,6 +1005,40 @@ write_ctdb_config() {
         "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
         "${CTDB_GEN_DIR}/pid" "${CTDB_GEN_DIR}" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs for generation ${CTDB_GEN_ID}"
+    # Node-local event channels (per-container /run, never the shared
+    # state volume): the daemon logs to the log FIFO, the holder
+    # archives it and forwards the stream to the monitor FIFO, and the
+    # CTDB event script pokes the monitor FIFO on unhealthy ticks. The
+    # monitor reads; a missing channel fails loud (req: no event path,
+    # no quiet serving).
+    for _fifo in "${CTDB_LOG_FIFO}" "${CTDB_MON_FIFO}"; do
+        if [[ -e "${_fifo}" && ! -p "${_fifo}" ]]; then
+            die "ctdb event channel ${_fifo} exists and is not a FIFO (refusing a non-event path)"
+        fi
+        if [[ ! -p "${_fifo}" ]]; then
+            mkfifo -m 600 "${_fifo}" \
+                || die "cannot create ctdb event FIFO ${_fifo} (no event path without it)"
+        fi
+    done
+    # Health notifier: runs inside CTDB's own event system on every
+    # monitor tick and pokes the monitor FIFO after 3 consecutive
+    # unhealthy ticks (counted in the generation state file). Advisory
+    # only — it always exits 0 and never fails a cluster event; the
+    # monitor verifies with its own status read before fencing.
+    if [[ -f "${DXP4800_CTDB_EVENT_SCRIPT_SRC:-/usr/local/sbin/10-dxp4800-fence-health.script}" ]]; then
+        mkdir -p /etc/ctdb/events.d 2>/dev/null \
+            || die "cannot create CTDB event script dir (no event path without it)"
+        sed -e "s|@CTDB_GEN_DIR@|${CTDB_GEN_DIR}|g" \
+            -e "s|@CTDB_MON_FIFO@|${CTDB_MON_FIFO}|g" \
+            "${DXP4800_CTDB_EVENT_SCRIPT_SRC:-/usr/local/sbin/10-dxp4800-fence-health.script}" \
+            > /etc/ctdb/events.d/10-dxp4800-fence-health.script \
+            || die "cannot install CTDB health notifier (no event path without it)"
+        chmod 0755 /etc/ctdb/events.d/10-dxp4800-fence-health.script \
+            || die "cannot chmod CTDB health notifier (no event path without it)"
+        log "CTDB health notifier installed: /etc/ctdb/events.d/10-dxp4800-fence-health.script (state ${CTDB_GEN_DIR}/health-notify.state)"
+    else
+        die "CTDB health notifier source is missing (no degraded-event path without it; refusing unwatched serving)"
+    fi
     mapfile -t CTDB_NODES < <(desired_ctdb_nodes)
     (( ${#CTDB_NODES[@]} > 0 )) || die "CTDB node list is empty"
     [[ " ${CTDB_NODES[*]} " == *" ${CTDB_SELF_IP} "* ]] \
@@ -870,7 +1062,7 @@ EOF
     chmod 644 /etc/ctdb/ctdb.tunables
     cat > /etc/ctdb/ctdb.conf <<EOF
 [logging]
- location = file:${CTDB_GEN_DIR}/ctdb.log
+ location = file:${CTDB_LOG_FIFO}
  log level = NOTICE
 [cluster]
  transport = tcp
@@ -887,6 +1079,11 @@ EOF
 EOF
     chmod 644 /etc/ctdb/ctdb.conf
     # Read back the generated cluster definition (never start on stale/empty).
+    # The log location MUST be the event FIFO (monitor death detection
+    # depends on the daemon holding this writer); a file here would
+    # silently unwire the fence.
+    grep -q "^ location = file:${CTDB_LOG_FIFO}$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks FIFO log location (fence death detection unwired)"
     grep -q . /etc/ctdb/nodes || die "CTDB nodes file is empty"
     grep -qx "${CTDB_SELF_IP}" /etc/ctdb/nodes \
         || die "CTDB nodes file lacks this generation IP ${CTDB_SELF_IP}"
@@ -940,105 +1137,88 @@ merge_ctdb_nodes() { # $1 = last acknowledged file content, $2 = desired active 
     printf '%s' "${out%$'\n'}"
 }
 
-peers_wait_event() {
-    # NAS-90: event-driven wake for the peers watch (inotify on the
-    # shared peers file and the acknowledged nodes file). The 30s
-    # --timeout is a documented missed-event backstop (inotify queue
-    # overflow / shared-volume notification loss), not the driver:
-    # every real change wakes immediately via the filesystem event.
-    # Without inotifywait the fallback poll is loud and documented.
-    if command -v inotifywait >/dev/null 2>&1; then
-        local _watch=()
-        [[ -e "${CTDB_BASE}/peers" ]] && _watch+=("${CTDB_BASE}/peers")
-        [[ -e /etc/ctdb/nodes ]] && _watch+=(/etc/ctdb/nodes)
-        if (( ${#_watch[@]} == 0 )); then
-            _watch=("${CTDB_BASE}" /etc/ctdb)
-        fi
-        inotifywait -qq -e modify,close_write,moved_to,create,delete --timeout 30 "${_watch[@]}" 2>/dev/null || true
-    else
-        log "WARN: inotifywait missing; peers watch uses the documented 10s fallback poll"
-        sleep 10
-    fi
+# Drain whatever is already queued on an event FIFO's read fd: a burst
+# of queued notifications reconciles once (overflow collapses to a
+# single pass), and stale bytes from an earlier generation never cause
+# a phantom wake. A plain nonblocking check, never a timed wait.
+drain_fifo_fd() { # $1 = fd number
+    local _fd="$1" _
+    while IFS= read -t 0 -r _ <&"${_fd}" 2>/dev/null; do
+        IFS= read -r _ <&"${_fd}" 2>/dev/null || break
+    done
 }
 
-fence_wait_event() {
-    # NAS-90: event-first wake for the fence (ctdb socket/config
-    # change, plus the shared peers dir feeding desired_ctdb_nodes);
-    # the 5s --timeout is a documented staleness bound, not a poll
-    # driver: ctdb exposes no blocking health notification, so
-    # socket/config events wake early and the timeout catches silent
-    # daemon death.
-    if command -v inotifywait >/dev/null 2>&1; then
-        local _fw=() _d
-        for _d in /run/ctdb /etc/ctdb "${CTDB_BASE:-}"; do
-            [[ -n "${_d}" && -e "${_d}" ]] && _fw+=("${_d}")
-        done
-        if (( ${#_fw[@]} == 0 )); then
-            log "WARN: fence watch paths missing; using the documented 5s fallback poll"
-            sleep 5
-            return 0
-        fi
-        inotifywait -qq -e modify,close_write,moved_to,create,delete,attrib --timeout 5 "${_fw[@]}" 2>/dev/null || true
-    else
-        log "WARN: inotifywait missing; fence watch uses the documented 5s fallback poll"
-        sleep 5
-    fi
-}
-
-ldap_sync_wait_event() {
-    # NAS-90: event-first wake for the LDAP sync (explicit
-    # request_ldap_sync trigger or SYNC_STATE ledger change); the
-    # ldap_sync_interval --timeout is the documented missed-event
-    # backstop (LDAP offers no local change feed on this host).
-    if command -v inotifywait >/dev/null 2>&1; then
-        inotifywait -qq -e modify,close_write,moved_to,create --timeout "${ldap_sync_interval}" "${LDAP_SYNC_TRIGGER}" "${STATE_DIR}" 2>/dev/null || true
-    else
-        log "WARN: inotifywait missing; LDAP sync uses the documented ${ldap_sync_interval}s fallback poll"
-        sleep "${ldap_sync_interval}"
-    fi
+# Per-generation peers event FIFO. The lifecycle (write_ctdb_peers_file
+# on the host) notifies every present peers.fifo.* after rewriting the
+# shared peers file — the producer explicitly signals, and every
+# running generation wakes on its own FIFO. No watcher, no timeout,
+# no poll: open/read block in the kernel until a notification arrives.
+peers_event_fifo() {
+    printf '%s/peers.fifo.%s' "${CTDB_BASE}" "${CTDB_GEN_ID}"
 }
 
 watch_ctdb_peers() {
     # A generation started earlier must learn about the new peer through
     # the shared state volume without being restarted; reloadnodes makes
     # both CTDB daemons see the two-node cluster for the blue/green window.
-    local last="" cur merged="" reload_out=""
+    local last="" cur merged="" reload_out="" fifo
+    # The acknowledged-nodes path is overridable for tests (production
+    # always uses /etc/ctdb/nodes); the shared peers file never is.
+    local _nodes_file="${DXP4800_CTDB_NODES_FILE:-/etc/ctdb/nodes}"
+    fifo="$(peers_event_fifo)"
+    if [[ -e "${fifo}" && ! -p "${fifo}" ]]; then
+        die "peers event channel ${fifo} exists and is not a FIFO (refusing to watch a non-event path)"
+    fi
+    if [[ ! -p "${fifo}" ]]; then
+        mkfifo -m 600 "${fifo}" \
+            || die "cannot create peers event FIFO ${fifo} (no event path without it)"
+    fi
+    # Open read-write: the open never blocks (no writer needed), while
+    # reads still block until a notification arrives. Our own write end
+    # stays open so a transient writer close never delivers a spurious
+    # EOF; only queued bytes wake us.
+    exec {_peers_fd}<>"${fifo}" \
+        || die "cannot open peers event FIFO ${fifo} (no event path without it)"
+    # Stale bytes queued by an earlier generation reconcile once below
+    # via the initial pass; drain them so they cannot wake us twice.
+    drain_fifo_fd "${_peers_fd}"
     # Seed from the on-disk nodes file (what the daemon last
     # acknowledged): a reloadnodes failure below reverts the file to
     # this so the mismatch — and the retry — survives the next event.
-    last="$(cat /etc/ctdb/nodes 2>/dev/null || true)"
-    # NAS-90: reconcile on filesystem events (peers_wait_event below),
-    # never on a bare sleep poll. peers_wait_event blocks on inotify;
-    # the first iteration below runs immediately, then each wake
-    # re-reconciles.
-    local _first_peers=1
+    last="$(cat "${_nodes_file}" 2>/dev/null || true)"
+    # The first pass runs immediately (startup state), every later pass
+    # runs only on a producer notification.
+    local _first_peers=1 _line
     while true; do
         if (( _first_peers == 1 )); then
             _first_peers=0
         else
-            peers_wait_event
+            IFS= read -r _line <&"${_peers_fd}" \
+                || die "peers event channel lost (read failed; refusing unwatched serving)"
+            # A burst of queued notifications reconciles once.
+            drain_fifo_fd "${_peers_fd}"
         fi
         cur="$(desired_ctdb_nodes 2>/dev/null || true)"
         [[ -n "${cur}" ]] || continue
         merged="$(merge_ctdb_nodes "${last}" "${cur}")"
-        if ! cmp -s <(printf '%s\n' "${merged}") /etc/ctdb/nodes 2>/dev/null; then
-            if ! { printf '%s\n' "${merged}" > /etc/ctdb/nodes.tmp \
-                && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+        if ! cmp -s <(printf '%s\n' "${merged}") "${_nodes_file}" 2>/dev/null; then
+            if ! { printf '%s\n' "${merged}" > "${_nodes_file}.tmp" \
+                && mv -f "${_nodes_file}.tmp" "${_nodes_file}"; }; then
                 log "ERROR: CTDB peer node update write failed (shared peers file)"
                 continue
             fi
             if reload_out="$(timeout -k 5 10 ctdb reloadnodes 2>&1)"; then
-                log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < /etc/ctdb/nodes)"
+                log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < "${_nodes_file}")"
                 last="${merged}"
             else
                 log "ERROR: CTDB reloadnodes failed after shared peers update (will retry): $(printf '%s' "${reload_out}" | head -c 300)"
                 # Revert the on-disk file to the last reloaded
-                # content: without this the next poll sees the file
+                # content: without this the next event sees the file
                 # already matching (via cmp) and concludes the update
                 # is done, so the daemon keeps the stale list
                 # forever and the retry never happens.
-                if ! { printf '%s\n' "${last}" > /etc/ctdb/nodes.tmp \
-                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                if ! { printf '%s\n' "${last}" > "${_nodes_file}.tmp" \
+                    && mv -f "${_nodes_file}.tmp" "${_nodes_file}"; }; then
                     log "ERROR: CTDB peer node revert failed (shared peers file)"
                 fi
                 continue
@@ -1055,6 +1235,12 @@ start_ctdbd() {
         return 0
     fi
     command -v ctdbd >/dev/null 2>&1 || die "ctdbd missing from image (cluster lock cannot be enforced)"
+    # The daemon logs to the log FIFO (ctdb.conf [logging] location):
+    # it blocks opening the FIFO until the holder reads it, so the
+    # holder must exist first. The holder archives to the generation
+    # logfile and forwards the stream to the monitor FIFO; its death
+    # (EOF) is how the fence learns of a silent daemon death.
+    spawn_ctdb_log_holder
     # ctdbd has no command-line cluster options in modern CTDB: it
     # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
     timeout -k 5 15 ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
@@ -1287,8 +1473,9 @@ ctdb_cluster_fully_healthy() {
 }
 
 # Gate the first (startup) passdb write on a responsive cluster lock AND on
-# fence state: the fence monitor starts only afterwards, so an
-# unconditional startup sync could write against a dead cluster. A failing
+# fence state: the fence monitor is already running (started before
+# ctdbd), so an unconditional startup sync could write against a dead
+# cluster. A failing
 # ctdb status refuses startup loudly instead of syncing blind. A fence
 # flag left by a previous lock-loss fence in this generation's dir has a
 # documented way back (ninth-review finding 2, bar raised by tenth-review
@@ -1362,13 +1549,86 @@ ctdb_switch_overlap() {
     [[ "${age}" -ge 0 && "${age}" -lt 900 ]]
 }
 
+# Node-local CTDB monitor channel. ctdbd logs to CTDB_LOG_FIFO; the
+# log holder (tee, spawned below) archives every line to CTDB_GEN_DIR's
+# ctdb.log and forwards the stream to CTDB_MON_FIFO, which this monitor
+# reads. ctdbd's death closes its log writer, the holder sees EOF and
+# exits, and the monitor's read returns EOF: silent death is detected by
+# the kernel delivering EOF, never by polling. The CTDB event script
+# (10-dxp4800-fence-health, installed by write_ctdb_config) pokes the
+# monitor FIFO on unhealthy monitor ticks so a live-but-degraded daemon
+# is also observed through CTDB's own event system.
+CTDB_LOG_FIFO="/run/samba/ctdb-log.fifo"
+CTDB_MON_FIFO="/run/samba/ctdb-mon.fifo"
+CTDB_LOG_HOLDER_PID_FILE="/run/samba/ctdb-log-holder.pid"
+
+# Spawn the ctdb log holder: archives the daemon's log FIFO to the
+# generation logfile and forwards the stream to the monitor FIFO.
+# Called once from start_ctdbd (before ctdbd opens the log FIFO);
+# the monitor only reads. Idempotent via the pid file: a holder
+# already forwarding (smoke rerun in one container) is reused, never
+# duplicated (duplicate tees would split the stream).
+spawn_ctdb_log_holder() {
+    local _holder="" _logfile="${CTDB_GEN_DIR}/ctdb.log"
+    if [[ -s "${CTDB_LOG_HOLDER_PID_FILE}" ]]; then
+        _holder="$(cat "${CTDB_LOG_HOLDER_PID_FILE}" 2>/dev/null || true)"
+        if [[ "${_holder}" =~ ^[0-9]+$ ]] && kill -0 "${_holder}" 2>/dev/null; then
+            log "ctdb log holder already running (pid ${_holder}); reusing"
+            return 0
+        fi
+    fi
+    for _fifo in "${CTDB_LOG_FIFO}" "${CTDB_MON_FIFO}"; do
+        if [[ -e "${_fifo}" && ! -p "${_fifo}" ]]; then
+            die "ctdb event channel ${_fifo} exists and is not a FIFO (refusing a non-event path)"
+        fi
+        if [[ ! -p "${_fifo}" ]]; then
+            mkfifo -m 600 "${_fifo}" \
+                || die "cannot create ctdb event FIFO ${_fifo} (no event path without it)"
+        fi
+    done
+    # The shell opens the tee redirections in the forked child, so the
+    # spawn itself never blocks: tee waits for ctdbd to open the log
+    # FIFO, and the monitor FIFO is opened read-write (never blocks).
+    # tee -a: a second holder (smoke rerun in one container) appends
+    # instead of truncating the archived log. (stdout IS the monitor
+    # FIFO — no >/dev/null after the 1<> redirect, or the forwarding
+    # would be lost.)
+    tee -a "${_logfile}" <"${CTDB_LOG_FIFO}" 1<>"${CTDB_MON_FIFO}" 2>/dev/null &
+    _holder=$!
+    echo "${_holder}" >"${CTDB_LOG_HOLDER_PID_FILE}" 2>/dev/null \
+        || die "cannot record ctdb log holder pid (refusing unwatched serving)"
+    log "ctdb log holder started (pid ${_holder}): ${CTDB_LOG_FIFO} -> ${_logfile} + ${CTDB_MON_FIFO}"
+}
+
 fence_on_ctdb_lock_loss() {
-    local st unhealthy=0 armed=0 tries=0 overlap_logged=0
-    # Wait for the first healthy status after smbd starts (Samba's event
-    # script legitimately reports UNHEALTHY during startup). Only then
+    local st armed=0 tries=0 overlap_logged=0
+    # The log holder must exist before ctdbd opens its log FIFO (the
+    # daemon blocks opening a FIFO with no reader): spawn it here, so
+    # this monitor owns the whole event chain it waits on.
+    spawn_ctdb_log_holder
+    # Open the monitor FIFO read-only: the open blocks only until the
+    # log holder (spawned by start_ctdbd below, before ctdbd starts)
+    # opens its write end. ctdbd cannot be dead yet — it starts after
+    # this monitor — so the wait always terminates: either the holder
+    # appears, or the entrypoint dies starting ctdbd and takes this
+    # monitor with it. Reads then block until a log line or a health
+    # poke arrives, and EOF arrives exactly when every writer is gone
+    # (holder death = daemon death, see below). A read-only open is
+    # essential: a read-write open would hold our own write end and
+    # mask the death EOF forever.
+    exec {_mon_fd}<"${CTDB_MON_FIFO}" \
+        || die "cannot open ctdb monitor FIFO ${CTDB_MON_FIFO} (no event path without it)"
+    # Stale bytes from an earlier holder in this container reconcile
+    # once below via verification; drain them so they cannot wake us.
+    drain_fifo_fd "${_mon_fd}"
+    # Wait for the first healthy status (Samba's event script
+    # legitimately reports UNHEALTHY during startup, and ctdbd itself
+    # may still be starting: the holder was just spawned). Only then
     # arm the fence; persistent lock loss still fences loudly. A switch
-    # overlap defers arming instead of fencing the join.
-    while [[ "${tries}" -lt 60 ]]; do
+    # overlap defers arming instead of fencing the join. Bounded
+    # one-time readiness, never periodic supervision: the loop below
+    # runs purely on events once armed.
+    while [[ "${tries}" -lt 180 ]]; do
         sleep 1
         if ctdb_switch_overlap; then
             if [[ "${overlap_logged}" -eq 0 ]]; then
@@ -1387,41 +1647,59 @@ fence_on_ctdb_lock_loss() {
         fi
     done
     if [[ "${armed}" != 1 ]]; then
-        log "ERROR: CTDB did not reach healthy status within 60s; fencing local Samba writes + passdb sync"
+        log "ERROR: CTDB did not reach healthy status within 180s; fencing local Samba writes + passdb sync"
         fence_local_samba_writes
         exit 1
     fi
-    while true; do
-        # NAS-90: event-first wake (socket/config change); the 5s
-        # --timeout is a documented staleness bound, not a poll driver.
-        fence_wait_event
-        if ! pgrep -x ctdbd >/dev/null 2>&1; then
-            log "ERROR: CTDB cluster lock loss (ctdbd gone); fencing local Samba writes + passdb sync and exiting loud"
-            fence_local_samba_writes
-            exit 1
-        fi
+    # Serving reads happen here; EOF (every writer gone) returns 0 and
+    # the caller runs the death path. Only the log holder is permanent,
+    # so EOF means it exited, which happens only when ctdbd closes its
+    # log (death) or is killed.
+    if fence_serve_events "${_mon_fd}"; then
+        log "ERROR: CTDB log stream ended (ctdbd gone); fencing local Samba writes + passdb sync and exiting loud"
+        fence_local_samba_writes
+        exit 1
+    else
+        exit 1
+    fi
+}
+
+fence_serve_events() { # $1 = monitor FIFO fd; 0 = EOF (daemon gone), 1 = fenced
+    # The serving half of the fence monitor, extracted for testing.
+    # Every wake is a genuine event: a POKE line from the CTDB health
+    # script, or a log line forwarded by the holder (discarded — log
+    # text is not a health signal). Each POKE verifies the cluster once
+    # with its own status read; three consecutive unhealthy verifies
+    # fence. A quiet healthy cluster produces no wakes and needs none.
+    local _mfd="${1:?}" _line st unhealthy=0
+    while IFS= read -r _line <&"${_mfd}"; do
+        case "${_line}" in
+            POKE*) ;;
+            *) continue ;;
+        esac
         if ctdb_switch_overlap; then
             log "CTDB switch overlap active; suppressing fence while the join settles (unhealthy=${st:-unknown}, 15min bound)"
             unhealthy=0
             continue
         fi
-        if ! st="$(timeout -k 5 10 ctdb status 2>&1)"; then
-            unhealthy=$((unhealthy + 1))
-        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
-            unhealthy=$((unhealthy + 1))
-        else
+        if st="$(timeout -k 5 10 ctdb status 2>&1)" \
+            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
             unhealthy=0
+            continue
         fi
+        unhealthy=$((unhealthy + 1))
+        log "ERROR: CTDB cluster unhealthy/lock loss observed (${unhealthy}/3): ${st:-<no status>}"
         if [[ "${unhealthy}" -ge 3 ]]; then
-            log "ERROR: CTDB cluster unhealthy/lock loss persisted (${st}); fencing local Samba writes + passdb sync"
+            log "ERROR: CTDB cluster unhealthy/lock loss persisted; fencing local Samba writes + passdb sync"
             fence_local_samba_writes
-            exit 1
+            return 1
         fi
     done
+    return 0
 }
 
 # Supervisor backstop for smbd death (tenth-review finding 5): the fence
-# poller is a background job of this container, so a lock-loss-shaped
+# monitor is a background job of this container, so a lock-loss-shaped
 # smbd exit that takes the container down would otherwise fence nothing.
 # Fences when ctdbd is gone, or when ctdbd answers degraded (the
 # ctdbd-alive-UNHEALTHY cell) outside a switch overlap; a healthy answer
@@ -1546,6 +1824,22 @@ run_member() {
                 || die "cannot remove stale pid file ${CTDB_GEN_DIR}/pid/${_pidf}"
         fi
     done
+    # The peers watcher and the fence monitor start BEFORE ctdbd: both
+    # wait on event channels whose writers appear only once the daemon
+    # runs (producer FIFO writes; log FIFO writes), so starting them
+    # first cannot miss anything — and the fence owns the whole death
+    # chain (holder spawn, FIFO opens, first read) before the daemon
+    # it watches exists. The smoke skips both (it drives its own
+    # assertions); start_ctdbd still spawns the log holder there so
+    # the daemon never blocks opening its log FIFO.
+    local _fence_pid=""
+    if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
+        watch_ctdb_peers &
+        echo "$!" >"${CTDB_GEN_DIR}/ctdb-peers.pid" 2>/dev/null || true
+        fence_on_ctdb_lock_loss &
+        _fence_pid=$!
+        echo "${_fence_pid}" >"${CTDB_GEN_DIR}/ctdb-fence.pid" 2>/dev/null || true
+    fi
     start_ctdbd
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
@@ -1556,62 +1850,43 @@ run_member() {
     # single sync attempt below used to die on that transient with
     # "LDAP people search returned no entries".
     ldap_wait_for_people
-    # The fence monitor starts only below, so verify the cluster lock is
-    # responsive before the first write (never sync blind against a dead
-    # cluster at boot).
+    # The peers watcher and fence monitor are already running (started
+    # before ctdbd so their event chains are complete); verify the
+    # cluster lock is responsive before the first write anyway (never
+    # sync blind against a dead cluster at boot).
     require_ctdb_lock_for_first_sync
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
-    log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
-    # NAS-90: event-driven LDAP sync. The loop wakes on change events
-    # (explicit request_ldap_sync trigger file under STATE_DIR, or the
-    # SYNC_STATE ledger changing underneath it); the ldap_sync_interval
-    # --timeout is a documented missed-event backstop (LDAP offers no
-    # local change feed on this host), not the driver. A failed
-    # iteration warns loud and keeps serving. smbd stays the foreground
-    # process (exec) so the supervisor PID is smbd itself (the smoke
-    # proves the bad conf via the live cmdline).
+    # The subscription needs the sync control; without it there is no
+    # event path (loud fail, never a polling fallback).
+    ldap_sync_preflight
+    log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, LDAP sync via persistent subscription)"
+    # Persistent-subscription LDAP sync in the background: the directory
+    # pushes every person/group change down the refreshAndPersist
+    # connection, and each change burst runs exactly one full reconcile
+    # with NO restart and NO secrets change. A failed reconcile warns
+    # loud and keeps serving; the next change event retries. smbd stays
+    # the foreground process (exec) so the supervisor PID is smbd
+    # itself (the smoke proves the bad conf via the live cmdline).
     # The loop runs in its own process group (scoped job control) so the
     # fence can stop an in-flight sync_cycle child together with the loop
     # parent; killing the parent PID alone would orphan the child.
-    LDAP_SYNC_TRIGGER="${STATE_DIR}/ldap-sync.trigger"
-    : >"${LDAP_SYNC_TRIGGER}" 2>/dev/null || true
+    LDAP_SYNC_REQFIFO="$(ldap_sync_reqfifo)"
+    if [[ -e "${LDAP_SYNC_REQFIFO}" && ! -p "${LDAP_SYNC_REQFIFO}" ]]; then
+        die "LDAP resubscribe channel ${LDAP_SYNC_REQFIFO} exists and is not a FIFO (refusing unwatched serving)"
+    fi
+    if [[ ! -p "${LDAP_SYNC_REQFIFO}" ]]; then
+        mkfifo -m 600 "${LDAP_SYNC_REQFIFO}" \
+            || die "cannot create LDAP resubscribe FIFO ${LDAP_SYNC_REQFIFO} (no event path without it)"
+    fi
+    drain_reqfifo "${LDAP_SYNC_REQFIFO}"
     set -m
-    ( while true; do
-        # NAS-90: event-first wake; the interval --timeout is the
-        # documented missed-event backstop.
-        ldap_sync_wait_event
-        if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
-            log "ERROR: CTDB fence flag present; stopping periodic passdb sync"
-            break
-        fi
-        # Each iteration runs in its own subshell with errexit active
-        # (the outer `set +e` allows capturing the status instead of
-        # exiting the loop): a die/exit or unguarded failure kills only
-        # that attempt. The failure is loud and the next event retries.
-        set +e
-        ( set -e; sync_cycle )
-        _sync_rc=$?
-        set -e
-        if (( _sync_rc == 0 )); then
-            log "periodic LDAP sync ok"
-        else
-            log "ERROR: periodic LDAP sync failed (keeping previous state; will retry on next sync event)"
-        fi
-    done ) &
+    ldap_sync_serve "${LDAP_SYNC_REQFIFO}" &
     local _sync_loop_pgid=$!
     set +m
     # Track the sync loop process group so the smoke can reap it with the
     # bad cell (an orphaned bad loop would otherwise keep rewriting Unix
     # state after its smbd is killed).
     echo "${_sync_loop_pgid}" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
-    local _fence_pid=""
-    if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
-        watch_ctdb_peers &
-        echo "$!" >"${CTDB_GEN_DIR}/ctdb-peers.pid" 2>/dev/null || true
-        fence_on_ctdb_lock_loss &
-        _fence_pid=$!
-        echo "${_fence_pid}" >"${CTDB_GEN_DIR}/ctdb-fence.pid" 2>/dev/null || true
-    fi
     # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
     # terminate smbd and exit non-zero loudly (container stops; both
     # generations observe the shared cluster and fence).
@@ -1635,8 +1910,8 @@ run_member() {
         wait "${smbd_child}" || smbd_rc=$?
     fi
     # smbd suicides immediately when its ctdbd socket dies (cluster
-    # fatal event), beating the 5s fence poller and taking the
-    # container -- and the poller -- down with it (proven by the B1
+    # fatal event), beating the event-driven fence monitor and taking
+    # the container -- and the monitor -- down with it (proven by the B1
     # cell: no flag without this hook). The supervisor backstop below
     # fences that cell plus the ctdbd-alive-but-degraded cell, and
     # never reports success after fencing.

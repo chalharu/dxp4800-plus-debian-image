@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# CTDB event script (10-dxp4800-fence-health) notifying the
+# in-container fence monitor of cluster degradation through CTDB's own
+# event system.
+#
+# Installed per-generation by write_ctdb_config with @CTDB_GEN_DIR@
+# baked in (the event system passes only the event name, never the
+# generation). Runs with the event name as $1 for every CTDB event;
+# only the `monitor` event is acted on.
+#
+# On consecutive unhealthy monitor ticks (counted in the state file,
+# never on a timer owned by this script — CTDB schedules the ticks) it
+# pokes the monitor FIFO once the count reaches 3, mirroring the old
+# three-observation fence bar. A healthy tick resets the count. The
+# monitor verifies with its own `ctdb status` read before fencing, so
+# this poke is advisory, never decisive.
+#
+# ALWAYS EXITS 0: a notifier must never fail a cluster event.
+set -u
+EVENT="${1:-}"
+[[ "${EVENT}" == "monitor" ]] || exit 0
+# Resolve ctdb/timeout through the inherited PATH (ctdb-eventd provides
+# /usr/bin:/bin; tests prepend fakes). No hardcoded absolute paths, so
+# the notifier always talks to the same ctdb the daemon uses.
+MON_FIFO="@CTDB_MON_FIFO@"
+STATE_FILE="@CTDB_GEN_DIR@/health-notify.state"
+command -v ctdb >/dev/null 2>&1 || exit 0
+command -v timeout >/dev/null 2>&1 || exit 0
+[[ -p "${MON_FIFO}" ]] || exit 0
+COUNT="0"
+if [[ -f "${STATE_FILE}" ]]; then
+    COUNT="$(cat "${STATE_FILE}" 2>/dev/null || echo 0)"
+fi
+[[ "${COUNT}" =~ ^[0-9]+$ ]] || COUNT="0"
+UNHEALTHY_WORDS='DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED'
+if (( $(timeout -k 5 10 ctdb status 2>/dev/null | grep -cE "${UNHEALTHY_WORDS}" || true) > 0 )); then
+    COUNT=$((COUNT + 1))
+    printf '%s\n' "${COUNT}" >"${STATE_FILE}" 2>/dev/null || true
+    if (( COUNT >= 3 )); then
+        # Open read-write (never blocks) and poke; a missing reader
+        # only means the monitor is gone, never an error here.
+        if exec 9<>"${MON_FIFO}" 2>/dev/null; then
+            printf 'POKE unhealthy monitor count=%s\n' "${COUNT}" >&9 2>/dev/null || true
+            exec 9>&- 2>/dev/null || true
+        fi
+        echo "dxp4800-fence-health: monitor event unhealthy x${COUNT}, monitor notified" 2>/dev/null || true
+    fi
+else
+    if [[ -f "${STATE_FILE}" ]]; then
+        rm -f "${STATE_FILE}" 2>/dev/null || true
+    fi
+fi
+exit 0

@@ -338,12 +338,20 @@ ppolicy_default "cn=default,ou=policies,${suffix}"
 ppolicy_use_lockout
 # Provider-side replication hook: allows a future consumer to syncrepl
 # from this directory; no syncrepl consumer directive is generated.
+# The samba member holds a refreshAndPersist subscription (RFC 4533)
+# against this provider for live change delivery. Deletions propagate
+# through the session log: without syncprov-sessionlog, delete
+# operations are invisible to persist-mode subscribers, and departed
+# users would only be noticed on the next full refresh.
 overlay syncprov
+syncprov-sessionlog 100
 ${constraint_overlay}
 # Least privilege (review 2026-12-17 blocker-1): userPassword is
 # auth-only (plus write-only self for Password Modify and manage for
-# rootdn). Only posix/group/principal metadata is readable by the
-# reader and authenticated users; password hashes (krb5Key,
+# rootdn). Only posix/group/principal metadata plus the non-secret
+# sync replication identity (entryUUID/entryCSN, required by the
+# refreshAndPersist subscriber) is readable by the reader and
+# authenticated users; password hashes (krb5Key,
 # sambaNTPassword, userPassword, ...) stay admin-only.
 access to attrs=userPassword
     by self =w
@@ -351,7 +359,7 @@ access to attrs=userPassword
     by dn.exact="${ADMIN_DN}" manage
     by dn.exact="${READER_DN}" auth
     by * none
-access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags
+access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags,entryUUID,entryCSN
     by dn.exact="${ADMIN_DN}" manage
     by dn.exact="${READER_DN}" read
     by users read

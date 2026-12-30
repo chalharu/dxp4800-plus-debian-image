@@ -4551,7 +4551,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samb
 # Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
 # survival, disable reflection, LDAP-derived validation, secrets
 # integrity (required keys + cross-app agreement).
-check_grep tools/tool-images/dxp4800-ldap.sh 'access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags' "ldap reader/users read is restricted to posix/group metadata"
+check_grep tools/tool-images/dxp4800-ldap.sh 'access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags,entryUUID,entryCSN' "ldap reader/users read is restricted to posix/group metadata plus sync replication identity (entryUUID/entryCSN, non-secret)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'by self =w' "ldap userPassword self access is write-only (hashes unreadable by the user)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'general user CAN read' "ldap smoke proves the general user cannot read hashes"
 if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dxp4800-ldap.sh; then
