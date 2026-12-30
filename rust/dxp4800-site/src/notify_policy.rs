@@ -14,8 +14,12 @@
 //!   converge failed (services). restore failed is attached to the
 //!   main notice, never sent alone. temp/fan recovered pairs with its
 //!   warning via the same correlation group (`clear` re-arms).
-//! * Suppressed (no enqueue at all): converge start failed / refused,
-//!   fetch skipped quarantined declaration.
+//! * Suppressed (no enqueue at all, counted into the aggregate):
+//!   fetch skipped quarantined declaration (fires every fetch while
+//!   quarantined; no test demands its arrival). Converge start
+//!   failures (missing/unreadable/duplicate declaration) stay
+//!   mail-only: the frozen-receipt proof (QEMU scenarios 7/9) requires
+//!   their arrival, so only their repeats fold via the stable key.
 //!
 //! LINE carries the immediate class only: the generated routing table
 //! maps severity >= 3 to gmail+line and severity <= 2 to gmail (see
@@ -90,7 +94,12 @@ pub enum NotifyKind {
     FetchStagedForwardCompatible {
         sha12: String,
     },
-    ConvergeStartFailedOrRefused,
+    /// The converger ran but could not start on the declaration
+    /// (missing/unreadable/duplicate). Mail-only: arrival is required
+    /// (frozen-receipt proof), repeats fold on the stable key.
+    ConvergeStartFailed {
+        key: String,
+    },
     FetchSkippedQuarantined,
 }
 
@@ -189,14 +198,7 @@ pub fn classify(kind: &NotifyKind) -> Classified {
         NotifyKind::FetchStagedForwardCompatible { sha12 } => {
             mail_only(format!("fetch-forward:{sha12}"))
         }
-        NotifyKind::ConvergeStartFailedOrRefused => Classified {
-            severity: MAIL_ONLY_SEVERITY,
-            dedup_key: String::new(),
-            event_kind: None,
-            correlation_group: None,
-            suppress: true,
-            attach_only: false,
-        },
+        NotifyKind::ConvergeStartFailed { key } => mail_only(format!("converge-start:{key}")),
         NotifyKind::FetchSkippedQuarantined => Classified {
             severity: MAIL_ONLY_SEVERITY,
             dedup_key: String::new(),
@@ -353,6 +355,9 @@ mod tests {
             NotifyKind::FetchStagedForwardCompatible {
                 sha12: "abc".into(),
             },
+            NotifyKind::ConvergeStartFailed {
+                key: "start".into(),
+            },
             NotifyKind::TempFanRecovered {
                 sensor: "nvme0".into(),
             },
@@ -375,13 +380,18 @@ mod tests {
 
     #[test]
     fn suppressed_and_attached_classes_send_nothing_alone() {
-        for kind in [
-            NotifyKind::ConvergeStartFailedOrRefused,
-            NotifyKind::FetchSkippedQuarantined,
-        ] {
-            let c = classify(&kind);
-            assert!(c.suppress, "{kind:?}");
-        }
+        // Suppressed: fetch skipped quarantined sends nothing alone
+        // (counted into the aggregate instead). Converge start failures
+        // stay mail-only: arrival is required by the frozen-receipt
+        // proof, so only their repeats fold on the stable key.
+        let c = classify(&NotifyKind::FetchSkippedQuarantined);
+        assert!(c.suppress, "{c:?}");
+        let c = classify(&NotifyKind::ConvergeStartFailed {
+            key: "start".into(),
+        });
+        assert_eq!(c.severity, MAIL_ONLY_SEVERITY, "{c:?}");
+        assert_eq!(c.dedup_key, "converge-start:start", "{c:?}");
+        assert!(!c.suppress && !c.attach_only, "{c:?}");
         let c = classify(&NotifyKind::RestoreFailed { detail: "x".into() });
         assert!(c.attach_only);
     }

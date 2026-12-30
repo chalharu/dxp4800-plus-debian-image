@@ -388,9 +388,14 @@ pub(crate) fn kind_for_subject(subject: &str, body: &str) -> crate::notify_polic
         || subject.contains("(unreadable)")
         || subject.contains("(duplicate key)")
     {
-        // Start failed / refused: suppressed as a lone send (counted
-        // into the stale/suppressed aggregate instead).
-        return K::ConvergeStartFailedOrRefused;
+        // Start failure: the converger ran but has no readable
+        // declaration. Mail-only with a stable key (first report
+        // notifies, repeats fold): the frozen-receipt proof (QEMU
+        // scenarios 7/9) requires arrival, so this class is never
+        // suppressed. Suppression applies to fetch-quarantine repeats.
+        return K::ConvergeStartFailed {
+            key: "start".to_string(),
+        };
     }
     if subject.contains("base ") && subject.contains("rejected") {
         return K::BaseRejected {

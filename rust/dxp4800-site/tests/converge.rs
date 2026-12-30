@@ -19535,11 +19535,13 @@ fn notify_schema_failure_is_mail_only_with_stable_dedup_and_summary() {
 }
 
 #[test]
-fn notify_start_failure_is_suppressed_and_counted_for_aggregate() {
-    // Notification policy, suppressed class: a converge that cannot
-    // even start (config missing) sends no lone notice; the skip is
-    // counted and reported once with the next real notice.
-    // fail-before: the start failure sent a lone severity-3 mail.
+fn notify_start_failure_is_mail_only_with_stable_key() {
+    // Notification policy: a converge that cannot start (config
+    // missing) notifies mail-only with a stable key — never LINE, and
+    // repeats fold instead of resending. Arrival (not suppression) is
+    // required here: the frozen-receipt proof (QEMU scenarios 7/9)
+    // asserts a sent-or-queued notify on the invalid receipt.
+    // fail-before: the start failure sent a lone severity-3 notice.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let sender = notify_stub(&fx);
@@ -19556,22 +19558,33 @@ fn notify_start_failure_is_suppressed_and_counted_for_aggregate() {
     let missing = fx.tmp.join("no-such-site.yaml");
     let (code, stdout, stderr) = fx.run_converge_env(&missing, &[], &env);
     assert_ne!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
     assert!(
-        !fx.calls().contains("notify-enqueue --socket"),
-        "start failure must send no lone notice: {}",
-        fx.calls()
+        calls.contains("--severity 2"),
+        "start failure must be mail-only: {calls}"
+    );
+    assert!(
+        !calls.contains("--severity 3"),
+        "start failure must never reach LINE: {calls}"
+    );
+    assert!(
+        calls.contains("--dedup-key converge-start:start"),
+        "start failure must carry the stable key: {calls}"
     );
     let rec = latest_receipt(&fx.state, "converge-*-invalid.json");
-    assert!(
-        rec.get("notify")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n.contains("suppressed")),
-        "receipt must record the suppression: {rec}"
+    assert_eq!(
+        rec.get("notify").and_then(Value::as_str),
+        Some("notify queued (durable ack)"),
+        "invalid receipt must record arrival for the frozen proof: {rec}"
     );
-    let agg = std::fs::read_to_string(fx.state.join("stale-notify-aggregate.json"))
-        .expect("suppression must be counted");
-    assert!(agg.contains("ConvergeStartFailedOrRefused"), "{agg}");
-    // The next real notice carries the suppressed count in one line.
+    // A suppressed fetch-quarantine count recorded earlier rides along
+    // with the next real notice exactly once.
+    std::fs::write(
+        fx.state.join("stale-notify-aggregate.json"),
+        r#"{"discarded":{"FetchSkippedQuarantined":2}}"#,
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
     let mut doc = base_doc();
     doc["system"]["timezone"] = json!("Asia/TypoFixture");
     let (code2, _, _) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
@@ -19689,5 +19702,52 @@ fn notify_generated_routing_gives_line_only_to_immediate() {
     assert!(
         !channels.contains(&"line"),
         "severity <= 2 must never route to LINE: {channels:?}"
+    );
+}
+
+#[test]
+fn notify_unreadable_declaration_keeps_arrival_for_frozen_proof() {
+    // QEMU scenarios 9/9b frozen proof: an unparsable declaration must
+    // leave a NEW invalid receipt carrying refused=parse-error plus a
+    // sent-or-queued notify. Mail-only (severity 2), never LINE.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_ENQUEUE".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let (gcode, gstdout, gstderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(gcode, 0, "{gstdout}{gstderr}");
+    std::fs::write(&fx.calls, "").unwrap();
+    let broken = fx.tmp.join("site-broken.yaml");
+    std::fs::write(
+        &broken,
+        "system:\n  timezone: Asia/Tokyo\n  BAD INDENT:\n   - [unclosed\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&broken, &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-invalid.json");
+    assert!(
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty()),
+        "invalid receipt must carry refused: {rec}"
+    );
+    assert_eq!(
+        rec.get("notify").and_then(Value::as_str),
+        Some("notify queued (durable ack)"),
+        "invalid receipt must record sent-or-queued notify for the frozen proof: {rec}"
+    );
+    let calls = fx.calls();
+    assert!(
+        calls.contains("--severity 2") && !calls.contains("--severity 3"),
+        "unreadable declaration must be mail-only: {calls}"
+    );
+    assert!(
+        calls.contains("--dedup-key converge-start:start"),
+        "unreadable declaration must carry the stable start key: {calls}"
     );
 }
