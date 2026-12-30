@@ -4547,7 +4547,7 @@ check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuse
 # subscribed change reconciles Unix + passdb from LDAP (no secrets hash
 # anymore, no timer).
 check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb on every subscribed change (startup is the first reconcile)"
-check_grep tools/tool-images/dxp4800-samba.sh 'LDAP sync ok (subscribed change event)' "samba subscribed sync marks each change reconcile and keeps serving on LDAP outage"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP sync ok \(subscribed change event\)' "samba subscribed sync marks each change reconcile and keeps serving on LDAP outage"
 check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samba reconciles the passdb from LDAP (random unknown password, Kerberos-only)"
 # Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
 # survival, disable reflection, LDAP-derived validation, secrets
