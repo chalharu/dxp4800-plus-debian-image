@@ -107,17 +107,33 @@ fn bootstrap_stages_healthchecks_ref_and_rejects_plaintext() {
 
 // --- Item 4 (generate): sops envelope resolves, value never logged ---
 
+/// NAS-91: the committed dispatcher every integration-test stub executes
+/// through (same shape as converge.rs `write_stub` and the lib unit
+/// tests' `crate::test_stub`). Never exec a freshly-written file
+/// (ETXTBSY flake): per-test behavior lives in the sibling `<name>.body`
+/// DATA file, which is written but never executed.
+fn stub_dispatcher() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dxp4800-stub-dispatch.sh")
+}
+
+fn write_exec_stub(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    let mut body_path = path.as_os_str().to_owned();
+    body_path.push(".body");
+    std::fs::write(std::path::Path::new(&body_path), body).unwrap();
+    let _ = std::fs::remove_file(&path);
+    std::os::unix::fs::symlink(stub_dispatcher(), &path).unwrap();
+    path
+}
+
 fn write_fake_sops(dir: &std::path::Path, dotenv: &str) -> PathBuf {
-    let bin = dir.join("sops");
     let out = dir.join("dotenv.out");
     std::fs::write(&out, dotenv).unwrap();
-    std::fs::write(&bin, format!("#!/bin/sh\ncat \"{}\"\n", out.display())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bin
+    write_exec_stub(
+        dir,
+        "sops",
+        &format!("#!/bin/sh\ncat \"{}\"\n", out.display()),
+    )
 }
 
 #[test]
@@ -196,44 +212,30 @@ fn fetch_failed_marker_path_lives_under_run_dir() {
 // --- Item 2 (pool import): unattended import + mount, loud failure ---
 
 fn write_fake_zpool(dir: &std::path::Path, listed: &str, import_rc: i32) -> PathBuf {
-    let bin = dir.join("zpool");
     let out = dir.join("zpool-list.out");
     std::fs::write(&out, listed).unwrap();
-    std::fs::write(
-        &bin,
-        format!(
+    write_exec_stub(
+        dir,
+        "zpool",
+        &format!(
             "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then cat \"{out}\"; exit 0; fi\nif [ \"$1\" = \"import\" ]; then echo fake-import \"$@\" >> \"{log}\"; exit {rc}; fi\nexit 0\n",
             out = out.display(),
             log = dir.join("calls.log").display(),
             rc = import_rc,
         ),
     )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bin
 }
 
 fn write_fake_zfs(dir: &std::path::Path, rc: i32) -> PathBuf {
-    let bin = dir.join("zfs");
-    std::fs::write(
-        &bin,
-        format!(
+    write_exec_stub(
+        dir,
+        "zfs",
+        &format!(
             "#!/bin/sh\necho fake-zfs \"$@\" >> \"{log}\"\nexit {rc}\n",
             log = dir.join("calls.log").display(),
             rc = rc
         ),
     )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bin
 }
 
 #[test]

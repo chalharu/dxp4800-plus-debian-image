@@ -342,12 +342,16 @@ jobs:
       - name: Vulnerability scan of the published bytes (fail closed)
         # Single-build invariant: this scans the tarball the push step loads
         # and pushes unmodified — the verdict covers the published bytes.
+        # NAS-47: cancel-kill wrapper around the trivy scan pole
+        # (step env GH_TOKEN feeds the superseded poller).
         if: env.SKIP_APP != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           APP="${{ matrix.app }}"
           echo "==> trivy image scan: dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
-          trivy image --skip-version-check --disable-telemetry \
+          ./tools/ci/run-with-cancel-kill.sh -- trivy image --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
             --severity HIGH,CRITICAL --ignore-unfixed \
             --ignorefile /tmp/dxp4800-trivy.ignore \
@@ -671,10 +675,14 @@ jobs:
         # Single-build invariant: this scans the tarball the publish-samba
         # job below loads and pushes unmodified — the verdict covers the
         # published bytes.
+        # NAS-47: cancel-kill wrapper around the trivy scan pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           echo "==> trivy image scan: dxp4800-tool-samba_${APP_VERSION}.tar.gz"
-          trivy image --skip-version-check --disable-telemetry \
+          ./tools/ci/run-with-cancel-kill.sh -- trivy image --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
             --severity HIGH,CRITICAL --ignore-unfixed \
             --ignorefile /tmp/dxp4800-trivy.ignore \
@@ -844,10 +852,14 @@ jobs:
           path: ~/.cache/apt-archives
           key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
       - name: Build converge binary for the cell E2E
+        # NAS-47: cancel-kill wrapper around the cargo build pole
+        # (step env GH_TOKEN feeds the superseded poller).
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cargo --version
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          ./tools/ci/run-with-cancel-kill.sh -- cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
       - name: Load verify-built stack and run E2E cell (no rebuild)
         env:

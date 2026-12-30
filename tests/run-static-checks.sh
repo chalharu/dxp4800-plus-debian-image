@@ -29,6 +29,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
             tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/ci/run-with-cancel-kill.sh tools/ci/test-cancel-kill.sh \
+            tools/tool-images/test-dxp4800-samba-waits.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/pebble/run-e2e.sh \
             tools/tool-images/dxp4800-samba.sh \
@@ -173,6 +174,12 @@ if ./tools/ci/test-cancel-kill.sh >/tmp/cancel-kill.log 2>&1; then
 else
     bad "cancel-kill wrapper unit tests fail (see /tmp/cancel-kill.log)"
     tail -n 10 /tmp/cancel-kill.log || true
+fi
+if ./tools/tool-images/test-dxp4800-samba-waits.sh >/tmp/samba-waits.log 2>&1; then
+    ok "samba LDAP-wait unit tests pass (bounded people wait + pgid-child retry)"
+else
+    bad "samba LDAP-wait unit tests fail (see /tmp/samba-waits.log)"
+    tail -n 10 /tmp/samba-waits.log || true
 fi
 if ./tests/dataset-gate-fixture.sh >/tmp/dataset-gate-fixture.log 2>&1; then
     ok "declared-dataset gate fixtures pass (child-only unmounted, source mismatch, no-pool)"

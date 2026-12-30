@@ -1,5 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Pre-existing stub dispatcher for the lifecycle tests (NAS-49).
+#
+# NAS-91: absolute interpreter path on purpose. Some integration tests
+# replace PATH wholesale with a stub dir (no /usr/bin on it); an
+# `env`-based shebang would fail to resolve bash there, while /bin/bash
+# exists on every runner (also symlinked into the hermetic stub dirs).
 #
 # ETXTBSY background (see proofs/alpha16/ExecCoherence.lean): exec'ing a
 # freshly-written script can observe a kernel-side stale "writer present"
@@ -14,5 +19,12 @@
 # Positional params ($1, $2, $*) pass through sourcing unchanged, and a
 # body's `exit N` exits this dispatcher with N.
 _body="${0}.body"
+if [[ "${0}" != */* ]]; then
+    # NAS-91: invoked via a PATH lookup (e.g. a findmnt stub dir prepended
+    # to PATH), so $0 is bare and the sibling lookup would miss the test
+    # dir. Resolve the executed entry through PATH to its .body data file.
+    _resolved="$(command -v "${0}" 2>/dev/null || true)"
+    [[ -n "${_resolved}" ]] && _body="${_resolved}.body"
+fi
 # shellcheck disable=SC1090
 . "${_body}"

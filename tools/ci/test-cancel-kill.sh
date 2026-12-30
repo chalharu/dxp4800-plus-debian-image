@@ -105,8 +105,27 @@ echo "not json at all" > "/tmp/poll-broken-${TAG}.json"
 POLL_ENV=(env GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=acme/repo
     CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml CANCEL_POLL_INTERVAL=1)
 
+# late_json <name> <file>: a probe that reads "current" once (so the
+# start-of-job check passes and the child actually starts) and then serves
+# <file> on every later poll (so the mid-run poller path is exercised,
+# not the start refusal).
+late_json() {
+    printf '0\n' > "/tmp/poll-late-n-${TAG}-$1"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "n=\"\$(cat /tmp/poll-late-n-${TAG}-$1)\""
+        echo "echo \"\$((n + 1))\" > /tmp/poll-late-n-${TAG}-$1"
+        echo "if [[ \"\${n}\" -eq 0 ]]; then cat \"/tmp/poll-current-${TAG}.json\"; else cat \"$2\"; fi"
+    } > "/tmp/poll-late-${TAG}-$1.sh"
+    chmod +x "/tmp/poll-late-${TAG}-$1.sh"
+}
+late_json superseded "/tmp/poll-superseded-${TAG}.json"
+late_json cancelled "/tmp/poll-self-cancelled-${TAG}.json"
+
 # --- 5. a newer non-completed run kills a TERM-ignoring child ---
-CANCEL_RUNS_JSON="/tmp/poll-superseded-${TAG}.json" \
+# (First read is current, so this proves the mid-run poller kill with
+# process-group reap — not the start-of-job refusal.)
+CANCEL_RUNS_JSON="/tmp/poll-late-${TAG}-superseded.sh" \
 "${POLL_ENV[@]}" \
     "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-pollkill' sleep 300" &
 WPID=$!
@@ -130,17 +149,18 @@ else
     ok "no pollkill child left behind"
 fi
 
-# --- 6. a flapping supersede read never kills (2x then healthy) ---
+# --- 6. a flapping supersede read never kills (current, 2x, then healthy) ---
+# The first read is current (so the start-of-job check passes), then the
+# pattern is superseded, superseded, current, ... with CONSECUTIVE=3 the
+# fourth read resets the streak, so the 5s child must survive intact.
 printf '0\n' > "/tmp/poll-flap-n-${TAG}"
 cat > "/tmp/poll-flap-${TAG}.sh" <<EOF
 #!/usr/bin/env bash
 n="\$(cat /tmp/poll-flap-n-${TAG})"
 echo "\$((n + 1))" > "/tmp/poll-flap-n-${TAG}"
-if [[ "\${n}" -lt 2 ]]; then cat "/tmp/poll-superseded-${TAG}.json"; else cat "/tmp/poll-current-${TAG}.json"; fi
+if [[ "\${n}" -eq 1 || "\${n}" -eq 2 ]]; then cat "/tmp/poll-superseded-${TAG}.json"; else cat "/tmp/poll-current-${TAG}.json"; fi
 EOF
 chmod +x "/tmp/poll-flap-${TAG}.sh"
-# Pattern is superseded, superseded, current, ... with CONSECUTIVE=3 the
-# third read resets the streak, so the 5s child must survive intact.
 CANCEL_RUNS_JSON="/tmp/poll-flap-${TAG}.sh" \
 CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml \
 GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=acme/repo \
@@ -174,7 +194,9 @@ else
 fi
 
 # --- 8. our own cancelled status kills too (manual-cancel path) ---
-CANCEL_RUNS_JSON="/tmp/poll-self-cancelled-${TAG}.json" \
+# (First read is current, so this proves the mid-run poller kill on the
+# manual-cancel verdict — not the start-of-job refusal.)
+CANCEL_RUNS_JSON="/tmp/poll-late-${TAG}-cancelled.sh" \
 "${POLL_ENV[@]}" \
     "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-selfkill' sleep 300" &
 WPID=$!
@@ -244,10 +266,127 @@ else
     bad "fork-branch run broke completion (rc=${rc})"
 fi
 
+# --- 12. NAS-47: a single positive read kills (no 2x streak needed) ---
+# First read current (start check passes), then alternating
+# superseded/current: with the default 1x verdict the first mid-run poll
+# already kills (rc=143 in seconds); the old 2-consecutive default could
+# never reach a streak here, so the child would run its full 30s and
+# exit 0.
+printf '0\n' > "/tmp/poll-alt-n-${TAG}"
+{
+    echo '#!/usr/bin/env bash'
+    echo "n=\"\$(cat /tmp/poll-alt-n-${TAG})\""
+    echo "echo \"\$((n + 1))\" > /tmp/poll-alt-n-${TAG}"
+    echo "if [[ \"\${n}\" -eq 0 ]]; then cat \"/tmp/poll-current-${TAG}.json\"; elif (( n % 2 == 1 )); then cat \"/tmp/poll-superseded-${TAG}.json\"; else cat \"/tmp/poll-current-${TAG}.json\"; fi"
+} > "/tmp/poll-alt-${TAG}.sh"
+chmod +x "/tmp/poll-alt-${TAG}.sh"
+CANCEL_RUNS_JSON="/tmp/poll-alt-${TAG}.sh" \
+"${POLL_ENV[@]}" \
+    "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-altkill' sleep 30" &
+WPID=$!
+START="${SECONDS}"
+rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
+if [[ "${rc}" -eq 143 ]]; then
+    ok "single positive read kills with the default (got ${rc})"
+else
+    bad "single-read kill exit: want 143, got ${rc}"
+fi
+if [[ "${ELAPSED}" -lt 20 ]]; then
+    ok "single-read kill reaped child in ${ELAPSED}s (not the full 30s)"
+else
+    bad "single-read kill took ${ELAPSED}s"
+fi
+if pgrep -f "${TAG}-altkill" >/dev/null 2>&1; then
+    bad "altkill child survived the single-read kill"
+    pkill -KILL -f "${TAG}-altkill" 2>/dev/null || true
+else
+    ok "no altkill child left behind"
+fi
+
+# --- 13. NAS-47: an already-superseded run refuses to start the child ---
+# The start-of-job probe fires before the first poll interval: with
+# interval 60 the child (sleep 5, then exit 7) must never run — the
+# wrapper exits 143 at once and the marker file never appears. Without
+# the start check the child would complete first (rc=7).
+rm -f "/tmp/poll-started-${TAG}.marker"
+CANCEL_RUNS_JSON="/tmp/poll-superseded-${TAG}.json" \
+GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=acme/repo \
+CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml CANCEL_POLL_INTERVAL=60 \
+    "${WRAP}" -- bash -c "touch /tmp/poll-started-${TAG}.marker; sleep 5; exit 7" &
+WPID=$!
+START="${SECONDS}"
+rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
+if [[ "${rc}" -eq 143 ]]; then
+    ok "superseded start refuses with rc=143 (got ${rc})"
+else
+    bad "superseded start exit: want 143, got ${rc}"
+fi
+if [[ ! -e "/tmp/poll-started-${TAG}.marker" ]]; then
+    ok "superseded start never ran the child"
+else
+    bad "superseded start ran the child (marker exists)"
+fi
+if [[ "${ELAPSED}" -lt 5 ]]; then
+    ok "superseded start refused in ${ELAPSED}s (no 60s poll wait, no 5s child)"
+else
+    bad "superseded start took ${ELAPSED}s"
+fi
+
+# --- 14. NAS-47: the start-of-job probe is fail-safe (broken payload starts) ---
+# A broken probe at start reads as current: the child runs normally.
+CANCEL_RUNS_JSON="/tmp/poll-broken-${TAG}.json" \
+GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=acme/repo \
+CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml CANCEL_POLL_INTERVAL=60 \
+    "${WRAP}" -- bash -c 'exit 9' &
+WPID=$!
+rc=0; wait "${WPID}" || rc=$?
+if [[ "${rc}" -eq 9 ]]; then
+    ok "broken start probe keeps normal completion (rc=${rc})"
+else
+    bad "broken start probe broke completion (rc=${rc})"
+fi
+
+# --- 15. NAS-81: the fork's OWN repo runs still self-cancel ---
+# GITHUB_REPOSITORY is the run-owning repository: a run owned by the
+# fork (its own Actions tab) matches the fork's newer same-branch runs
+# and kills. Only base-repo-owned fork PR runs stay unmatchable.
+printf '{"workflow_runs": [{"id": 100, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "head_repository": {"full_name": "mallory/fork"}, "status": "in_progress", "conclusion": null}, {"id": 101, "path": ".github/workflows/ci.yml", "head_branch": "branch-b", "head_repository": {"full_name": "mallory/fork"}, "status": "queued", "conclusion": null}]}' \
+    > "/tmp/poll-ownfork-${TAG}.json"
+CANCEL_RUNS_JSON="/tmp/poll-ownfork-${TAG}.json" \
+GITHUB_RUN_ID=100 GITHUB_HEAD_REF=branch-b GITHUB_REPOSITORY=mallory/fork \
+CANCEL_WORKFLOW_PATH=.github/workflows/ci.yml CANCEL_POLL_INTERVAL=1 \
+    "${WRAP}" --kill-timeout 2 -- bash -c "trap '' TERM; exec -a '${TAG}-ownfork' sleep 300" &
+WPID=$!
+START="${SECONDS}"
+rc=0; wait "${WPID}" || rc=$?
+ELAPSED=$((SECONDS - START))
+if [[ "${rc}" -eq 143 ]]; then
+    ok "fork-owned run self-cancels on a newer fork run (got ${rc})"
+else
+    bad "fork-owned run self-cancel exit: want 143, got ${rc}"
+fi
+if [[ "${ELAPSED}" -lt 30 ]]; then
+    ok "fork-owned self-cancel reaped child in ${ELAPSED}s"
+else
+    bad "fork-owned self-cancel took ${ELAPSED}s"
+fi
+if pgrep -f "${TAG}-ownfork" >/dev/null 2>&1; then
+    bad "ownfork child survived"
+    pkill -KILL -f "${TAG}-ownfork" 2>/dev/null || true
+else
+    ok "no ownfork child left behind"
+fi
+
 rm -f "/tmp/poll-current-${TAG}.json" "/tmp/poll-superseded-${TAG}.json" \
     "/tmp/poll-newer-done-${TAG}.json" "/tmp/poll-self-cancelled-${TAG}.json" \
     "/tmp/poll-broken-${TAG}.json" "/tmp/poll-fork-${TAG}.json" \
-    "/tmp/poll-flap-n-${TAG}" "/tmp/poll-flap-${TAG}.sh"
+    "/tmp/poll-flap-n-${TAG}" "/tmp/poll-flap-${TAG}.sh" \
+    "/tmp/poll-alt-n-${TAG}" "/tmp/poll-alt-${TAG}.sh" \
+    "/tmp/poll-ownfork-${TAG}.json" "/tmp/poll-started-${TAG}.marker" \
+    "/tmp/poll-late-${TAG}-superseded.sh" "/tmp/poll-late-n-${TAG}-superseded" \
+    "/tmp/poll-late-${TAG}-cancelled.sh" "/tmp/poll-late-n-${TAG}-cancelled"
 
 echo "PASS=${PASS} FAIL=${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

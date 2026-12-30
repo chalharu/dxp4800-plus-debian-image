@@ -290,9 +290,7 @@ impl Fixture {
         let path = self.bin.join(name);
         let calls = self.calls.to_string_lossy().into_owned();
         let content = format!("#!/usr/bin/env bash\necho \"{name} $@\" >> \"{calls}\"\n{body}");
-        std::fs::write(&path, content).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_stub(&path, &content);
     }
 
     fn stub_sops(&self) {
@@ -301,9 +299,7 @@ impl Fixture {
         let content = format!(
             "#!/usr/bin/env bash\necho \"sops $@\" >> \"{calls}\"\necho \"SOPS_AGE_KEY_FILE=${{SOPS_AGE_KEY_FILE:-unset}}\" >> \"{calls}\"\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}DOTENV_EOF\n"
         );
-        std::fs::write(&path, content).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_stub(&path, &content);
     }
 
     fn write_config(&self, doc: &Value) -> PathBuf {
@@ -946,10 +942,8 @@ impl Fixture {
         std::fs::write(&flag_path, "ro=true\n").unwrap();
         let stub_calls = self.tmp.join("stub-calls");
         let write = |name: &str, body: &str| {
-            let p = stubbin.join(name);
-            std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}")).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // NAS-91: dispatcher delivery (see write_stub); bodies verbatim.
+            write_stub(&stubbin.join(name), &format!("#!/usr/bin/env bash\n{body}"));
         };
         write(
             "findmnt",
@@ -1220,13 +1214,7 @@ fn root_fs_tristate_findmnt_outage_is_unknown() {
     // deterministically with a findmnt stub reporting ext4.
     let stubbin = fx_tmp.join("stubbin");
     std::fs::create_dir_all(&stubbin).unwrap();
-    std::fs::write(stubbin.join("findmnt"), "#!/bin/bash\necho \"ext4\"\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        stubbin.join("findmnt"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    write_stub(&stubbin.join("findmnt"), "#!/bin/bash\necho \"ext4\"\n");
     set_env("PATH", &stubbin);
     set_mounts(Some("ext4"));
     assert_eq!(conv::tz_root_fs(), "other");
@@ -1313,10 +1301,24 @@ fn helper_paths(fx: &Fixture, systemctl: &Path, timedatectl: &Path) -> conv::Pat
     }
 }
 
+/// NAS-91: the committed dispatcher every integration-test stub executes
+/// through (same shape as the lib unit tests' `crate::test_stub`).
+/// Never exec a freshly-written file (ETXTBSY flake): per-test behavior
+/// lives in the sibling `<name>.body` DATA file, which is written but
+/// never executed; `<name>` itself is a symlink to the dispatcher.
+/// Bodies stay byte-identical; only the delivery changes. Re-calling with
+/// the same path overwrites the body and re-links (never writes through
+/// the symlink into the committed dispatcher).
+fn stub_dispatcher() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dxp4800-stub-dispatch.sh")
+}
+
 fn write_stub(path: &Path, body: &str) {
-    std::fs::write(path, format!("#!/bin/bash\n{body}")).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut body_path = path.as_os_str().to_owned();
+    body_path.push(".body");
+    std::fs::write(Path::new(&body_path), body).unwrap();
+    let _ = std::fs::remove_file(path);
+    std::os::unix::fs::symlink(stub_dispatcher(), path).unwrap();
 }
 
 #[test]
@@ -1331,7 +1333,13 @@ fn garbage_flag_answer_heals_never_trusts() {
         "ro,relatime",
     );
     let stubbin = fx.tmp.join("slotstub");
-    std::fs::write(stubbin.join("btrfs"), format!("#!/usr/bin/env bash\nif [[ \"$1 $2\" == \"property get\" ]]; then cat \"{f}\"; exit 0; fi\nif [[ \"$1 $2\" == \"property set\" ]]; then printf 'ro=true\\n' > \"{f}\"; exit 0; fi\nexit 0\n", f = flag_path.to_string_lossy())).unwrap();
+    write_stub(
+        &stubbin.join("btrfs"),
+        &format!(
+            "#!/usr/bin/env bash\nif [[ \"$1 $2\" == \"property get\" ]]; then cat \"{f}\"; exit 0; fi\nif [[ \"$1 $2\" == \"property set\" ]]; then printf 'ro=true\\n' > \"{f}\"; exit 0; fi\nexit 0\n",
+            f = flag_path.to_string_lossy()
+        ),
+    );
     std::fs::write(&flag_path, "ro=maybe\n").unwrap();
     let config = fx.write_config(&base_doc());
     assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
@@ -1502,17 +1510,10 @@ fn root_fs_disagreeing_detectors_is_unknown() {
     let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
     set_env("DXP4800_ALLOW_ENV", "1");
     let use_findmnt = |text: &str| {
-        std::fs::write(
-            stubbin.join("findmnt"),
-            format!("#!/bin/bash\necho \"{text}\"\n"),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            stubbin.join("findmnt"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        write_stub(
+            &stubbin.join("findmnt"),
+            &format!("#!/bin/bash\necho \"{text}\"\n"),
+        );
         set_env("PATH", stubbin.as_os_str());
     };
     let use_mounts = |fstype: &str| {
@@ -2473,13 +2474,10 @@ fn slot_source_mismatch_is_unknown() {
     // Agreeing detectors (bracket annotation tolerated) detect.
     let stubbin = fx.tmp.join("fieldstub");
     std::fs::create_dir_all(&stubbin).unwrap();
-    std::fs::write(stubbin.join("findmnt"), "#!/bin/bash\nif [[ \"$*\" == *\"FSTYPE\"* ]]; then echo \"btrfs\"; else echo \"/dev/vda2[/@slot-a]\"; fi\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        stubbin.join("findmnt"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    write_stub(
+        &stubbin.join("findmnt"),
+        "#!/bin/bash\nif [[ \"$*\" == *\"FSTYPE\"* ]]; then echo \"btrfs\"; else echo \"/dev/vda2[/@slot-a]\"; fi\n",
+    );
     let mounts = fx.tmp.join("field-mounts");
     std::fs::write(&mounts, "/dev/vda2 / btrfs ro,relatime 0 0\n").unwrap();
     let cmdline = fx.tmp.join("cmdline-slot");
@@ -3519,34 +3517,20 @@ fn root_mount_ro_reads_dual_detectors() {
     let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
     set_env("DXP4800_ALLOW_ENV", "1");
     let use_pair = |findmnt_out: &str, mounts_fstype: &str| {
-        std::fs::write(
-            stubbin.join("findmnt"),
-            format!("#!/bin/bash\necho \"{findmnt_out}\"\n"),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            stubbin.join("findmnt"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        write_stub(
+            &stubbin.join("findmnt"),
+            &format!("#!/bin/bash\necho \"{findmnt_out}\"\n"),
+        );
         set_env("PATH", stubbin.as_os_str());
         std::fs::write(&mounts, format!("/dev/vda2 / {mounts_fstype} 0 0\n")).unwrap();
         set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
     };
     // findmnt reports OPTIONS; the mounts hook reports the full options
     // field — craft both sides per case via direct field values.
-    std::fs::write(
-        stubbin.join("findmnt"),
+    write_stub(
+        &stubbin.join("findmnt"),
         "#!/bin/bash\necho \"ro,relatime\"\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        stubbin.join("findmnt"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    );
     set_env("PATH", stubbin.as_os_str());
     std::fs::write(&mounts, "/dev/vda2 / btrfs ro,relatime 0 0\n").unwrap();
     set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
@@ -3590,6 +3574,10 @@ fn ensure_ro_spawn_failure_keeps_umount_verdict() {
     std::fs::create_dir_all(&stubbin).unwrap();
     write_stub(&stubbin.join("mount"), "exit 0\n");
     write_stub(&stubbin.join("umount"), "exit 0\n");
+    // Deliberate negative: a fresh regular file with a bad interpreter
+    // (remove any dispatcher symlink first so the write cannot follow it
+    // into the committed dispatcher).
+    let _ = std::fs::remove_file(stubbin.join("btrfs"));
     std::fs::write(stubbin.join("btrfs"), "#!/nonexistent-interp-xyz\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(
@@ -3702,7 +3690,11 @@ fn topmount_spawn_failure_still_unmounts() {
         "ro,relatime",
     );
     let stubbin = fx.tmp.join("slotstub");
-    // Bad-interpreter btrfs: found by lookup, OSError on exec.
+    // Bad-interpreter btrfs: found by lookup, OSError on exec. A fresh
+    // regular file (remove the dispatcher symlink stub_slot_detection
+    // planted, so the write cannot follow it into the committed
+    // dispatcher).
+    let _ = std::fs::remove_file(stubbin.join("btrfs"));
     std::fs::write(stubbin.join("btrfs"), "#!/nonexistent-interp-xyz\n").unwrap();
     // Hermetic host tools for the stubs/child (no host fallback).
     if !stubbin.join("bash").exists() {
@@ -3793,13 +3785,7 @@ fn single_detector_lie_is_unknown() {
     let fx = Fixture::new();
     let stubbin = fx.tmp.join("lie-stubbin");
     std::fs::create_dir_all(&stubbin).unwrap();
-    std::fs::write(stubbin.join("findmnt"), "#!/bin/bash\necho \"ext4\"\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        stubbin.join("findmnt"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    write_stub(&stubbin.join("findmnt"), "#!/bin/bash\necho \"ext4\"\n");
     let missing = fx.tmp.join("no-such-mounts-lie");
     let old_path = std::env::var("PATH").ok();
     let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
@@ -5200,15 +5186,12 @@ fn versitygw_secrets_stage_loud_without_bundle() {
     // The default sops stub emits no gateway keys; append the two required
     // keys to the full stub dotenv (notify keys included) the way the
     // samba cells extend the stub.
-    std::fs::write(
-        fx.bin.join("sops"),
-        format!(
+    write_stub(
+        &fx.bin.join("sops"),
+        &format!(
             "#!/usr/bin/env bash\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}ROOT_ACCESS_KEY_ID=root-user-9\nROOT_SECRET_ACCESS_KEY=root-pass-9\nDOTENV_EOF\n"
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut doc = base_doc();
     doc["apps"].as_array_mut().unwrap().push(json!({
         "name": "versitygw",
@@ -5316,15 +5299,12 @@ fn blocked_versitygw_stays_loud_without_owner_secret_skew_or_reuse_wedge() {
     // reason, and the retry dies at the reuse gate.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(
-        fx.bin.join("sops"),
-        format!(
+    write_stub(
+        &fx.bin.join("sops"),
+        &format!(
             "#!/usr/bin/env bash\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}ROOT_ACCESS_KEY_ID=root-user-9\nROOT_SECRET_ACCESS_KEY=root-pass-9\nDOTENV_EOF\n"
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut doc = base_doc();
     doc["apps"].as_array_mut().unwrap().push(json!({
         "name": "versitygw",
@@ -5388,15 +5368,12 @@ fn healthy_versitygw_stages_quadlet_and_secret_together() {
     // bytes on disk.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(
-        fx.bin.join("sops"),
-        format!(
+    write_stub(
+        &fx.bin.join("sops"),
+        &format!(
             "#!/usr/bin/env bash\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}ROOT_ACCESS_KEY_ID=root-user-9\nROOT_SECRET_ACCESS_KEY=root-pass-9\nDOTENV_EOF\n"
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut doc = base_doc();
     doc["apps"].as_array_mut().unwrap().push(json!({
         "name": "versitygw",
@@ -6074,28 +6051,24 @@ fn hn_chain_fixture() -> Fixture {
     std::fs::create_dir_all(&work).unwrap();
     // Storage-layer stubs only (block/btrfs/ESP virtualization). The
     // hostname logic itself always runs from the real update.sh file.
-    std::fs::write(
-        stubbin.join("btrfs"),
+    // NAS-91: dispatcher delivery like the stubs below (the old chmod
+    // loop is gone, so a raw write would land non-executable here).
+    write_stub(
+        &stubbin.join("btrfs"),
         "#!/usr/bin/env bash\nif [[ \"$1\" == \"subvolume\" && \"$2\" == \"create\" ]]; then mkdir -p \"$3\"; exit 0; fi\nif [[ \"$1\" == \"subvolume\" && \"$2\" == \"delete\" ]]; then rm -rf \"$3\"; exit 0; fi\nif [[ \"$1\" == \"property\" && \"$2\" == \"set\" ]]; then exit 0; fi\nif [[ \"$1\" == \"property\" && \"$2\" == \"get\" ]]; then echo \"$4 ro=true\"; exit 0; fi\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::write(
-        stubbin.join("mount"),
+    );
+    // NAS-91: dispatcher delivery (see write_stub); bodies verbatim.
+    write_stub(
+        &stubbin.join("mount"),
         "#!/usr/bin/env bash\nmkdir -p \"${@: -1}\"\n",
-    )
-    .unwrap();
+    );
     for name in ["umount", "findmnt", "blkid"] {
         let body = if name == "blkid" {
             "#!/usr/bin/env bash\necho btrfs\n"
         } else {
             "#!/usr/bin/env bash\nexit 0\n"
         };
-        std::fs::write(stubbin.join(name), body).unwrap();
-    }
-    use std::os::unix::fs::PermissionsExt;
-    for entry in std::fs::read_dir(&stubbin).unwrap() {
-        let p = entry.unwrap().path();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_stub(&stubbin.join(name), body);
     }
     let wrapper = fx.bin.join("update-slot");
     let wrapper_body = format!(
@@ -6105,8 +6078,7 @@ fn hn_chain_fixture() -> Fixture {
         work = work.to_string_lossy(),
         real = real_update,
     );
-    std::fs::write(&wrapper, wrapper_body).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_stub(&wrapper, &wrapper_body);
     fx
 }
 
@@ -7238,9 +7210,10 @@ fn auth_trio_legacy_material_fails_closed() {
     // any entrypoint ever sees it.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(fx.bin.join("sops"), "#!/usr/bin/env bash\nprintf 'ACCOUNT_a=x\\nLDAP_ADMIN_PASS=admin-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n'\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_stub(
+        &fx.bin.join("sops"),
+        "#!/usr/bin/env bash\nprintf 'ACCOUNT_a=x\\nLDAP_ADMIN_PASS=admin-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n'\n",
+    );
     let doc = auth_trio_doc();
     std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
     let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
@@ -7257,13 +7230,10 @@ fn auth_trio_missing_admin_credential_fails_closed() {
     // reader credential must not be accepted for ldap.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(
-        fx.bin.join("sops"),
+    write_stub(
+        &fx.bin.join("sops"),
         "#!/usr/bin/env bash\nprintf 'LDAP_READ_PASS=reader-pass-9\\n'\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let doc = auth_trio_doc();
     std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
     let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
@@ -7280,13 +7250,10 @@ fn auth_trio_missing_reader_credential_fails_closed() {
     // file with only an admin credential must not pass).
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(
-        fx.bin.join("sops"),
+    write_stub(
+        &fx.bin.join("sops"),
         "#!/usr/bin/env bash\nprintf 'LDAP_ADMIN_PASS=admin-pass-9\\n'\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut doc = auth_trio_doc();
     let apps = doc["apps"].as_array_mut().unwrap();
     apps.retain(|a| a["name"] == "samba");
@@ -7306,13 +7273,10 @@ fn auth_trio_mismatched_credentials_fail_closed() {
     // divergent envelopes fail loud (cross-app consistency check).
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(
-        fx.bin.join("sops"),
+    write_stub(
+        &fx.bin.join("sops"),
         "#!/usr/bin/env bash\ncase \"$*\" in\n  *a.sops.yaml*) printf 'LDAP_ADMIN_PASS=admin-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n' ;;\n  *) printf 'LDAP_ADMIN_PASS=other-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n' ;;\nesac\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut doc = auth_trio_doc();
     for app in doc["apps"].as_array_mut().unwrap().iter_mut() {
         if app["name"] == "ldap" {
@@ -7384,9 +7348,7 @@ fn app_sops_decrypt_failure_is_loud_and_never_renders_empty_secret() {
     let script = format!(
         "#!/usr/bin/env bash\ncase \"$*\" in *borg*) echo 'decrypt failed' >&2; exit 1;; esac\ncat <<'EOF'\n{ENV_DOTENV}EOF\n"
     );
-    std::fs::write(fx.bin.join("sops"), script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_stub(&fx.bin.join("sops"), &script);
     let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_ne!(
         code, 0,
@@ -7418,9 +7380,7 @@ fn app_sops_empty_output_is_refused_loud() {
     let script = format!(
         "#!/usr/bin/env bash\ncase \"$*\" in *borg*) printf '';; *) cat <<'EOF'\n{ENV_DOTENV}EOF\n;; esac\n"
     );
-    std::fs::write(fx.bin.join("sops"), script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_stub(&fx.bin.join("sops"), &script);
     let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_ne!(
         code, 0,
@@ -9762,9 +9722,12 @@ fn channel_contract_failure_preserves_old_channels_json_across_generation() {
     // Break the channel contract; the old channels map must survive in the
     // next (degraded) generation.
     std::fs::remove_file(cdir.join("dxp4800-notify-gmail.app.yaml")).unwrap();
-    let _ = std::fs::write(
-        fx.bin.join("podman"),
-        format!(
+    // NAS-91: rewrite through write_stub (fx.bin/podman is a dispatcher
+    // symlink now; a raw write would follow it into the committed
+    // dispatcher).
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
             "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == create ]]; then echo contract-broken >&2; exit 1; fi\nexit 0\n",
             calls = fx.calls.to_string_lossy()
         ),
@@ -17825,7 +17788,20 @@ fn write_zfs_stubs(
     managed_rows: &str,
     compression: &str,
     set_rc: i32,
+    mount_marker: Option<&std::path::Path>,
 ) -> HashMap<String, String> {
+    // NAS-91: the stateful-mount variant used to be expressed by reading
+    // the stub file back and patching its bytes; with dispatcher delivery
+    // a stub path is a symlink, so the variant is a first-class parameter
+    // instead (read-modify-write of stub bytes is gone).
+    let mount_branch = mount_marker
+        .map(|m| {
+            format!(
+                "if [[ \"$1\" == mount ]]; then touch \"{}\"; exit 0; fi\n",
+                m.display()
+            )
+        })
+        .unwrap_or_default();
     let zfs_body = r#"echo "zfs $*" >> "@CALLS@"
 if [[ "$1" == list ]]; then printf 'LISTROWS'; exit 0; fi
 if [[ "$1" == get && "$4" == "name,value,source" ]]; then printf 'MANAGEDROWS'; exit 0; fi
@@ -17840,13 +17816,14 @@ if [[ "$1" == get && "$3" == "-p" ]]; then
   exit 0
 fi
 if [[ "$1" == get ]]; then exit 0; fi
-if [[ "$1" == set ]]; then echo "zfs set: simulated failure ($*)" >&2; exit SETRC; fi
+MOUNTBRANCHif [[ "$1" == set ]]; then echo "zfs set: simulated failure ($*)" >&2; exit SETRC; fi
 exit 0
 "#
     .replace("@CALLS@", &fx.calls.to_string_lossy())
     .replace("LISTROWS", list_rows)
     .replace("MANAGEDROWS", managed_rows)
     .replace("COMPVAL", compression)
+    .replace("MOUNTBRANCH", &mount_branch)
     .replace("SETRC", &set_rc.to_string());
     write_stub(&fx.bin.join("zfs"), &zfs_body);
     write_stub(
@@ -17916,28 +17893,16 @@ fn mount_block_cleared_by_datasets_phase_heals_candidate_in_same_run() {
         write_required_dataset_contract(&fx.tmp, "mntheal", "single-writer", &["tank/staledata"]);
     write_staledata_datasets_yaml(&fx, Some("lz4"));
     let marker = fx.tmp.join("mounted-marker");
+    // Stateful mount: the datasets phase `zfs mount -a` flips the
+    // findmnt readback from unmounted to mounted.
     let mut env = write_zfs_stubs(
         &fx,
         "tank/staledata 12345\\n",
         "tank/staledata 1 local\\n",
         "lz4",
         0,
+        Some(&marker),
     );
-    // Stateful mount: the datasets phase `zfs mount -a` flips the
-    // findmnt readback from unmounted to mounted.
-    let zfs_path = fx.bin.join("zfs");
-    let zfs_text = std::fs::read_to_string(&zfs_path).unwrap();
-    std::fs::write(
-        &zfs_path,
-        zfs_text.replace(
-            "if [[ \"$1\" == set ]];",
-            &format!(
-                "if [[ \"$1\" == mount ]]; then touch \"{}\"; exit 0; fi\nif [[ \"$1\" == set ]];",
-                marker.display()
-            ),
-        ),
-    )
-    .unwrap();
     write_stub(
         &fx.bin.join("findmnt"),
         &format!(
@@ -18038,6 +18003,7 @@ fn datasets_apply_hard_error_persists_current_holds_not_stale_ones() {
         "tank/staledata 1 local\\n",
         "off",
         1,
+        None,
     );
     for (k, v) in switch_env(&fx, cdir) {
         env.insert(k, v);
@@ -18091,6 +18057,7 @@ fn fresh_adoption_hold_stays_loud_degraded_without_skew_errors() {
         "tank/staledata - local\\n",
         "lz4",
         0,
+        None,
     );
     for (k, v) in switch_env(&fx, cdir) {
         env.insert(k, v);
