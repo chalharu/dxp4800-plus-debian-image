@@ -2078,6 +2078,46 @@ smoke_dump_sync_state() {
     done
     printf '%s\n' '--- syncz1 debug tail (stderr, round 3) ---'
     tail -n 30 "${STATE_DIR}/syncz1-debug-3.err" 2>/dev/null || printf '<unreadable>\n'
+    # Poison bisection: the full sync refresh stalls before emitting
+    # anything while -z 1 delivers the first match, so something in the
+    # full scope walk poisons the present phase (or the poison is
+    # sync-specific). Bisect with bounded probes: plain full-subtree
+    # (no sync control) tells walk-poison from sync-specific; per-OU
+    # plain probes locate a hanging subtree; per-OU sync probes test
+    # whether narrowing the subscription scope avoids it.
+    _bisect() { # $1 = label, $2 = sync|plain, $3 = base key, $4 = scope, $5 = filter
+        # Resolves site vars inside its own subshell (the dump shell
+        # itself never sources the contract), so a broken contract
+        # fails this probe, never the dump.
+        local _label="$1" _mode="$2" _basekey="$3" _scope="$4" _filt="$5"
+        local _t0=$SECONDS _n=0 _out="" _base=""
+        _out="$( require_site; load_secrets
+            case "${_basekey}" in
+                SUFFIX) _base="${WANT_SUFFIX}" ;;
+                PEOPLE) _base="ou=people,${WANT_SUFFIX}" ;;
+                GROUPS) _base="ou=groups,${WANT_SUFFIX}" ;;
+                SERVICES) _base="ou=services,${WANT_SUFFIX}" ;;
+                POLICIES) _base="ou=policies,${WANT_SUFFIX}" ;;
+                *) _base="" ;;
+            esac
+            LDAPCONF="${STATE_DIR}/ldap.conf"
+            if [[ "${_mode}" == "sync" ]]; then
+                timeout -k 2 10 stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+                    -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s "${_scope}" "${_filt}" 1.1 2>/dev/null
+            else
+                timeout -k 2 10 stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+                    -H "${LDAP_URI}" -LLL -o ldif-wrap=no -b "${_base}" -s "${_scope}" "${_filt}" 1.1 2>/dev/null
+            fi || true )" || true
+        _n="$(grep -ac '^dn: ' <<<"${_out}" || true)"
+        printf 'bisect %s: dn=%s %ss\n' "${_label}" "${_n}" "$((SECONDS - _t0))"
+    }
+    _bisect "plain-suffix-sub" plain SUFFIX sub '(|(objectClass=posixAccount)(objectClass=posixGroup))'
+    _bisect "plain-people-one" plain PEOPLE one '(|(objectClass=posixAccount)(objectClass=posixGroup))'
+    _bisect "sync-people-one" sync PEOPLE one '(|(objectClass=posixAccount)(objectClass=posixGroup))'
+    _bisect "sync-groups-one" sync GROUPS one '(|(objectClass=posixAccount)(objectClass=posixGroup))'
+    _bisect "plain-suffix-base" plain SUFFIX base dn
+    _bisect "plain-services-one" plain SERVICES one dn
+    _bisect "plain-policies-one" plain POLICIES one dn
     printf '%s\n' '--- end sync-state dump ---'
 }
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
