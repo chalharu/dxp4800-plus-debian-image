@@ -968,6 +968,34 @@ ldap_sync_preflight() {
     die "subscription probe delivered no entries (rc=${_probe_rc}; a held sync connection without refresh bytes would park serving silent; refusing unwatched serving): ${_probe_out:0:500}"
 }
 
+# Walk-poison probe (exit-143 chase, throwaway-pod evidence): the
+# persistent subscription hangs with zero refresh bytes while a
+# sizelimited sync probe delivers entry #1 on the same
+# base/scope/filter. The remaining difference is the walk itself: a
+# directory walk that stalls mid-subtree delivers nothing to a full
+# search, while -z 1 stops before the stall. Run the exact
+# subscription filter as a PLAIN full-subtree search (bounded by
+# ldap_search: 20s outer, 5s net, 10s server limit) and require entry
+# bytes: if the plain walk hangs or fails, the subscription never had
+# a chance and startup refuses loud here instead of parking the
+# serving stream silent. If the plain walk completes, the stall is
+# sync-specific and the stream proceeds (preflight proves the control
+# next). Fail-closed on both the exit code and the bytes: a walk that
+# delivers entries then fails did not complete cleanly.
+ldap_walk_probe() {
+    local _walk_out="" _walk_rc=0
+    if _walk_out="$(ldap_search -b "${WANT_SUFFIX}" -s sub '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 2>&1)"; then
+        _walk_rc=0
+    else
+        _walk_rc=$?
+    fi
+    (( _walk_rc == 0 )) \
+        || die "directory subtree walk failed (rc=${_walk_rc}; the subscription refresh needs the full walk; refusing unwatched serving): ${_walk_out:0:300}"
+    grep -q '^dn: ' <<<"${_walk_out}" \
+        || die "directory subtree walk returned no entries (empty directory; refusing to serve empty shares)"
+    log "directory subtree walk ok (full candidate walk completes; sync control probed next)"
+}
+
 sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)
     fetch_ldap_ledger || return 1
     ensure_unix_accounts_from_ldap || return 1
@@ -1890,8 +1918,11 @@ run_member() {
     # sync blind against a dead cluster at boot).
     require_ctdb_lock_for_first_sync
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
-    # The subscription needs the sync control; without it there is no
-    # event path (loud fail, never a polling fallback).
+    # The subscription needs the full candidate walk AND the sync
+    # control; without either there is no event path (loud fail,
+    # never a polling fallback). Walk first: a stalled walk parks the
+    # stream silent, so prove it completes before probing the control.
+    ldap_walk_probe
     ldap_sync_preflight
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, LDAP sync via persistent subscription)"
     # Persistent-subscription LDAP sync in the background: the directory
