@@ -3471,7 +3471,7 @@ EOF
     [[ -n "${ctl_dir}" && -d "${ctl_dir}" ]] \
         || die "smoke: DXP4800_SAMBA_SMOKE_CTL_DIR is required (LDAP operator proxy for subscribed-sync change proofs)"
     local _i _pdb _grp_now _down_before _down_after=0 _ok_before _ok_after=0
-    local _grp_deny_out _disabled_out _departed_out
+    local _grp_deny_out _disabled_out _departed_out _ldap_up=0
     # 1) Subscription survival: stop the LDAP container (real outage).
     # The dropped subscription must park DOWN loud (serving last-good
     # state, no phantom reconcile) while smbd stays up and listening;
@@ -3498,6 +3498,22 @@ EOF
     fi
     log "smoke: LDAP outage parks DOWN loud; smbd stays up and listening"
     smoke_ldap_admin start ""
+    # One trigger resubscribes exactly once, but only if slapd really
+    # answers again: triggering against a still-starting directory
+    # parks DOWN again and would need another trigger. Bounded
+    # readiness gate first (same demand-verified bind as the auth
+    # E2E), then the single trigger.
+    for _i in $(seq 1 60); do
+        if ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+            timeout -k 5 20 ldapwhoami -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+            -H "${LDAP_URI}" ) >/dev/null 2>&1; then
+            _ldap_up=1
+            break
+        fi
+        sleep 1
+    done
+    (( _ldap_up == 1 )) \
+        || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: LDAP did not answer after restart (cannot resubscribe)"; }
     request_ldap_sync
     _ok_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_before}" ]] || _ok_before=0
