@@ -2088,28 +2088,43 @@ smoke_dump_sync_state() {
     _bisect() { # $1 = label, $2 = sync|plain, $3 = base key, $4 = scope, $5 = filter
         # Resolves site vars inside its own subshell (the dump shell
         # itself never sources the contract), so a broken contract
-        # fails this probe, never the dump.
+        # fails this probe, never the dump. Captures stderr: instant
+        # empty (connection refused / bad invocation) looks identical
+        # to a hang (timeout kill) in dn counts alone.
         local _label="$1" _mode="$2" _basekey="$3" _scope="$4" _filt="$5"
-        local _t0=$SECONDS _n=0 _out="" _base=""
-        _out="$( require_site; load_secrets
-            case "${_basekey}" in
-                SUFFIX) _base="${WANT_SUFFIX}" ;;
-                PEOPLE) _base="ou=people,${WANT_SUFFIX}" ;;
-                GROUPS) _base="ou=groups,${WANT_SUFFIX}" ;;
-                SERVICES) _base="ou=services,${WANT_SUFFIX}" ;;
-                POLICIES) _base="ou=policies,${WANT_SUFFIX}" ;;
-                *) _base="" ;;
-            esac
-            LDAPCONF="${STATE_DIR}/ldap.conf"
-            if [[ "${_mode}" == "sync" ]]; then
+        local _t0=$SECONDS _n=0 _rc=0 _base=""
+        if [[ "${_mode}" == "sync" ]]; then
+            ( require_site; load_secrets
+                case "${_basekey}" in
+                    SUFFIX) _base="${WANT_SUFFIX}" ;;
+                    PEOPLE) _base="ou=people,${WANT_SUFFIX}" ;;
+                    GROUPS) _base="ou=groups,${WANT_SUFFIX}" ;;
+                    SERVICES) _base="ou=services,${WANT_SUFFIX}" ;;
+                    POLICIES) _base="ou=policies,${WANT_SUFFIX}" ;;
+                    *) _base="" ;;
+                esac
+                LDAPCONF="${STATE_DIR}/ldap.conf"
                 timeout -k 2 10 stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
-                    -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s "${_scope}" "${_filt}" 1.1 2>/dev/null
-            else
+                    -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${_base}" -s "${_scope}" "${_filt}" 1.1 ) \
+                >"${STATE_DIR}/bisect-${_label}.out" 2>"${STATE_DIR}/bisect-${_label}.err" || _rc=$?
+        else
+            ( require_site; load_secrets
+                case "${_basekey}" in
+                    SUFFIX) _base="${WANT_SUFFIX}" ;;
+                    PEOPLE) _base="ou=people,${WANT_SUFFIX}" ;;
+                    GROUPS) _base="ou=groups,${WANT_SUFFIX}" ;;
+                    SERVICES) _base="ou=services,${WANT_SUFFIX}" ;;
+                    POLICIES) _base="ou=policies,${WANT_SUFFIX}" ;;
+                    *) _base="" ;;
+                esac
+                LDAPCONF="${STATE_DIR}/ldap.conf"
                 timeout -k 2 10 stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
-                    -H "${LDAP_URI}" -LLL -o ldif-wrap=no -b "${_base}" -s "${_scope}" "${_filt}" 1.1 2>/dev/null
-            fi || true )" || true
-        _n="$(grep -ac '^dn: ' <<<"${_out}" || true)"
-        printf 'bisect %s: dn=%s %ss\n' "${_label}" "${_n}" "$((SECONDS - _t0))"
+                    -H "${LDAP_URI}" -LLL -o ldif-wrap=no -b "${_base}" -s "${_scope}" "${_filt}" 1.1 ) \
+                >"${STATE_DIR}/bisect-${_label}.out" 2>"${STATE_DIR}/bisect-${_label}.err" || _rc=$?
+        fi
+        _n="$(grep -ac '^dn: ' "${STATE_DIR}/bisect-${_label}.out" 2>/dev/null || true)"
+        printf 'bisect %s: dn=%s rc=%s %ss err=%s\n' "${_label}" "${_n}" "${_rc}" "$((SECONDS - _t0))" \
+            "$(head -n 1 "${STATE_DIR}/bisect-${_label}.err" 2>/dev/null || true)"
     }
     _bisect "plain-suffix-sub" plain SUFFIX sub '(|(objectClass=posixAccount)(objectClass=posixGroup))'
     _bisect "plain-people-one" plain PEOPLE one '(|(objectClass=posixAccount)(objectClass=posixGroup))'
