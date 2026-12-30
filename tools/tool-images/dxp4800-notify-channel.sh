@@ -3,7 +3,9 @@
 # gmail or line). Runs non-root with only its own read-only secret file
 # mounted at /run/secrets/channel.env; there is NO environment override
 # for credentials or endpoints. Exit codes: 0 sent, 1 transient failure
-# (retry), 2 permanent/config failure (queue dead-letters critical poison).
+# (retry), 2 permanent/config failure (queue dead-letters critical poison),
+# 3 monthly-quota hold (429 with a monthly-limit body: the core keeps the
+# copy instead of dead-lettering it and escalates to mail).
 set -euo pipefail
 
 CHANNEL="${DXP4800_CHANNEL:-}"
@@ -68,9 +70,16 @@ json_escape() {
 
 # HTTP status classification: 2xx sent; 4xx (except 408/429) permanent;
 # 408/429/5xx/000/network transient (retry and keep the durable queue item).
+# A 429 whose response body names the monthly quota is a hold (exit 3):
+# the queue core keeps the copy (never dead-letters it) and escalates to
+# mail instead. The response body is always recorded (truncated) so a
+# rate limit can be told apart from the monthly quota.
 classify_http() {
-    local code="$1"
+    local code="$1" resp_file="${2:-}"
     if [[ "${code}" =~ ^2[0-9][0-9]$ ]]; then return 0; fi
+    if [[ "${code}" == "429" && -n "${resp_file}" && -f "${resp_file}" ]] && grep -qi 'monthly' "${resp_file}" 2>/dev/null; then
+        return 3
+    fi
     if [[ "${code}" =~ ^000$ || "${code}" == "408" || "${code}" == "429" ]]; then return 1; fi
     # Any 3xx is an endpoint/config misconfiguration (hardcoded API URLs must
     # never redirect); 4xx except 408/429 is a permanent credential/request
@@ -78,6 +87,12 @@ classify_http() {
     if [[ "${code}" =~ ^3[0-9][0-9]$ ]]; then return 2; fi
     if [[ "${code}" =~ ^4[0-9][0-9]$ ]]; then return 2; fi
     return 1
+}
+
+# Truncated response body for failure records (429 bodies tell the rate
+# limit apart from the monthly quota).
+resp_snippet() {
+    head -c 500 "$1" 2>/dev/null | tr -d '\0' | head -c 500
 }
 
 RESP="$(mktemp /tmp/notify-channel-resp.XXXXXX)" || { echo "notify-channel: mktemp failed" >&2; exit 1; }
@@ -98,9 +113,9 @@ if [[ "${CHANNEL}" == "gmail" ]]; then
         --data-urlencode "client_secret=${CONF[GMAIL_CLIENT_SECRET]}" \
         --data-urlencode "refresh_token=${CONF[GMAIL_REFRESH_TOKEN]}" \
         --data-urlencode "grant_type=refresh_token")"
-    set +e; classify_http "${code}"; rc=$?; set -e
+    set +e; classify_http "${code}" "${RESP}"; rc=$?; set -e
     if (( rc != 0 )); then
-        echo "notify-channel gmail: token exchange failed (HTTP ${code}; permanent=${rc})" >&2
+        echo "notify-channel gmail: token exchange failed (HTTP ${code}; class=${rc}; body: $(resp_snippet "${RESP}"))" >&2
         exit "${rc}"
     fi
     token="$(sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${RESP}" | head -n 1)"
@@ -117,9 +132,9 @@ if [[ "${CHANNEL}" == "gmail" ]]; then
     code="$(http_post "${RESP}" -X POST "${API_URL}" \
         -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
         --data-binary "@${RESP}.payload")"
-    set +e; classify_http "${code}"; rc=$?; set -e
+    set +e; classify_http "${code}" "${RESP}"; rc=$?; set -e
     if (( rc != 0 )); then
-        echo "notify-channel gmail: send failed (HTTP ${code}; permanent=${rc})" >&2
+        echo "notify-channel gmail: send failed (HTTP ${code}; class=${rc}; body: $(resp_snippet "${RESP}"))" >&2
         exit "${rc}"
     fi
     echo '{"ack":true,"channel":"gmail"}'
@@ -136,9 +151,13 @@ printf '{"to":"%s","messages":[{"type":"text","text":"%s"}]}' "${CONF[LINE_NOTIF
 code="$(http_post "${RESP}" -X POST "${URL}" \
     -H "Authorization: Bearer ${CONF[LINE_CHANNEL_TOKEN]}" \
     -H 'Content-Type: application/json' --data-binary "@${RESP}.payload")"
-set +e; classify_http "${code}"; rc=$?; set -e
+set +e; classify_http "${code}" "${RESP}"; rc=$?; set -e
+if (( rc == 3 )); then
+    echo "notify-channel line: monthly quota reached (HTTP 429; holding, never dropping; body: $(resp_snippet "${RESP}"))" >&2
+    exit 3
+fi
 if (( rc != 0 )); then
-    echo "notify-channel line: send failed (HTTP ${code}; permanent=${rc})" >&2
+    echo "notify-channel line: send failed (HTTP ${code}; class=${rc}; body: $(resp_snippet "${RESP}"))" >&2
     exit "${rc}"
 fi
 echo '{"ack":true,"channel":"line"}'

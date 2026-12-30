@@ -2307,6 +2307,17 @@ pub(super) fn phase_zero(
         apps_state.insert("images".to_string(), Value::Object(images));
         write_state(paths, APPS_FILE, &Value::Object(apps_state));
     }
+    // Recovery for the services aggregate (see the no-change fast path):
+    // a previously degraded converge turned fully green, so one `clear`
+    // re-arms the state key. A clean history stays silent.
+    if paths
+        .state_dir
+        .join(crate::converge::DEGRADED_MARKER_FILE)
+        .is_file()
+    {
+        let outcome = crate::converge::notify_services_recovered(paths);
+        receipt.insert("notify_recovered".to_string(), Value::String(outcome));
+    }
     let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::DEGRADED_MARKER_FILE));
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results, the deploy-stage completion above, and the NTLM

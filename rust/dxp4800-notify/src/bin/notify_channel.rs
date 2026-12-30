@@ -86,6 +86,11 @@ fn main() {
             // Exit 2 is the permanent/config classification the queue core
             // uses to dead-letter permanently poisoned critical notices;
             // transient network/5xx/429 failures stay on the retry path.
+            // Exit 3 is the monthly-quota hold: the core keeps the copy
+            // (never dead-letters it) and escalates to mail instead.
+            if e.quota_held {
+                std::process::exit(3);
+            }
             if e.permanent {
                 std::process::exit(2);
             }

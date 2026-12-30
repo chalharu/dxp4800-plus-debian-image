@@ -43,6 +43,10 @@ pub type Config = BTreeMap<String, String>;
 pub struct SendError {
     pub message: String,
     pub permanent: bool,
+    /// A monthly-quota refusal (LINE 429 carrying a monthly-limit body):
+    /// never permanent and never dead-lettered — the queue core holds
+    /// the copy and escalates to mail instead.
+    pub quota_held: bool,
 }
 
 impl SendError {
@@ -50,12 +54,21 @@ impl SendError {
         Self {
             message: message.into(),
             permanent: false,
+            quota_held: false,
         }
     }
     pub fn permanent(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             permanent: true,
+            quota_held: false,
+        }
+    }
+    pub fn quota_held(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: false,
+            quota_held: true,
         }
     }
 }
@@ -68,20 +81,87 @@ impl std::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// Truncated response-body snippet for failure records (429 bodies tell
+/// rate-limit apart from the monthly quota; never log credentials —
+/// callers pass API error bodies only).
+fn body_snippet(body: &str) -> String {
+    body.chars()
+        .take(500)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// True when an API error body names the monthly quota (as opposed to
+/// a per-minute rate limit). Matched case-insensitively on the word
+/// the providers use ("monthly").
+fn is_monthly_quota_body(body: &str) -> bool {
+    body.to_lowercase().contains("monthly")
+}
+
 fn permanent_http_status(code: u16) -> bool {
     // Any redirect is an endpoint/config misconfiguration (the hardcoded API
     // endpoints never redirect legitimately), not a transient network fault.
+    // 429 is never permanent: a rate limit backs off and retries, a
+    // monthly quota is held (never dead-lettered) and escalated to mail.
     (300..=399).contains(&code) || ((400..=499).contains(&code) && code != 408 && code != 429)
 }
 
-fn http_error(e: &ureq::Error) -> SendError {
-    let label = short_error(e);
-    match e {
-        ureq::Error::StatusCode(code) if permanent_http_status(*code) => {
-            SendError::permanent(format!("HTTPError({code})"))
-        }
-        _ => SendError::transient(label),
+/// POST and always capture (status, body): error bodies are evidence
+/// (429 rate-limit vs monthly quota), never discarded. Network faults
+/// stay transient without a body.
+fn post_capture(
+    url: &str,
+    headers: &[(&str, &str)],
+    payload: serde_json::Value,
+    what: &str,
+) -> Result<(u16, String), SendError> {
+    let mut req = http_client_no_status_error().post(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
     }
+    let mut resp = req.send_json(payload).map_err(|e| match e {
+        ureq::Error::StatusCode(code) => {
+            // Unreachable with http_status_as_error(false); kept as a
+            // fail-closed mapping so a client-config regression still
+            // classifies 429 correctly (never permanent).
+            if code == 429 {
+                SendError::transient(format!("{what} failed (HTTPError(429))"))
+            } else if permanent_http_status(code) {
+                SendError::permanent(format!("{what} failed (HTTPError({code}))"))
+            } else {
+                SendError::transient(format!("{what} failed (HTTPError({code}))"))
+            }
+        }
+        other => SendError::transient(format!("{what} failed ({})", short_error(&other))),
+    })?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    Ok((status, body))
+}
+
+/// Classify a captured HTTP failure: 2xx is success (handled by the
+/// caller), 429 records the response body and is never permanent
+/// (rate limit → backoff retry; monthly quota → hold + escalate), any
+/// other error status is permanent only per `permanent_http_status`.
+fn classify_captured(status: u16, body: &str, what: &str) -> SendError {
+    let snippet = body_snippet(body);
+    if status == 429 {
+        if is_monthly_quota_body(body) {
+            return SendError::quota_held(format!(
+                "{what} refused (HTTPError(429) monthly quota; holding, never dead-lettering; body: {snippet})"
+            ));
+        }
+        return SendError::transient(format!(
+            "{what} rate-limited (HTTPError(429); backing off; body: {snippet})"
+        ));
+    }
+    let err = SendError {
+        message: format!("{what} failed (HTTPError({status}); body: {snippet})"),
+        permanent: permanent_http_status(status),
+        quota_held: false,
+    };
+    err
 }
 
 /// Read KEY=VALUE secrets file. There is deliberately NO environment
@@ -182,9 +262,13 @@ pub fn form_encode(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-fn http_client() -> ureq::Agent {
+/// Client that returns error statuses as responses instead of raising:
+/// the response body is evidence (429 rate-limit vs monthly quota) and
+/// must be recorded, never discarded with the status.
+fn http_client_no_status_error() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(NET_TIMEOUT_SECS)))
+        .http_status_as_error(false)
         .build()
         .into()
 }
@@ -213,20 +297,19 @@ pub fn get_access_token(conf: &Config) -> Result<String, SendError> {
         ),
         ("grant_type", "refresh_token"),
     ]);
-    let resp = http_client()
-        .post(gmail_token_url(conf))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(form.as_str())
-        .map_err(|e| {
-            let tagged = http_error(&e);
-            SendError {
-                message: format!("token exchange failed ({tagged})"),
-                permanent: tagged.permanent,
-            }
-        })?;
-    let data: Value = resp
-        .into_body()
-        .read_json()
+    // The token endpoint is form-encoded; capture its status/body the
+    // same way so a 429 records its body instead of failing blind.
+    let mut req = http_client_no_status_error().post(gmail_token_url(conf));
+    req = req.header("Content-Type", "application/x-www-form-urlencoded");
+    let mut resp = req.send(form.as_str()).map_err(|e| {
+        SendError::transient(format!("token exchange failed ({})", short_error(&e)))
+    })?;
+    let status = resp.status().as_u16();
+    let raw_body = resp.body_mut().read_to_string().unwrap_or_default();
+    if !(200..=299).contains(&status) {
+        return Err(classify_captured(status, &raw_body, "token exchange"));
+    }
+    let data: Value = serde_json::from_str(&raw_body)
         .map_err(|e| SendError::transient(format!("token exchange failed ({e:?})")))?;
     match data
         .get("access_token")
@@ -313,19 +396,19 @@ pub fn send_mail(conf: &Config, subject: &str, body: &str) -> Result<(), SendErr
     let raw = base64::engine::general_purpose::URL_SAFE.encode(&msg);
     let token = get_access_token(conf)?;
     let payload = serde_json::json!({ "raw": raw });
-    http_client()
-        .post(gmail_api_url(conf))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .send_json(payload)
-        .map_err(|e| {
-            let tagged = http_error(&e);
-            SendError {
-                message: format!("gmail send failed ({tagged})"),
-                permanent: tagged.permanent,
-            }
-        })?;
-    Ok(())
+    let (status, body) = post_capture(
+        &gmail_api_url(conf),
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("Content-Type", "application/json"),
+        ],
+        payload,
+        "gmail send",
+    )?;
+    if (200..=299).contains(&status) {
+        return Ok(());
+    }
+    Err(classify_captured(status, &body, "gmail send"))
 }
 
 /// Push one LINE message. Raises on any failure; never logs the token.
@@ -335,27 +418,27 @@ pub fn send_line(conf: &Config, body: &str) -> Result<(), SendError> {
         "to": conf.get("LINE_NOTIFY_ID").map(String::as_str).unwrap_or(""),
         "messages": [{ "type": "text", "text": text }],
     });
-    http_client()
-        .post(line_url(conf))
-        .header(
-            "Authorization",
-            format!(
-                "Bearer {}",
-                conf.get("LINE_CHANNEL_TOKEN")
-                    .map(String::as_str)
-                    .unwrap_or("")
+    let (status, body) = post_capture(
+        &line_url(conf),
+        &[
+            (
+                "Authorization",
+                &format!(
+                    "Bearer {}",
+                    conf.get("LINE_CHANNEL_TOKEN")
+                        .map(String::as_str)
+                        .unwrap_or("")
+                ),
             ),
-        )
-        .header("Content-Type", "application/json")
-        .send_json(payload)
-        .map_err(|e| {
-            let tagged = http_error(&e);
-            SendError {
-                message: format!("line send failed ({tagged})"),
-                permanent: tagged.permanent,
-            }
-        })?;
-    Ok(())
+            ("Content-Type", "application/json"),
+        ],
+        payload,
+        "line send",
+    )?;
+    if (200..=299).contains(&status) {
+        return Ok(());
+    }
+    Err(classify_captured(status, &body, "line send"))
 }
 
 /// Attempt both channels for one queued record; delete only on full
@@ -499,4 +582,88 @@ pub fn cmd_flush(conf: &Config, outbox_dir: &Path, cfg: &RunConfig) -> i32 {
         total - sent
     );
     if sent == total { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// One-shot stub HTTP server: replies `status` + `body` to the
+    /// first connection, then exits. Returns the base URL.
+    fn stub_once(status: u16, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 {status} x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        format!("http://{addr}/")
+    }
+
+    fn line_conf(url: &str) -> Config {
+        let mut conf = Config::new();
+        conf.insert("LINE_CHANNEL_TOKEN".into(), "tok".into());
+        conf.insert("LINE_NOTIFY_ID".into(), "nid".into());
+        conf.insert("LINE_PUSH_URL".into(), url.into());
+        conf
+    }
+
+    #[test]
+    fn line_429_rate_limit_records_body_and_stays_transient() {
+        // fail-before: a 429 recorded only its code and (in the shell
+        // plugin) shared the permanent path with 4xx.
+        let url = stub_once(429, r#"{"message":"Too many requests"}"#);
+        let err = send_line(&line_conf(&url), "hello").expect_err("429 must fail");
+        assert!(!err.permanent, "429 is never permanent: {err}");
+        assert!(
+            !err.quota_held,
+            "rate limit is not the monthly quota: {err}"
+        );
+        assert!(err.message.contains("429"), "{err}");
+        assert!(
+            err.message.contains("Too many requests"),
+            "response body must be recorded: {err}"
+        );
+    }
+
+    #[test]
+    fn line_429_monthly_quota_is_held_never_deadlettered() {
+        let url = stub_once(
+            429,
+            r#"{"message":"You have reached your monthly limit of messages"}"#,
+        );
+        let err = send_line(&line_conf(&url), "hello").expect_err("quota 429 must fail");
+        assert!(!err.permanent, "monthly quota is never permanent: {err}");
+        assert!(err.quota_held, "monthly body must route to hold: {err}");
+        assert!(err.message.contains("monthly"), "{err}");
+    }
+
+    #[test]
+    fn line_500_stays_transient_and_400_is_permanent() {
+        let url = stub_once(500, "boom");
+        let err = send_line(&line_conf(&url), "hello").expect_err("500 must fail");
+        assert!(!err.permanent && !err.quota_held, "{err}");
+        assert!(err.message.contains("boom"), "body recorded: {err}");
+        let url = stub_once(400, r#"{"message":"bad request"}"#);
+        let err = send_line(&line_conf(&url), "hello").expect_err("400 must fail");
+        assert!(err.permanent && !err.quota_held, "{err}");
+    }
+
+    #[test]
+    fn line_200_sends() {
+        let url = stub_once(200, "{}");
+        send_line(&line_conf(&url), "hello").expect("2xx must succeed");
+    }
 }

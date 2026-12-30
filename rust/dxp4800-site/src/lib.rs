@@ -7,6 +7,7 @@
 
 pub mod advertisements;
 pub mod app_contract;
+pub mod backup_time;
 pub mod certmon;
 pub mod converge;
 pub mod converge_support;
@@ -15,6 +16,7 @@ pub mod entry;
 pub mod fetch;
 pub mod generate;
 pub mod lifecycle;
+pub mod notify_policy;
 mod quadlet_util;
 pub mod schema;
 #[cfg(test)]

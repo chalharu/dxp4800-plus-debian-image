@@ -4015,6 +4015,17 @@ fn deploy_stage_notifies_once_with_the_release_change() {
         Some("notify queued (durable ack)"),
         "{rec}"
     );
+    // Notification policy: deploy staged is immediate (mail + LINE),
+    // severity 3, with a generation-scoped dedup key so only the
+    // latest generation notifies.
+    assert!(
+        calls.contains("--severity 3"),
+        "deploy staged must be immediate (severity 3): {calls}"
+    );
+    assert!(
+        calls.contains("--dedup-key deploy-staged:"),
+        "deploy staged must carry a generation-scoped dedup key: {calls}"
+    );
 }
 
 #[test]
@@ -19460,5 +19471,223 @@ exec: /bin/true
             .unwrap_or("")
             .contains("no delivery channels configured")),
         "receipt must note the channel-less queue retention: {notes:?}"
+    );
+}
+
+#[test]
+fn notify_schema_failure_is_mail_only_with_stable_dedup_and_summary() {
+    // Notification policy, mail-only class: a schema-shaped failure
+    // (unknown timezone here) notifies once at severity 2 with a
+    // stable dedup key and a summarized body (receipt reference, never
+    // the raw receipt JSON). fail-before: severity 3 with dedup key
+    // `converge:{subject}` carried it on LINE.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_ENQUEUE".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["system"]["timezone"] = json!("Asia/TypoFixture");
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("notify-enqueue --socket"),
+        "schema failure must still notify (mail only): {calls}"
+    );
+    assert!(
+        calls.contains("--severity 2"),
+        "schema failure must be mail-only (severity 2, never LINE): {calls}"
+    );
+    assert!(
+        !calls.contains("--severity 3"),
+        "schema failure must not be immediate: {calls}"
+    );
+    assert!(
+        calls.contains("--dedup-key converge-failed-schema:schema"),
+        "schema failure must carry the stable state dedup key: {calls}"
+    );
+    assert!(
+        calls.contains("receipt:"),
+        "body must reference the receipt instead of dumping JSON: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    assert_eq!(
+        rec.get("notify").and_then(Value::as_str),
+        Some("notify queued (durable ack)"),
+        "{rec}"
+    );
+    // A repeat of the same failure keeps the same key (first report
+    // folds in the queue dedup window; no key rotation per run).
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, _, _) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(code2, 0);
+    assert!(
+        fx.calls()
+            .contains("--dedup-key converge-failed-schema:schema"),
+        "repeat failure must reuse the stable key: {}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn notify_start_failure_is_suppressed_and_counted_for_aggregate() {
+    // Notification policy, suppressed class: a converge that cannot
+    // even start (config missing) sends no lone notice; the skip is
+    // counted and reported once with the next real notice.
+    // fail-before: the start failure sent a lone severity-3 mail.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_ENQUEUE".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    // A generation must exist first: with no declaration and no
+    // generation the run is fresh-install idle (code 0, no receipt).
+    let (gcode, gstdout, gstderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(gcode, 0, "{gstdout}{gstderr}");
+    std::fs::write(&fx.calls, "").unwrap();
+    let missing = fx.tmp.join("no-such-site.yaml");
+    let (code, stdout, stderr) = fx.run_converge_env(&missing, &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.calls().contains("notify-enqueue --socket"),
+        "start failure must send no lone notice: {}",
+        fx.calls()
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-invalid.json");
+    assert!(
+        rec.get("notify")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.contains("suppressed")),
+        "receipt must record the suppression: {rec}"
+    );
+    let agg = std::fs::read_to_string(fx.state.join("stale-notify-aggregate.json"))
+        .expect("suppression must be counted");
+    assert!(agg.contains("ConvergeStartFailedOrRefused"), "{agg}");
+    // The next real notice carries the suppressed count in one line.
+    let mut doc = base_doc();
+    doc["system"]["timezone"] = json!("Asia/TypoFixture");
+    let (code2, _, _) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(code2, 0);
+    assert!(
+        fx.calls().contains("Suppressed repeats (aggregated"),
+        "next real notice must carry the aggregate: {}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn notify_services_failure_then_recovery_sends_clear_once() {
+    // Notification policy, aggregated class: first services failure
+    // notifies (mail only), repeats fold on the state key, the green
+    // run after a degraded marker sends one `clear` recovery, and a
+    // clean history stays silent. fail-before: every failure sent a
+    // lone severity-3 notice and recovery sent nothing.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_ENQUEUE".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // Marker the previous run as degraded, then converge green: the
+    // recovery notice (clear) must fire exactly once.
+    std::fs::write(
+        fx.state.join("last-converge-degraded.json"),
+        r#"{"reason":"test degraded"}"#,
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("--event-kind clear"),
+        "green-after-degraded must send the recovery clear: {calls}"
+    );
+    assert!(
+        calls.contains("converge-services:services"),
+        "recovery must re-arm the services state key: {calls}"
+    );
+    assert!(
+        calls.contains("--severity 2"),
+        "recovery must be mail-only: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec.get("notify_recovered")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.contains("notify queued")),
+        "receipt must record the recovery notice: {rec}"
+    );
+    // Clean history again: silence (no recovery, no re-notify).
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code3, 0, "{stdout3}{stderr3}");
+    assert!(
+        !fx.calls().contains("notify-enqueue --socket"),
+        "clean history must stay silent: {}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn notify_generated_routing_gives_line_only_to_immediate() {
+    // Notification policy, LINE quota: without site-declared routing
+    // rules the generated routing maps severity >= 3 (immediate) to
+    // gmail + LINE and severity <= 2 (mail-only, aggregated) to gmail
+    // only. fail-before: every severity fell through to the
+    // gmail + LINE defaults.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let current = fx.system.join("current");
+    assert!(current.is_symlink(), "converge must bless a generation");
+    let generation = std::fs::read_link(&current).unwrap();
+    let routing_path = fx.system.join(&generation).join("notify/routing.json");
+    let routing: Value = serde_json::from_str(
+        &std::fs::read_to_string(&routing_path).expect("routing.json must be generated"),
+    )
+    .unwrap();
+    let rules = routing
+        .get("rules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.get("severity_min").and_then(Value::as_u64) == Some(3)
+                && r.get("channels")
+                    .and_then(Value::as_array)
+                    .is_some_and(|c| c.iter().any(|v| v == "line"))),
+        "severity >= 3 must route to LINE: {rules:?}"
+    );
+    let mail_only = rules
+        .iter()
+        .find(|r| r.get("severity_max").and_then(Value::as_u64) == Some(2))
+        .expect("mail-only tier rule must exist");
+    let channels: Vec<&str> = mail_only
+        .get("channels")
+        .and_then(Value::as_array)
+        .map(|c| c.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(channels.contains(&"gmail"), "{channels:?}");
+    assert!(
+        !channels.contains(&"line"),
+        "severity <= 2 must never route to LINE: {channels:?}"
     );
 }

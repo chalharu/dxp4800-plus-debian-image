@@ -673,12 +673,12 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
             "{repo}@{git_ref} -> {} is a quarantined declaration generation (full validation failed; not re-staged)",
             &sha[..12.min(sha.len())]
         ));
-        fetch_notify(
-            "dxp4800 fetch skipped quarantined declaration",
-            &format!("{repo}@{git_ref} -> {}", &sha[..12.min(sha.len())]),
-            &format!("quarantine-git:{}:{}", repo, &sha[..12.min(sha.len())]),
-            3,
-        );
+        // Suppressed as a lone send (notification policy): the skip
+        // repeats every fetch while quarantined, so it is counted into
+        // the suppressed aggregate and reported once with the next real
+        // notice instead of spamming the queue.
+        crate::notify_policy::StaleAggregate::record(state_dir, "FetchSkippedQuarantined");
+        log("fetch skipped quarantined declaration (suppressed lone send; counted for aggregate)");
         return 1;
     }
     if recorded == sha && !snapshot_incomplete(user_persist, &manifest_file) {
@@ -734,19 +734,12 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                 "fetched site.yaml generation {} is quarantined (full validation failed on the running Base; not staged)",
                 &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
             ));
-            fetch_notify(
-                "dxp4800 fetch skipped quarantined declaration",
-                &format!(
-                    "{repo}@{git_ref} -> {} (declaration {} quarantined)",
-                    &sha[..12.min(sha.len())],
-                    &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
-                ),
-                &format!(
-                    "quarantine-decl:{}:{}",
-                    repo,
-                    &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
-                ),
-                3,
+            // Suppressed as a lone send (notification policy): counted
+            // into the suppressed aggregate, reported once with the next
+            // real notice.
+            crate::notify_policy::StaleAggregate::record(state_dir, "FetchSkippedQuarantined");
+            log(
+                "fetch skipped quarantined declaration (suppressed lone send; counted for aggregate)",
             );
             return 1;
         }
