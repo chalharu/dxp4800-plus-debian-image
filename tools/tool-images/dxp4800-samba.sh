@@ -1969,7 +1969,7 @@ smoke_dump_sync_state() {
     # /proc scan: no ps/pgrep dependency (slim images may lack procps).
     # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
     # idle persist read (pipe_wait) vs a missing process.
-    local _pidfile _looppid _p _cmd _found=0 _st _wch
+    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid
     _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop.pid' 2>/dev/null | head -n 1 || true)"
     printf '%s\n' '--- smoke sync-state dump ---'
     printf 'pidfile: %s\n' "${_pidfile:-<none>}"
@@ -1984,12 +1984,16 @@ smoke_dump_sync_state() {
             _p="${_p%/cmdline}"
             _st="$(awk '/^State:/{print $2}' "${_p}/status" 2>/dev/null || true)"
             _wch="$(cat "${_p}/wchan" 2>/dev/null || true)"
-            printf 'pid %s state=%s wchan=%s :: %s\n' "${_p#/proc/}" "${_st:-?}" "${_wch:-?}" "${_cmd}"
+            _ppid="$(awk '/^PPid:/{print $2}' "${_p}/status" 2>/dev/null || true)"
+            printf 'pid %s ppid=%s state=%s wchan=%s :: %s\n' "${_p#/proc/}" "${_ppid:-?}" "${_st:-?}" "${_wch:-?}" "${_cmd}"
+            printf '  fds: %s\n' "$(ls -l "${_p}/fd" 2>/dev/null | awk '/socket:/{printf "%s ", $NF}' || true)"
             _found=1
             ;;
         esac
     done
     (( _found == 1 )) || printf '<no ldap sync processes>\n'
+    printf '%s\n' '--- tcp sockets (01=ESTABLISHED 02=SYN_SENT) ---'
+    grep -ah . /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '{print $2, $3, $4}' || printf '<no tcp table>\n'
     printf '%s\n' '--- ldap-subscribe.err ---'
     cat "${STATE_DIR}/ldap-subscribe.err" 2>/dev/null || printf '<unreadable>\n'
     printf '%s\n' '--- resubscribe fifo ---'
