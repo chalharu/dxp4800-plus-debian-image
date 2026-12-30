@@ -23,12 +23,12 @@ bad() { FAIL=$((FAIL + 1)); echo "FAIL - $1"; }
 # --- NAS-89 static: periodic TCP probe is gone, wait supervises --------
 HEIMDAL="${SCRIPT_DIR}/dxp4800-heimdal.sh"
 RUN_BODY="$(awk '/^run_heimdal\(\)/,/^}/' "${HEIMDAL}")"
-if grep -q 'sleep 60' <<<"${RUN_BODY}"; then
+if (( $(grep -cF 'sleep 60' <<<"${RUN_BODY}" || true) > 0 )); then
     bad "NAS-89: run_heimdal still sleeps on a period"
 else
     ok "NAS-89: no periodic sleep probe in run_heimdal"
 fi
-if grep -q 'wait "${kdc_pid}"' <<<"${RUN_BODY}"; then
+if (( $(grep -cF 'wait "${kdc_pid}"' <<<"${RUN_BODY}" || true) > 0 )); then
     ok "NAS-89: KDC process is supervised with wait"
 else
     bad "NAS-89: no wait supervision of the KDC process"
@@ -39,9 +39,9 @@ fi
 # (Strip comments and quoted strings: the loud daemonize message
 # itself contains the word "while".)
 CODE_BODY="$(sed 's/#.*//; s/"[^"]*"//g' <<<"${RUN_BODY}")"
-if grep -qwE 'while|until' <<<"${CODE_BODY}"; then
+if (( $(grep -cwE 'while|until' <<<"${CODE_BODY}" || true) > 0 )); then
     bad "NAS-89: run_heimdal still contains a loop (probe or otherwise)"
-elif grep -E '\bfor\b' <<<"${CODE_BODY}" | grep -qv 'seq'; then
+elif (( $(grep -E '\bfor\b' <<<"${CODE_BODY}" | grep -cv 'seq' || true) > 0 )); then
     bad "NAS-89: run_heimdal has an unbounded for loop"
 else
     ok "NAS-89: run_heimdal is loop-free (one startup probe, then wait)"
@@ -131,7 +131,7 @@ for loop_fn in watch_ctdb_peers run_member; do
         in_fn && /^\}/ { exit }
         in_fn { print }
     ' "${SAMBA}")"
-    if grep -Eq '^[[:space:]]*sleep [0-9]' <<<"${body}"; then
+    if (( $(grep -cE '^[[:space:]]*sleep [0-9]' <<<"${body}" || true) > 0 )); then
         bad "NAS-90: ${loop_fn} still sleeps directly (must wait on events)"
     else
         ok "NAS-90: ${loop_fn} sleeps no more (event wait only)"
@@ -143,13 +143,13 @@ fence_serving="$(awk '
     in_loop && /^\}/ && !in_case { exit }
     in_loop { print }
 ' "${SAMBA}")"
-if grep -Eq '^[[:space:]]*sleep [0-9]' <<<"${fence_serving}"; then
+if (( $(grep -cE '^[[:space:]]*sleep [0-9]' <<<"${fence_serving}" || true) > 0 )); then
     bad "NAS-90: fence serving loop still sleeps directly (must wait on events)"
 else
     ok "NAS-90: fence serving loop sleeps no more (event wait only)"
 fi
 for fn in peers_wait_event fence_wait_event ldap_sync_wait_event; do
-    if grep -A12 "^${fn}()" "${SAMBA}" | grep -q 'inotifywait'; then
+    if (( $(grep -A12 "^${fn}()" "${SAMBA}" | grep -c 'inotifywait' || true) > 0 )); then
         ok "NAS-90: ${fn} wakes on inotify events"
     else
         bad "NAS-90: ${fn} has no inotify event path"

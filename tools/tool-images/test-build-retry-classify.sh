@@ -63,8 +63,8 @@ flaky_build() {
     return 0
 }
 out="$(run_with_classified_retry "${flaky_log}" 2 -- flaky_build 2>&1)"
-if grep -q 'attempt 1/2 failed: TRANSIENT' <<<"${out}" \
-    && grep -q 'retrying (transient classification, attempt 2/2)' <<<"${out}"; then
+if (( $(grep -cF 'attempt 1/2 failed: TRANSIENT' <<<"${out}" || true) > 0 )) \
+    && (( $(grep -cF 'retrying (transient classification, attempt 2/2)' <<<"${out}" || true) > 0 )); then
     pass=$((pass + 1))
     echo "ok: transient flake retried loudly and visibly"
 else

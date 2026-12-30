@@ -32,22 +32,22 @@ classify_builder_error() {
     # concurrent prune/GC); the content is fine, so a fresh attempt
     # re-resolves it. Same for overlay/storage lock contention and
     # registry transport flakes.
-    if grep -Eq 'layer not known' <<<"${blob}"; then
+    if (( $(grep -cE 'layer not known' <<<"${blob}" || true) > 0 )); then
         printf 'TRANSIENT:layer-store race (layer not known)\n'
         return 0
     fi
-    if grep -Eqi 'storage (is |.*)locked|database is locked|layer .* locked|overlay.* (busy|locked)|device or resource busy.*layer' <<<"${blob}"; then
+    if (( $(grep -ciE 'storage (is |.*)locked|database is locked|layer .* locked|overlay.* (busy|locked)|device or resource busy.*layer' <<<"${blob}" || true) > 0 )); then
         printf 'TRANSIENT:storage lock contention\n'
         return 0
     fi
-    if grep -Eqi 'TLS handshake timeout|connection reset by peer|unexpected EOF|proxyconnect tcp|dial tcp.*(timeout|refused)|net/http: request canceled|error retrieving blob|manifest unknown.*retry|too many requests' <<<"${blob}"; then
+    if (( $(grep -ciE 'TLS handshake timeout|connection reset by peer|unexpected EOF|proxyconnect tcp|dial tcp.*(timeout|refused)|net/http: request canceled|error retrieving blob|manifest unknown.*retry|too many requests' <<<"${blob}" || true) > 0 )); then
         printf 'TRANSIENT:registry transport flake\n'
         return 0
     fi
     # Persistent: Containerfile and dependency errors a retry cannot fix.
     # Matched for the log line only (the caller still fails loud either
     # way); listed here so the loud message names the evidence.
-    if grep -Eqi 'no such file|not found|failed to compute cache key|non-zero code|E: (Unable|Version)|Unable to locate package|GPG error|unauthorized|authentication required|denied.*requested access|invalid reference format|FROM.*not found' <<<"${blob}"; then
+    if (( $(grep -ciE 'no such file|not found|failed to compute cache key|non-zero code|E: (Unable|Version)|Unable to locate package|GPG error|unauthorized|authentication required|denied.*requested access|invalid reference format|FROM.*not found' <<<"${blob}" || true) > 0 )); then
         printf 'PERSISTENT:containerfile/dependency error (retry cannot fix)\n'
         return 0
     fi
