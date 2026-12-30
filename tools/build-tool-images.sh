@@ -708,6 +708,35 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
                     stop)
                         _out="$(timeout -k 5 30 "${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
                         ;;
+                    slapdlogs)
+                        # Read-only slapd log tail (the daemon runs -d 0,
+                        # so this carries startup/config notes only, never
+                        # per-op traces; threads come from slapdstate).
+                        _out="$(timeout -k 5 30 "${BUILDER}" logs --tail 80 "${ldap_name}" 2>&1)" || _rc=$?
+                        ;;
+                    slapdstate)
+                        # Read-only slapd thread/socket introspection, no
+                        # new LDAP traffic and no daemon restart: per-
+                        # thread state/wchan/CPU plus the process socket
+                        # set and the container TCP tables, so a hung
+                        # sync search can be told apart as spinning
+                        # (R + CPU burn), lock-blocked (futex on every
+                        # worker = global wedge), or never-dispatched
+                        # (workers idle-polling, conn open, op nowhere).
+                        # cat/ls/ps/readlink only; never fails the proxy
+                        # loop (rc carries into the response).
+                        _out="$(timeout -k 5 25 "${BUILDER}" exec "${ldap_name}" sh -c '
+                            p=$(pidof slapd 2>/dev/null | tr " " "\n" | head -n 1)
+                            [ -n "$p" ] || p=$(pgrep -x slapd 2>/dev/null | head -n 1)
+                            [ -n "$p" ] || { echo "NO-SLAPD-PID"; exit 1; }
+                            echo "slapd pid=$p"
+                            ps -T -o tid,stat,wchan:36,etimes,time,comm -p "$p" 2>&1
+                            echo "--- socket fds ---"
+                            ls -l /proc/"$p"/fd 2>/dev/null | grep -o "socket:\[[0-9]*\]" | sort | uniq -c || echo "<no fds>"
+                            echo "--- tcp ---"
+                            cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || echo "<no tcp tables>"
+                        ' 2>&1)" || _rc=$?
+                        ;;
                     start)
                         _out="$(timeout -k 5 40 "${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
                         if (( _rc == 0 )); then

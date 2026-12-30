@@ -2162,6 +2162,19 @@ smoke_dump_sync_state() {
     # killed persist searches they leave behind wedge the directory
     # under diagnosis. The plain probe above is the only new LDAP
     # traffic in this dump.
+    # Server side, read-only, via the operator proxy (best effort):
+    # slapd's log tail plus its live thread/wchan/CPU and socket
+    # tables, so the client's "connected but silent" can be told
+    # apart as a spinning worker, a lock-blocked pool, or an op the
+    # server never dispatched. Never opens LDAP traffic itself.
+    printf '%s\n' '--- slapd log tail (via operator proxy) ---'
+    if ! smoke_slapd_read slapdlogs; then
+        printf '<slapd-logs unavailable>\n'
+    fi
+    printf '%s\n' '--- slapd threads/sockets (via operator proxy) ---'
+    if ! smoke_slapd_read slapdstate; then
+        printf '<slapd-state unavailable>\n'
+    fi
     printf '%s\n' '--- end sync-state dump ---'
 }
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
@@ -2200,6 +2213,39 @@ smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
         sleep 0.2
     done
     die "smoke: LDAP operator ${op} timed out (no response from host proxy)"
+}
+
+# Server-side introspection via the operator proxy (best effort,
+# never dies): posts a slapdlogs/slapdstate request and prints the
+# response body. The dump calls this while the subscription hangs, so
+# slapd's own threads/sockets/log-tail land next to the client-side
+# state. Bounded ~40s (same 0.2s step as the operator waits); returns
+# 1 on any failure and prints nothing usable.
+smoke_slapd_read() { # $1 = slapdlogs|slapdstate
+    local op="$1" ctl token req tmp resp line _i
+    ctl="${DXP4800_SAMBA_SMOKE_CTL_DIR:-}"
+    [[ -n "${ctl}" && -d "${ctl}" ]] || return 1
+    token="smoke-$$-$(date +%s%N)-${RANDOM}"
+    req="${ctl}/req-${op}-${token}"
+    tmp="${ctl}/.req-${token}"
+    printf '%s\n' "${op}" >"${tmp}" || return 1
+    mv "${tmp}" "${req}" || return 1
+    for _i in $(seq 1 200); do
+        resp="${ctl}/resp-${op}-${token}"
+        if [[ -f "${resp}" ]]; then
+            line="$(head -n 1 "${resp}" 2>/dev/null || true)"
+            if [[ "${line}" != rc=0 ]]; then
+                cat "${resp}" >&2 || true
+                rm -f "${resp}"
+                return 1
+            fi
+            tail -n +2 "${resp}" 2>/dev/null || true
+            rm -f "${resp}"
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
 }
 
 # NAS-83: children fork asynchronously after `&`: the first pgrep can

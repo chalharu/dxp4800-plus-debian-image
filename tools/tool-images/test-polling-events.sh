@@ -611,5 +611,39 @@ exec {req_hold}>&- 2>/dev/null || true
 exec {req_hold_g}>&- 2>/dev/null || true
 export STATE_DIR="${STATE_DIR_SAVED}"
 
+# --- slapd introspection path: req/resp naming the proxy serves ------
+# The failure dump reads slapd's threads/sockets through the host-side
+# operator proxy (req-<op>-<token> in, resp-<op>-<token> out). A fake
+# proxy answers one request; the test pins the naming round-trip plus
+# the body passthrough and the fail-closed no-dir path.
+export DXP4800_SAMBA_SMOKE_CTL_DIR="${TEST_TMP}/slapdctl"
+mkdir -p "${DXP4800_SAMBA_SMOKE_CTL_DIR}"
+( for _pi in $(seq 1 50); do
+    for _pr in "${DXP4800_SAMBA_SMOKE_CTL_DIR}"/req-slapdstate-*; do
+        [[ -f "${_pr}" ]] || continue
+        _ptoken="${_pr##*/req-slapdstate-}"
+        printf 'rc=0\nslapd pid=4242\n' >"${DXP4800_SAMBA_SMOKE_CTL_DIR}/resp-slapdstate-${_ptoken}"
+        rm -f "${_pr}"
+        exit 0
+    done
+    sleep 0.2
+done ) &
+if _pout="$(smoke_slapd_read slapdstate 2>/dev/null)"; then
+    if grep -q 'slapd pid=4242' <<<"${_pout}"; then
+        ok "smoke_slapd_read: proxy response body passes through"
+    else
+        bad "smoke_slapd_read: body lost (got: ${_pout:-<empty>})"
+    fi
+else
+    bad "smoke_slapd_read: failed against an answering proxy"
+fi
+wait 2>/dev/null || true
+if ( DXP4800_SAMBA_SMOKE_CTL_DIR="${TEST_TMP}/no-such-dir" smoke_slapd_read slapdstate >/dev/null 2>&1 ); then
+    bad "smoke_slapd_read: succeeded with no proxy dir (must fail closed)"
+else
+    ok "smoke_slapd_read: fails closed with no proxy dir"
+fi
+unset DXP4800_SAMBA_SMOKE_CTL_DIR
+
 echo "polling-events: ${PASS} passed, ${FAIL} failed"
 (( FAIL == 0 ))
