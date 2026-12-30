@@ -32,10 +32,11 @@
 # restorable backup exists right after each restart/image switch) plus
 # one daily slapcat at the absolute backup_time (Private site.yaml
 # declaration; undeclared = no scheduled backup, no default) into the
-# state volume (0600, keep 7). Two spellings: a bare HH:MM is the
-# legacy container-local wall clock (NAS-88 behavior, unchanged), while
-# HH:MM±HH:MM pins an ISO 8601 UTC offset (e.g. 02:00+09:00 runs at
-# 02:00 JST whatever TZ the container carries). The supervisor is
+# state volume (0600, keep 7). Contract validation parses the
+# declaration (ISO 8601, `time` crate) and normalizes it to RFC 3339
+# time-of-day (e.g. 02:00:00+09:00 runs at 02:00 JST whatever TZ the
+# container carries; a bare 17:00 becomes 17:00:00Z, i.e. UTC); this
+# entrypoint interprets the normalized value only. The supervisor is
 # wait-event-driven (slapd death fails the container at once for a
 # Quadlet restart); backup faults are loud but never take slapd down.
 #
@@ -76,13 +77,13 @@ META="${STATE_DIR}/dxp4800-ldap.env"
 LDAP_PORT="${DXP4800_LDAP_PORT:-389}"
 LDAPS_PORT="${DXP4800_LDAPS_PORT:-636}"
 BACKUP_KEEP="${DXP4800_LDAP_BACKUP_KEEP:-7}"
-# NAS-88/NAS-92: daily backup time. A bare HH:MM is the legacy
-# container-local wall clock (NAS-88); HH:MM±HH:MM pins an ISO 8601 UTC
-# offset (NAS-92, container-TZ-independent). A Private site.yaml
-# declaration value (Quadlet Environment=); empty or unset means NO
-# scheduled backup (no default). The startup backup still runs. Test
-# hook: DXP4800_LDAP_TEST_NOW_EPOCH overrides "now" for
-# next_backup_epoch (deterministic tests, never a real-time wait).
+# Daily backup time: the normalized RFC 3339 time-of-day from contract
+# validation (Quadlet Environment= from a Private site.yaml declaration;
+# empty or unset means NO scheduled backup, no default). The startup
+# backup still runs. This entrypoint holds no time parser: anything but
+# the normalized shape dies loud. Test hook:
+# DXP4800_LDAP_TEST_NOW_EPOCH overrides "now" for next_backup_epoch
+# (deterministic tests, never a real-time wait).
 backup_time="${backup_time:-}"
 
 log() { printf 'dxp4800-ldap: %s\n' "$*" >&2; }
@@ -687,72 +688,62 @@ backup_once() {
     log "slapcat backup written: ${out} (keep ${BACKUP_KEEP})"
 }
 
-check_backup_time_format() { # $1 = candidate; dies loud unless valid
-    # NAS-92: exactly two spellings are valid. A bare HH:MM is the
-    # legacy container-local wall clock (NAS-88, unchanged). A
-    # HH:MM±HH:MM suffix pins an ISO 8601 UTC offset (offset HH 00-23,
-    # MM 00-59; anything else, e.g. +25:00, is refused loud here, never
-    # silently wrapped or clamped).
+check_backup_time_format() { # $1 = candidate; dies loud unless normalized
+    # Contract validation (Rust `time` crate) is the only time parser:
+    # it accepts ISO 8601 declaration spellings and normalizes them to
+    # RFC 3339 time-of-day `HH:MM:SS[.frac](Z|±HH:MM)`. This entrypoint
+    # interprets the normalized value only — no declaration spelling
+    # (bare HH:MM, short offsets, basic form, comma fractions) is
+    # accepted here, and anything else dies loud (the generation would
+    # never render it, so reaching this point means a manual override).
     local hm="$1"
-    [[ "${hm}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]([+-]([01][0-9]|2[0-3]):[0-5][0-9])?$ ]] \
-        || die "backup_time must be HH:MM 24h or HH:MM±HH:MM with an ISO 8601 UTC offset (got '${hm}')"
+    [[ "${hm}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$ ]] \
+        || die "backup_time must be the normalized RFC 3339 time-of-day HH:MM:SS[.frac](Z|±HH:MM) from contract validation (got '${hm}')"
 }
 
-next_backup_epoch() { # $1 = HH:MM[±HH:MM] -> epoch of its next occurrence
-    # NAS-88: absolute-time backup (an OnCalendar-equivalent computed in
-    # the container: "today at HH:MM, else tomorrow"). $2 overrides now
-    # (DXP4800_LDAP_TEST_NOW_EPOCH or direct) so tests inject time and
-    # never wait for a real clock.
-    # NAS-92: with an ISO 8601 offset suffix the occurrence is computed
-    # TZ-independently — every date(1) call below passes -u and the wall
-    # time is shifted by the explicit offset, so the container TZ (UTC
-    # on real hardware) never moves the backup. The bare-HH:MM branch
-    # keeps the legacy container-local reading (NAS-88, unchanged).
+next_backup_epoch() { # $1 = normalized HH:MM:SS[.frac](Z|±HH:MM) -> epoch of its next occurrence
+    # Absolute-time backup (an OnCalendar-equivalent computed in the
+    # container: "today at the wall time, else tomorrow"). $2 overrides
+    # now (DXP4800_LDAP_TEST_NOW_EPOCH or direct) so tests inject time
+    # and never wait for a real clock. Every date(1) call passes -u and
+    # the wall time is shifted by the explicit offset (Z counts as
+    # +00:00), so the container TZ never moves the backup.
     local hm="$1" now="${2:-${DXP4800_LDAP_TEST_NOW_EPOCH:-$(date +%s)}}" day target next_day
     local wall off_sign off_h off_m off_secs
     check_backup_time_format "${hm}"
     [[ "${now}" =~ ^[0-9]+$ ]] || die "now epoch is not numeric (${now})"
-    if [[ "${hm}" =~ ^([01][0-9]|2[0-3]):([0-5][0-9])([+-])([01][0-9]|2[0-3]):([0-5][0-9])$ ]]; then
-        wall="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
-        off_sign="${BASH_REMATCH[3]}"
-        off_h="${BASH_REMATCH[4]}"
-        off_m="${BASH_REMATCH[5]}"
+    # Split the normalized value: the wall clock keeps the seconds and
+    # optional fraction (date(1) parses both), the zone is Z or ±HH:MM.
+    if [[ "${hm}" == *Z ]]; then
+        wall="${hm%Z}"
+        off_secs=0
+    elif [[ "${hm}" =~ ^(.*)([+-])([01][0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+        wall="${BASH_REMATCH[1]}"
+        off_sign="${BASH_REMATCH[2]}"
+        off_h="${BASH_REMATCH[3]}"
+        off_m="${BASH_REMATCH[4]}"
         # 10# forces decimal (08/09 are not octal digits).
         off_secs=$(( 10#${off_h} * 3600 + 10#${off_m} * 60 ))
         [[ "${off_sign}" == "-" ]] && off_secs=$(( -off_secs ))
-        # "Today" is measured in the offset zone: shift now into that
-        # zone's wall clock, take the calendar date there, render the
-        # wall time as UTC, then shift back by the offset. -u keeps this
-        # independent of the process TZ.
-        day="$(date -u -d "@$(( now + off_secs ))" +%F)" \
-            || die "cannot render the backup day"
-        target=$(( $(date -u -d "${day} ${wall}" +%s) - off_secs )) \
-            || die "cannot compute the backup time for '${hm}'"
-        if (( target <= now )); then
-            # Tomorrow's calendar date via epoch arithmetic (+86400s),
-            # then the wall time on that date: never a relative "+ 1
-            # day" inside the -d string (some date builds read "+1" as
-            # a UTC+1 zone and shift the result by an hour).
-            next_day="$(date -u -d "@$(( now + off_secs + 86400 ))" +%F)" \
-                || die "cannot render tomorrow's date"
-            target=$(( $(date -u -d "${next_day} ${wall}" +%s) - off_secs )) \
-                || die "cannot compute tomorrow's backup time for '${hm}'"
-        fi
-        printf '%s' "${target}"
-        return 0
+    else
+        die "cannot split the normalized backup time '${hm}'"
     fi
-    day="$(date -d "@${now}" +%F)" \
+    # "Today" is measured in the offset zone: shift now into that
+    # zone's wall clock, take the calendar date there, render the
+    # wall time as UTC, then shift back by the offset. -u keeps this
+    # independent of the process TZ.
+    day="$(date -u -d "@$(( now + off_secs ))" +%F)" \
         || die "cannot render the backup day"
-    target="$(date -d "${day} ${hm}" +%s)" \
+    target=$(( $(date -u -d "${day} ${wall}" +%s) - off_secs )) \
         || die "cannot compute the backup time for '${hm}'"
     if (( target <= now )); then
-        # Tomorrow's calendar date via epoch arithmetic (+86400s), then
-        # the wall time on that date: never a relative "+ 1 day" inside
-        # the -d string (some date builds read "+1" as a UTC+1 zone and
-        # shift the result by an hour).
-        next_day="$(date -d "@$(( now + 86400 ))" +%F)" \
+        # Tomorrow's calendar date via epoch arithmetic (+86400s),
+        # then the wall time on that date: never a relative "+ 1
+        # day" inside the -d string (some date builds read "+1" as
+        # a UTC+1 zone and shift the result by an hour).
+        next_day="$(date -u -d "@$(( now + off_secs + 86400 ))" +%F)" \
             || die "cannot render tomorrow's date"
-        target="$(date -d "${next_day} ${hm}" +%s)" \
+        target=$(( $(date -u -d "${next_day} ${wall}" +%s) - off_secs )) \
             || die "cannot compute tomorrow's backup time for '${hm}'"
     fi
     printf '%s' "${target}"
@@ -777,11 +768,7 @@ supervise() { # $1 = slapd pid: wait-event supervision + absolute-time backup
         die "slapd exited (rc=${rc}; supervisor failing loud for restart)"
     fi
     check_backup_time_format "${backup_time}"
-    if [[ "${backup_time}" == *[+-]*:* ]]; then
-        log "scheduled backup armed daily at ${backup_time} (fixed UTC offset, container-TZ-independent)"
-    else
-        log "scheduled backup armed daily at ${backup_time} (container-local)"
-    fi
+    log "scheduled backup armed daily at ${backup_time} (normalized RFC 3339, container-TZ-independent)"
     while true; do
         target="$(next_backup_epoch "${backup_time}")"
         now="$(date +%s)"
@@ -1306,8 +1293,8 @@ case "${1:-}" in
     --version|-V) slapd -V 2>&1 | head -n 1 ;;
     --smoke) smoke ;;
     --help|-h) sed -n '2,40p' "$0" ;;
-    --test-next-backup) # hidden NAS-88/NAS-92 hook: print next-occurrence epoch, no waiting
-        [[ $# -eq 3 ]] || die "--test-next-backup needs HH:MM[±HH:MM] and a now-epoch"
+    --test-next-backup) # hidden hook: print next-occurrence epoch of a normalized value, no waiting
+        [[ $# -eq 3 ]] || die "--test-next-backup needs a normalized HH:MM:SS[.frac](Z|±HH:MM) and a now-epoch"
         next_backup_epoch "$2" "$3"
         printf '\n'
         ;;
@@ -1331,8 +1318,10 @@ case "${1:-}" in
             || die "--test-supervise-fast: detection took ${_elapsed}s (must be immediate, not a poll period)"
         log "supervise wait-event drill proven (nonzero in ${_elapsed}s)"
         ;;
-    --test-supervise-backup-inner) # hidden NAS-88 drill half: supervise an OWN long-lived child while every scheduled backup fails
-        backup_time="00:00"
+    --test-supervise-backup-inner) # hidden drill half: supervise an OWN long-lived child while every scheduled backup fails
+        # Normalized shape (contract validation is the only time parser;
+        # the entrypoint interprets the normalized value only).
+        backup_time="00:00:00Z"
         export DXP4800_LDAP_TEST_ALARM_SECS=1
         _stubdir="$(mktemp -d)"
         printf '#!/bin/sh\nexit 1\n' >"${_stubdir}/slapcat"

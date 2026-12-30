@@ -299,6 +299,19 @@ pub(crate) fn merged_params_with_contract(
         }
         Some(_) => return Err(format!("apps[{name}].params: must be a map")),
     }
+    // `backup_time` leaves the contract layer normalized (RFC 3339
+    // time-of-day): the Quadlet `Environment=` line and every other
+    // consumer see the canonical value, never the declaration spelling.
+    // Unparsable values fail loud here (contract validation reports the
+    // same refusal through `validate_param_value`).
+    if let Some(Value::String(raw)) = merged.get("backup_time").cloned() {
+        match crate::backup_time::normalize_backup_time(&raw) {
+            Ok(norm) => {
+                merged.insert("backup_time".to_string(), Value::String(norm));
+            }
+            Err(e) => return Err(format!("apps[{name}].{e}")),
+        }
+    }
     Ok(merged)
 }
 
