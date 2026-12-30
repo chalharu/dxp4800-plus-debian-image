@@ -1969,7 +1969,7 @@ smoke_dump_sync_state() {
     # /proc scan: no ps/pgrep dependency (slim images may lack procps).
     # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
     # idle persist read (pipe_wait) vs a missing process.
-    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables _udp_tables
+    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables _udp_tables _r1 _r2
     _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop.pid' 2>/dev/null | head -n 1 || true)"
     printf '%s\n' '--- smoke sync-state dump ---'
     printf 'pidfile: %s\n' "${_pidfile:-<none>}"
@@ -1988,6 +1988,14 @@ smoke_dump_sync_state() {
             printf 'pid %s ppid=%s state=%s wchan=%s :: %s\n' "${_p#/proc/}" "${_ppid:-?}" "${_st:-?}" "${_wch:-?}" "${_cmd}"
             printf '  fds: %s\n' "$(ls -l "${_p}/fd" 2>/dev/null | awk '/socket:|pipe:/{printf "%s ", $NF}' || true)"
             printf '  stack: %s\n' "$(tr '\n' ' ' <"${_p}/stack" 2>/dev/null || true)"
+            # rchar growth with zero printed lines = bytes arrived from
+            # the server but ldapsearch never wrote them out (userspace
+            # buffering stdbuf cannot touch); static rchar = the server
+            # truly sent nothing since establishment.
+            _r1="$(awk '/^rchar:/{print $2}' "${_p}/io" 2>/dev/null || true)"
+            sleep 3
+            _r2="$(awk '/^rchar:/{print $2}' "${_p}/io" 2>/dev/null || true)"
+            printf '  rchar: %s -> %s\n' "${_r1:-?}" "${_r2:-?}"
             _found=1
             ;;
         esac
