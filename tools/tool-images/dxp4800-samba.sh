@@ -1969,7 +1969,7 @@ smoke_dump_sync_state() {
     # /proc scan: no ps/pgrep dependency (slim images may lack procps).
     # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
     # idle persist read (pipe_wait) vs a missing process.
-    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables _udp_tables _r1 _r2
+    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables _udp_tables _r1 _r2 _round _t0 _t1 _t2
     _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop.pid' 2>/dev/null | head -n 1 || true)"
     printf '%s\n' '--- smoke sync-state dump ---'
     printf 'pidfile: %s\n' "${_pidfile:-<none>}"
@@ -2052,20 +2052,32 @@ smoke_dump_sync_state() {
     else
         printf 'SYNCZ1_DURING_HANG=failed\n'
     fi
-    # Debug trace of a fresh sync search during the hang (bounded 8s):
-    # shows exactly where the message flow stops (connect, TLS, bind,
-    # search, entries) — the tiebreaker between "server never answers
-    # sync" and "this one connection is wedged". Debug bytes to files
-    # (bounded, throwaway pod), last lines inline.
-    ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
-        timeout -k 2 8 stdbuf -o0 -e0 ldapsearch -d 1 -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
-        -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
-        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 ) \
-        >"${STATE_DIR}/syncz1-debug.out" 2>"${STATE_DIR}/syncz1-debug.err" || true
-    printf '%s\n' '--- syncz1 debug tail (stdout) ---'
-    tail -n 15 "${STATE_DIR}/syncz1-debug.out" 2>/dev/null || printf '<unreadable>\n'
-    printf '%s\n' '--- syncz1 debug tail (stderr) ---'
-    tail -n 30 "${STATE_DIR}/syncz1-debug.err" 2>/dev/null || printf '<unreadable>\n'
+    # Sync races: run plain and debug sizelimit sync searches sequentially
+    # (3 rounds, timed) to separate a -d flag effect (plain hangs,
+    # debug flows, consistently) from per-connection server variance
+    # (results flip run to run) from a hard stall (both hang every
+    # round). Bounded 10s each; dn: counts decide, not exit codes.
+    _round=0
+    for _round in 1 2 3; do
+        _t0=$SECONDS
+        ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+            timeout -k 2 10 stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+            -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
+            '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 ) \
+            >"${STATE_DIR}/syncz1-plain-${_round}.out" 2>"${STATE_DIR}/syncz1-plain-${_round}.err" || true
+        _t1=$SECONDS
+        ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
+            timeout -k 2 10 stdbuf -o0 -e0 ldapsearch -d 1 -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
+            -H "${LDAP_URI}" -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
+            '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 ) \
+            >"${STATE_DIR}/syncz1-debug-${_round}.out" 2>"${STATE_DIR}/syncz1-debug-${_round}.err" || true
+        _t2=$SECONDS
+        printf 'round %s: plain dn=%s %ss; debug dn=%s %ss\n' "${_round}" \
+            "$(grep -ac '^dn: ' "${STATE_DIR}/syncz1-plain-${_round}.out" 2>/dev/null || true)" "$((_t1 - _t0))" \
+            "$(grep -ac '^dn: ' "${STATE_DIR}/syncz1-debug-${_round}.out" 2>/dev/null || true)" "$((_t2 - _t1))"
+    done
+    printf '%s\n' '--- syncz1 debug tail (stderr, round 3) ---'
+    tail -n 30 "${STATE_DIR}/syncz1-debug-3.err" 2>/dev/null || printf '<unreadable>\n'
     printf '%s\n' '--- end sync-state dump ---'
 }
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
@@ -3309,8 +3321,12 @@ smoke() {
     # exactly once above (marker below) — users came from LDAP with no
     # restart and no timer. Bounded wait for the async event only; a
     # missing marker is loud.
+    # TEMPORARY DIAGNOSTIC (2026-12-30): +140s (165s total) to test
+    # whether the burst arrives late (transient ~35s server stall) or
+    # never (hard stall). Revert to +15 once the dump below root-causes
+    # it; the generous bound here is evidence-gathering, not policy.
     _sync_seen=0
-    for _i in $(seq 1 $(( ldap_sync_interval + 15 ))); do
+    for _i in $(seq 1 $(( ldap_sync_interval + 140 ))); do
         if grep -q "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null; then
             _sync_seen=1
             break
