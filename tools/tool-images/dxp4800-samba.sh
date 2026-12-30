@@ -1961,6 +1961,41 @@ smoke_cleanup() {
     rm -f /run/samba/smbd.pid /var/lib/samba/lock/smbd.pid 2>/dev/null || true
 }
 
+# Failure diagnostics for the subscription proof (never dies, never
+# hangs): is the sync loop alive, is its ldapsearch connected, and what
+# did ldapsearch itself report on stderr? All best-effort — the caller
+# already decided to die loud; this only locates loop-vs-server.
+smoke_dump_sync_state() {
+    # /proc scan: no ps/pgrep dependency (slim images may lack procps).
+    # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
+    # idle persist read (pipe_wait) vs a missing process.
+    local _pidfile _looppid _p _cmd _found=0 _st _wch
+    _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop.pid' 2>/dev/null | head -n 1 || true)"
+    printf '%s\n' '--- smoke sync-state dump ---'
+    printf 'pidfile: %s\n' "${_pidfile:-<none>}"
+    if [[ -n "${_pidfile}" ]]; then
+        _looppid="$(cat "${_pidfile}" 2>/dev/null || true)"
+        printf 'sync-loop pid: %s alive=%s\n' "${_looppid:-<empty>}" "$([ -n "${_looppid}" ] && kill -0 "${_looppid}" 2>/dev/null && echo yes || echo no)"
+    fi
+    printf '%s\n' '--- ldap processes (cmdline/state/wchan) ---'
+    for _p in /proc/[0-9]*/cmdline; do
+        _cmd="$(tr '\0' ' ' <"${_p}" 2>/dev/null || true)"
+        case "${_cmd}" in *ldapsearch*|*ldap_sync_serve*)
+            _p="${_p%/cmdline}"
+            _st="$(awk '/^State:/{print $2}' "${_p}/status" 2>/dev/null || true)"
+            _wch="$(cat "${_p}/wchan" 2>/dev/null || true)"
+            printf 'pid %s state=%s wchan=%s :: %s\n' "${_p#/proc/}" "${_st:-?}" "${_wch:-?}" "${_cmd}"
+            _found=1
+            ;;
+        esac
+    done
+    (( _found == 1 )) || printf '<no ldap sync processes>\n'
+    printf '%s\n' '--- ldap-subscribe.err ---'
+    cat "${STATE_DIR}/ldap-subscribe.err" 2>/dev/null || printf '<unreadable>\n'
+    printf '%s\n' '--- resubscribe fifo ---'
+    ls -l "${STATE_DIR}/ldap-sync.req" 2>/dev/null || printf '<missing>\n'
+    printf '%s\n' '--- end sync-state dump ---'
+}
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
     # The throwaway pod smoke pairs this with a host-side operator proxy
     # (it holds the throwaway admin password and runs ldapmodify/
@@ -3211,7 +3246,7 @@ smoke() {
         sleep 1
     done
     (( _sync_seen == 1 )) \
-        || { tail -20 "${tmp}/smbd.log" >&2; die "smoke: no subscribed LDAP sync completed (initial refresh burst never reconciled)"; }
+        || { tail -30 "${tmp}/smbd.log" >&2; smoke_dump_sync_state >&2; die "smoke: no subscribed LDAP sync completed (initial refresh burst never reconciled)"; }
     log "smoke: subscribed LDAP sync proven (no-restart immediacy, no timer)"
 
     # Negative proofs on the production keytab path (loud failures, no
