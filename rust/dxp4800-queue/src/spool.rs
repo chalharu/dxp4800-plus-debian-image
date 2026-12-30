@@ -701,6 +701,98 @@ impl Spool {
         Ok(())
     }
 
+    /// Quota hold (monthly quota, plugin exit 3): back to new with a long
+    /// backoff but WITHOUT incrementing the attempt counter, so a quota
+    /// that lasts weeks can never push the copy into dead via attempt
+    /// exhaustion. The copy is retained (never dropped) until the quota
+    /// clears; the core additionally escalates a mail copy for LINE.
+    pub fn hold(&self, claimed: &Claimed, now_mono: u64, backoff_secs: u64) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
+        let full_id = format!("{}--{}", claimed.message.id, claimed.channel);
+        self.verify_claim_current(claimed, &full_id)?;
+        let meta = Meta::parse(
+            claimed
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(""),
+        )
+        .ok_or_else(|| std::io::Error::other("bad cur name"))?;
+        let new_meta = Meta {
+            next_attempt: now_mono.saturating_add(backoff_secs),
+            lease_until: 0,
+            ..meta
+        };
+        let dst = self.dir("new").join(new_meta.filename());
+        fs::rename(&claimed.path, &dst)?;
+        fsync_dir(&self.dir("cur"))?;
+        fsync_dir(&self.dir("new"))?;
+        eprintln!(
+            "notify-spool: message {}--{} held (monthly quota; retained, attempts kept at {})",
+            claimed.message.id, claimed.channel, meta.attempts,
+        );
+        Ok(())
+    }
+
+    /// Ids currently sitting in `expired/` (oldest first).
+    pub fn expired_ids(&self) -> Vec<String> {
+        self.walk_files("expired")
+            .into_iter()
+            .map(|(_, m)| m.id)
+            .collect()
+    }
+
+    /// Ids of expired notices already reported through the single
+    /// aggregate notice (bounded: keeps the most recent entries).
+    pub fn reported_expired(&self) -> std::collections::BTreeSet<String> {
+        std::fs::read_to_string(self.dir("state").join("expired-reported.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    /// Expired ids not yet covered by the aggregate notice.
+    pub fn unreported_expired(&self) -> Vec<String> {
+        let reported = self.reported_expired();
+        self.expired_ids()
+            .into_iter()
+            .filter(|id| !reported.contains(id))
+            .collect()
+    }
+
+    /// Mark expired ids as covered by the aggregate notice.
+    pub fn mark_expired_reported(&self, ids: &[String]) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
+        let mut reported = self.reported_expired();
+        for id in ids {
+            reported.insert(id.clone());
+        }
+        // Bound the ledger so a year of expiries cannot grow it without
+        // limit: keep the newest entries (sorted ids carry the claim
+        // epoch in their names only loosely, so keep count-based).
+        while reported.len() > 5000 {
+            if let Some(first) = reported.iter().next().cloned() {
+                reported.remove(&first);
+            } else {
+                break;
+            }
+        }
+        let kept: Vec<&String> = reported.iter().collect();
+        let tmp = self.dir("state").join(".expired-reported.tmp");
+        dxp4800_core::fsync_write(
+            &tmp,
+            serde_json::to_string(&kept)
+                .map_err(std::io::Error::other)?
+                .as_bytes(),
+            0o600,
+        )?;
+        fs::rename(&tmp, self.dir("state").join("expired-reported.json"))?;
+        fsync_dir(&self.dir("state"))?;
+        Ok(())
+    }
+
     /// Did the specific delivered report `base_id` land in dead? The core
     /// tracks the active dedup entry's last delivered message id, so a
     /// historical dead record does not disable dedup forever after a later

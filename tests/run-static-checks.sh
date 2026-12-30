@@ -3505,53 +3505,74 @@ if grep -q 'default:' <<<"${_bt_block}"; then
 else
     ok "ldap backup_time has no default (NAS-88)"
 fi
-# NAS-88 live drills (injected time, never a real clock wait).
+# The entrypoint interprets the normalized RFC 3339 time-of-day only
+# (contract validation parses the declaration with the `time` crate):
+# bare HH:MM and short-offset declaration spellings die loud here.
+# Live drills below use injected time, never a real clock wait.
 _NOW_BEFORE="$(date -u -d '2026-01-01 01:00' +%s)"
 _WANT_BEFORE="$(date -u -d '2026-01-01 02:30' +%s)"
-_GOT_BEFORE="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 02:30 "${_NOW_BEFORE}")"
+_GOT_BEFORE="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 02:30:00Z "${_NOW_BEFORE}")"
 _NOW_AFTER="$(date -u -d '2026-01-01 03:00' +%s)"
 _WANT_AFTER="$(date -u -d '2026-01-02 02:30' +%s)"
-_GOT_AFTER="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 02:30 "${_NOW_AFTER}")"
+_GOT_AFTER="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 02:30:00Z "${_NOW_AFTER}")"
 if [[ "${_GOT_BEFORE}" == "${_WANT_BEFORE}" && "${_GOT_AFTER}" == "${_WANT_AFTER}" ]]; then
-    ok "ldap next-backup math hits the absolute time before/after it (NAS-88)"
+    ok "ldap next-backup math hits the absolute time before/after it (normalized Z)"
 else
     bad "ldap next-backup math missed (before ${_GOT_BEFORE}!=${_WANT_BEFORE} or after ${_GOT_AFTER}!=${_WANT_AFTER})"
 fi
 if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup 25:00 "${_NOW_BEFORE}" >/dev/null 2>&1; then
     bad "ldap accepted backup_time 25:00 (must refuse loud)"
 else
-    ok "ldap refuses a non-HH:MM backup_time loud (NAS-88)"
+    ok "ldap refuses a non-normalized backup_time loud"
 fi
-# NAS-92: ISO 8601 offset spelling (container-TZ-independent). The
+# ISO 8601 offset spelling, normalized (container-TZ-independent). The
 # container fleet runs UTC while the declaration means JST, so the drill
 # pins TZ=UTC and still expects the JST wall time.
 _NOW_JST_BEFORE="$(date -u -d '2025-12-31 16:00' +%s)"
 _WANT_JST_BEFORE="$(date -u -d '2025-12-31 17:00' +%s)"
-_GOT_JST_BEFORE="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:00' "${_NOW_JST_BEFORE}")"
+_GOT_JST_BEFORE="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00:00+09:00' "${_NOW_JST_BEFORE}")"
 _NOW_JST_AFTER="$(date -u -d '2025-12-31 18:00' +%s)"
 _WANT_JST_AFTER="$(date -u -d '2026-01-01 17:00' +%s)"
-_GOT_JST_AFTER="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:00' "${_NOW_JST_AFTER}")"
+_GOT_JST_AFTER="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00:00+09:00' "${_NOW_JST_AFTER}")"
 if [[ "${_GOT_JST_BEFORE}" == "${_WANT_JST_BEFORE}" && "${_GOT_JST_AFTER}" == "${_WANT_JST_AFTER}" ]]; then
-    ok "ldap next-backup math hits 02:00+09:00 under TZ=UTC before/after it (NAS-92)"
+    ok "ldap next-backup math hits 02:00:00+09:00 under TZ=UTC before/after it (normalized offset)"
 else
     bad "ldap offset backup math missed (before ${_GOT_JST_BEFORE}!=${_WANT_JST_BEFORE} or after ${_GOT_JST_AFTER}!=${_WANT_JST_AFTER})"
 fi
-_GOT_JST_TZ_INDEPENDENT="$(TZ=Pacific/Kiritimati ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:00' "${_NOW_JST_BEFORE}")"
+_GOT_JST_TZ_INDEPENDENT="$(TZ=Pacific/Kiritimati ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00:00+09:00' "${_NOW_JST_BEFORE}")"
 if [[ "${_GOT_JST_TZ_INDEPENDENT}" == "${_WANT_JST_BEFORE}" ]]; then
-    ok "ldap offset backup math is TZ-independent (NAS-92)"
+    ok "ldap offset backup math is TZ-independent (normalized offset)"
 else
     bad "ldap offset backup math moved with TZ (${_GOT_JST_TZ_INDEPENDENT}!=${_WANT_JST_BEFORE})"
 fi
-if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+25:00' "${_NOW_BEFORE}" >/dev/null 2>&1; then
-    bad "ldap accepted backup_time 02:00+25:00 (must refuse loud)"
+# Fractional seconds in the normalized shape keep the same instant.
+_NOW_FRAC="$(date -u -d '2026-01-01 18:00' +%s)"
+_WANT_FRAC="$(date -u -d '2026-01-01 18:30:09' +%s)"
+_GOT_FRAC="$(TZ=UTC ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '18:30:09.57Z' "${_NOW_FRAC}")"
+if [[ "${_GOT_FRAC}" == "${_WANT_FRAC}" ]]; then
+    ok "ldap next-backup math keeps the fractional-second instant (normalized)"
 else
-    ok "ldap refuses an out-of-range UTC offset loud (NAS-92)"
+    bad "ldap fractional backup math missed (${_GOT_FRAC}!=${_WANT_FRAC})"
 fi
-if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00+09:60' "${_NOW_BEFORE}" >/dev/null 2>&1; then
-    bad "ldap accepted backup_time 02:00+09:60 (must refuse loud)"
+if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00:00+25:00' "${_NOW_BEFORE}" >/dev/null 2>&1; then
+    bad "ldap accepted backup_time 02:00:00+25:00 (must refuse loud)"
 else
-    ok "ldap refuses an out-of-range offset minute loud (NAS-92)"
+    ok "ldap refuses an out-of-range UTC offset loud (normalized)"
 fi
+if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup '02:00:00+09:60' "${_NOW_BEFORE}" >/dev/null 2>&1; then
+    bad "ldap accepted backup_time 02:00:00+09:60 (must refuse loud)"
+else
+    ok "ldap refuses an out-of-range offset minute loud (normalized)"
+fi
+# Declaration spellings are refused here: only the normalized shape
+# from contract validation is interpreted (the `time` crate parses the
+# declaration side; these reach the entrypoint only via manual override).
+for _decl in '02:30' '02:00+09:00' '02:00+0900' '183009' '18:30:09,57Z'; do
+    if ./tools/tool-images/dxp4800-ldap.sh --test-next-backup "${_decl}" "${_NOW_BEFORE}" >/dev/null 2>&1; then
+        bad "ldap interpreted the declaration spelling ${_decl} (normalized shape only)"
+    fi
+done
+ok "ldap refuses declaration spellings (normalized shape only)"
 if ./tools/tool-images/dxp4800-ldap.sh --test-supervise-fast >/tmp/nas88-drill.log 2>&1; then
     ok "ldap supervisor fails loud at once on child death (NAS-88 wait-event drill)"
 else
@@ -4693,6 +4714,61 @@ check_grep tools/tool-images/dxp4800-notify-line.app.yaml '^user: 1741$' "notify
 check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^version: 0\.1\.0-p0$' "notify-gmail has a public version pin placeholder"
 check_grep tools/tool-images/dxp4800-notify-channel.sh 'foreign LINE credential' "channel image refuses foreign credentials"
 check_grep tools/tool-images/dxp4800-notify-channel.sh 'classify_http' "channel plugin classifies permanent vs transient HTTP status"
+# Notification policy, LINE quota: a 429 with a monthly-limit body must
+# exit 3 (hold + escalate, never dead-letter) with the response body
+# recorded; a plain 429 stays transient (exit 1) with the body recorded.
+# Live drill against a stub HTTP endpoint (no outside network).
+_TQ="$(mktemp -d)"
+_TQ_PORT="18099"
+printf 'LINE_CHANNEL_TOKEN=x\nLINE_NOTIFY_ID=y\nLINE_PUSH_URL=http://127.0.0.1:%s/monthly\n' "${_TQ_PORT}" > "${_TQ}/channel-monthly.env"
+printf 'LINE_CHANNEL_TOKEN=x\nLINE_NOTIFY_ID=y\nLINE_PUSH_URL=http://127.0.0.1:%s/ratelimit\n' "${_TQ_PORT}" > "${_TQ}/channel-rate.env"
+python3 - "${_TQ_PORT}" <<'PYEOF' &
+import http.server, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', 0))
+        self.rfile.read(length)
+        if self.path == '/monthly':
+            body = b'{"message":"You have reached your monthly limit of messages"}'
+            code = 429
+        else:
+            body = b'{"message":"Too Many Requests"}'
+            code = 429
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
+PYEOF
+_TQ_PID=$!
+sleep 1
+if DXP4800_CHANNEL=line ./tools/tool-images/dxp4800-notify-channel.sh --secrets "${_TQ}/channel-monthly.env" --subject "t" --body "b" >"${_TQ}/out-monthly" 2>&1; then
+    bad "channel plugin accepted a monthly-quota 429 (must exit 3 hold)"
+else
+    _TQ_RC=$?
+    if [[ "${_TQ_RC}" -eq 3 ]] && grep -qi 'monthly' "${_TQ}/out-monthly"; then
+        ok "channel plugin holds on monthly-quota 429 (exit 3, body recorded)"
+    else
+        bad "channel plugin monthly-quota 429 misclassified (rc=${_TQ_RC}): $(cat "${_TQ}/out-monthly")"
+    fi
+fi
+if DXP4800_CHANNEL=line ./tools/tool-images/dxp4800-notify-channel.sh --secrets "${_TQ}/channel-rate.env" --subject "t" --body "b" >"${_TQ}/out-rate" 2>&1; then
+    bad "channel plugin accepted a rate-limit 429 (must exit 1 transient)"
+else
+    _TQ_RC=$?
+    if [[ "${_TQ_RC}" -eq 1 ]] && grep -q 'Too Many Requests' "${_TQ}/out-rate"; then
+        ok "channel plugin retries a rate-limit 429 (exit 1, body recorded)"
+    else
+        bad "channel plugin rate-limit 429 misclassified (rc=${_TQ_RC}): $(cat "${_TQ}/out-rate")"
+    fi
+fi
+kill "${_TQ_PID}" 2>/dev/null || true
+wait "${_TQ_PID}" 2>/dev/null || true
+rm -rf "${_TQ}"
 check_grep rust/dxp4800-notify/src/sender.rs 'permanent_http_status' "Rust sender classifies permanent HTTP failures"
 check_grep rust/dxp4800-notify/src/bin/notify_channel.rs 'std::process::exit\(2\)' "notify-channel exits 2 on permanent failure"
 if [[ -e rust/dxp4800-notify/src/bin/notify_send.rs || -e site-services/units/notify-flush.service ]]; then

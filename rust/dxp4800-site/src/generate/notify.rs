@@ -277,11 +277,52 @@ pub(crate) fn gen_notify_with_plugins(
                 Value::String("line".to_string()),
             ]
         });
-    let rules = notify
+    // Classification routing (notification policy): severity >= 3 is
+    // the immediate class (gmail + LINE), severity <= 2 is mail-only
+    // plus aggregated (gmail, never LINE — the monthly LINE quota is
+    // spent only on actionable notices). When the site declares no
+    // routing rules, these defaults apply; site-declared rules come
+    // first and keep precedence. The mail-only tier drops "line" from
+    // the configured default channels (falling back to the full set
+    // only when that would leave nothing routable).
+    let site_rules = notify
         .get("routing")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let configured: Vec<String> = default_channels
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let mail_only: Vec<Value> = {
+        let mut keep: Vec<Value> = configured
+            .iter()
+            .filter(|c| c.as_str() != "line")
+            .map(|c| Value::String(c.clone()))
+            .collect();
+        if keep.is_empty() {
+            keep = default_channels.clone();
+        }
+        keep
+    };
+    let mut rules = site_rules;
+    if rules.is_empty()
+        && configured.iter().any(|c| c == "line")
+        && configured.iter().any(|c| c == "gmail")
+    {
+        rules = vec![
+            serde_json::json!({
+                "severity_min": crate::notify_policy::IMMEDIATE_SEVERITY,
+                "channels": default_channels.clone(),
+            }),
+            serde_json::json!({
+                "severity_min": 0,
+                "severity_max": crate::notify_policy::MAIL_ONLY_SEVERITY,
+                "channels": mail_only,
+            }),
+        ];
+    }
     let window_secs = notify
         .get("dedup_window_hours")
         .and_then(Value::as_u64)

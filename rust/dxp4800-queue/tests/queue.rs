@@ -1433,3 +1433,252 @@ fn concurrent_counter_updates_are_serialized_under_spool_lock() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn line_monthly_quota_exit3_is_held_and_escalated_never_deadlettered() {
+    // Notification policy, monthly LINE quota: plugin exit 3 (429 with
+    // a monthly-limit body) holds the LINE copy with attempts untouched
+    // (it can never dead-letter on exhaustion) and escalates a mail
+    // copy. fail-before: a 429 was transient-only and eventually died
+    // in dead after 8 attempts, or was treated as permanent.
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("quota-hold");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    let mut m = msg("quota-1", 3, 1);
+    m.subject = "LINE quota notice".into();
+    m.body = "quota body".into();
+    spool.enqueue(&m, "line", 100).unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(
+        &routing,
+        r#"{"default_channels":["line","gmail"],"rules":[]}"#,
+    )
+    .unwrap();
+    let log = root.join("channel-calls.log");
+    let stub = root.join("quota-stub");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/usr/bin/env bash\nlog={:?}\necho \"CHANNEL $*\" >> \"$log\"\ncat >> \"$log\"\necho '---' >> \"$log\"\nif [[ \" $* \" == *\" line \"* ]]; then echo \"HTTPError(429) monthly quota; body: You have reached your monthly limit\" >&2; exit 3; fi\nexit 0\n",
+            log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Ten passes: a transient retry would dead-letter after 8 attempts;
+    // a hold keeps the copy queued with attempts untouched (later
+    // passes are quiet — the copy backs off — but nothing is dropped).
+    let deliver = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
+            .args([
+                "deliver",
+                "--spool",
+                &spool_root.to_string_lossy(),
+                "--routing",
+                &routing.to_string_lossy(),
+                "--config",
+                &config.to_string_lossy(),
+                "--channel-cmd",
+                &stub.to_string_lossy(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let out = deliver();
+    assert!(
+        !out.status.success(),
+        "quota hold keeps the pass loud: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("monthly"),
+        "429 body must be recorded loud: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for _ in 0..9 {
+        let _ = deliver();
+    }
+    assert!(
+        spool_root.join("dead").read_dir().unwrap().next().is_none(),
+        "held quota copy must never dead-letter"
+    );
+    let line_files: Vec<String> = ["new", "cur"]
+        .iter()
+        .flat_map(|d| spool_root.join(d).read_dir().unwrap().flatten())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !line_files.is_empty(),
+        "LINE copy must be retained (held, never dropped)"
+    );
+    assert!(
+        line_files.iter().all(|n| n.contains("__a0__")),
+        "hold must not consume attempts: {line_files:?}"
+    );
+    let delivered: Vec<String> = spool_root
+        .join("delivered")
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        delivered.iter().any(|n| n.contains("--gmail")),
+        "the notice must be escalated to gmail: {delivered:?}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        calls.contains("escalated from LINE"),
+        "gmail copy must carry the escalation note"
+    );
+}
+
+#[test]
+fn rate_limit_429_body_is_recorded_and_retried_transient() {
+    // 429 without a monthly body is a rate limit: transient retry with
+    // backoff (attempts consumed), the response body recorded loud —
+    // and never permanent.
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("ratelimit-429");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    let mut m = msg("rl-1", 3, 1);
+    m.subject = "rate limit notice".into();
+    spool.enqueue(&m, "line", 100).unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["line"],"rules":[]}"#).unwrap();
+    let log = root.join("channel-calls.log");
+    let stub = root.join("rl-stub");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/usr/bin/env bash\nlog={:?}\ncat >> \"$log\"\necho '---' >> \"$log\"\necho \"HTTPError(429); body: Too Many Requests retry after 60\" >&2\nexit 1\n",
+            log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
+        .args([
+            "deliver",
+            "--spool",
+            &spool_root.to_string_lossy(),
+            "--routing",
+            &routing.to_string_lossy(),
+            "--config",
+            &config.to_string_lossy(),
+            "--channel-cmd",
+            &stub.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "transient failure keeps the pass loud"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stderr.contains("Too Many Requests"),
+        "429 response body must be recorded: {stderr}"
+    );
+    assert!(
+        spool_root.join("dead").read_dir().unwrap().next().is_none(),
+        "a rate limit must never dead-letter at once"
+    );
+    let queued: Vec<String> = spool_root
+        .join("new")
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        queued.iter().any(|n| n.contains("__a1__")),
+        "transient retry consumes one attempt with backoff: {queued:?}"
+    );
+}
+
+#[test]
+fn expired_notices_aggregate_once_to_gmail_and_never_deliver() {
+    // Freshness: an expired backlog item is never delivered; it is
+    // reported as ONE mail-only aggregate, and recovery sends no
+    // replay. fail-before: expiries sat silent in expired/ with no
+    // report at all (or were retried as live mail).
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("expired-aggregate");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    let mut m = msg("ORIGINAL-DO-NOT-DELIVER", 2, 1);
+    m.subject = "ORIGINAL-DO-NOT-DELIVER".into();
+    m.expires_at = Some(1);
+    spool.enqueue(&m, "gmail", 100).unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
+    let log = root.join("channel-calls.log");
+    let stub = root.join("drain-stub");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/usr/bin/env bash\nlog={:?}\ncat >> \"$log\"\necho '---' >> \"$log\"\nexit 0\n",
+            log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
+            .args([
+                "deliver",
+                "--spool",
+                &spool_root.to_string_lossy(),
+                "--routing",
+                &routing.to_string_lossy(),
+                "--config",
+                &config.to_string_lossy(),
+                "--channel-cmd",
+                &stub.to_string_lossy(),
+            ])
+            .output()
+            .unwrap()
+    };
+    // Pass 1: the claim path expires the item (no delivery of it).
+    let _ = run();
+    // Pass 2: the aggregate is enqueued and delivered once via gmail.
+    let _ = run();
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !calls.contains("\"subject\":\"ORIGINAL-DO-NOT-DELIVER\""),
+        "the expired original must never be delivered as a notice (its id may appear inside the aggregate): {calls}"
+    );
+    assert!(
+        calls.contains("expired notices discarded (1)"),
+        "one aggregate must report the discard: {calls}"
+    );
+    // Pass 3: no replay (the ledger covers the expired id).
+    let _ = run();
+    let calls2 = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        calls2.matches("expired notices discarded").count(),
+        1,
+        "the aggregate must fire exactly once: {calls2}"
+    );
+}

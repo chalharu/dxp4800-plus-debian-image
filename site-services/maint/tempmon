@@ -129,8 +129,16 @@ if (( should_send == 1 )); then
     kind_args=()
     severity=3
     target="tempmon:clear"
+    # Warning and recovery share one correlation group; recovery `clear`
+    # re-arms the same key the warning holds.
+    group_args=(--correlation-group tempmon)
     if [[ "${new_state}" == OK ]]; then
+        # Recovery pairs with its warning (notification policy: paired
+        # aggregate, mail only). The same dedup key plus `clear`
+        # re-arms the warning; the correlation group ties the pair.
         kind_args=(--event-kind clear)
+        severity=2
+        group_args=(--correlation-group tempmon)
     else
         # State-target dedup key: a changed condition/new target or higher
         # severity passes the window; identical ongoing state still folds.
@@ -142,9 +150,11 @@ if (( should_send == 1 )); then
         done
     fi
     if [[ -x "${NOTIFY_ENQUEUE}" ]]; then
+        # Warning (severity 3/4) is immediate (mail + LINE); recovery
+        # (severity 2) is the paired aggregate (mail only).
         if ! "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --subject "${subject}" \
             --body "${body}" --severity "${severity}" --dedup-key "tempmon:state" \
-            --target "${target}" --ack-timeout 180 "${kind_args[@]}"; then
+            --target "${target}" --ack-timeout 180 "${kind_args[@]}" "${group_args[@]}"; then
             echo "tempmon: ERROR: notify-enqueue failed; state not advanced (will retry)" >&2
             notified=0
         fi

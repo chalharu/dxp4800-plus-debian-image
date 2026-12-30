@@ -291,6 +291,54 @@ fn main() {
                 );
                 std::process::exit(0);
             }
+            // Freshness: expired notices are never delivered (the claim
+            // path already moved them aside). Report the not-yet-reported
+            // ones as ONE mail-only aggregate so recovery never replays
+            // a flood and no expiry goes silently unreported.
+            {
+                let unreported = spool.unreported_expired();
+                let gmail_ready = channel_cmd.is_some() || plugin_map.contains_key("gmail");
+                if !unreported.is_empty() && gmail_ready {
+                    use dxp4800_queue::{Message, spool::SPOOL_SCHEMA};
+                    let n = unreported.len();
+                    let aggregate = Message {
+                        schema_version: SPOOL_SCHEMA,
+                        id: format!("expired-aggregate-{}-{n}", wall_now()),
+                        created_at: String::new(),
+                        source: "notify-core".to_string(),
+                        severity: 2,
+                        subject: format!("dxp4800 expired notices discarded ({n})"),
+                        body: format!(
+                            "{n} expired notice(s) discarded without delivery (freshness: expired backlog is dropped, never replayed; ids: {}); recovery sends no replay.",
+                            unreported.join(", ")
+                        ),
+                        dedup_key: "spool-expired-aggregate".to_string(),
+                        expires_at: None,
+                        event_kind: None,
+                        correlation_group: None,
+                        targets: Vec::new(),
+                        channels: vec!["gmail".to_string()],
+                    };
+                    match spool.enqueue(&aggregate, "gmail", monotonic_now()) {
+                        Ok(_) => {
+                            if let Err(e) = spool.mark_expired_reported(&unreported) {
+                                eprintln!(
+                                    "notify-core: expired aggregate enqueued but ledger update failed: {e} (may re-report next pass; loud)"
+                                );
+                            } else {
+                                eprintln!(
+                                    "notify-core: {n} expired notice(s) aggregated into one gmail notice (freshness)"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "notify-core: expired aggregate enqueue failed: {e} (loud; will retry next pass)"
+                            );
+                        }
+                    }
+                }
+            }
             let mut any_failed = false;
             for ch in channels {
                 if channel_cmd.is_none() && !plugin_map.contains_key(&ch) {
@@ -324,108 +372,197 @@ fn main() {
                         continue;
                     }
                     let payload = serde_json::to_string(&claimed.message).unwrap_or_default();
-                    let output = if let Some(cmd) = channel_cmd.as_ref() {
-                        Command::new(cmd)
-                            .args(["--channel", &ch])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::inherit())
-                            .spawn()
-                            .and_then(|mut child| {
-                                use std::io::Write;
-                                if let Some(mut stdin) = child.stdin.take() {
-                                    stdin.write_all(payload.as_bytes())?;
-                                }
-                                child.wait()
-                            })
-                    } else {
-                        let spec = &plugin_map[&ch];
-                        let image = spec
-                            .get("image")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let user = spec
-                            .get("user")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0);
-                        let secret_file = spec
-                            .get("secrets_file")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let network = spec
-                            .get("network")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        if image.is_empty()
-                            || user == 0
-                            || secret_file.is_empty()
-                            || network.is_empty()
-                        {
-                            eprintln!(
-                                "notify-core: channel {ch} plugin map incomplete (queue retained; loud)"
-                            );
-                            any_failed = true;
-                            break;
-                        }
-                        let subject = claimed.message.subject.as_str();
-                        let body = claimed.message.body.as_str();
-                        Command::new(&podman)
-                            // Start exactly with the contract-declared
-                            // network (host egress for the channel images),
-                            // pinned image only (--pull=never), non-root,
-                            // read-only rootfs, cap-drop ALL, and only its
-                            // own secret file mounted.
-                            .args(["run", "--rm", "--network", network, "--cap-drop", "ALL"])
-                            .args(["--pull=never", "--security-opt", "no-new-privileges"])
-                            .args(["--read-only", "--tmpfs", "/tmp"])
-                            .args(["--user", &format!("{user}:{user}")])
-                            .args(["-v", &format!("{secret_file}:/run/secrets/channel.env:ro")])
-                            .args([
-                                image,
-                                "--secrets",
-                                "/run/secrets/channel.env",
-                                "--subject",
-                                subject,
-                                "--body",
-                                body,
-                            ])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::inherit())
-                            .output()
-                            .map(|o| o.status)
-                    };
-                    let (ok, permanent) = match output {
-                        Ok(s) if s.success() => (true, false),
-                        Ok(s) => {
-                            // Plugin contract: exit 2 = permanent/config
-                            // failure (critical may dead-letter); exit 1 =
-                            // transient retry.
-                            (false, s.code() == Some(2))
+                    // Plugin stderr is captured (not inherited): a 429
+                    // records its response body here, and the monthly-quota
+                    // routing below reads it back. The capture is re-emitted
+                    // loud on failure so the journal keeps the evidence.
+                    // (status, stderr) pair: plugin contract exit 0 = sent,
+                    // 1 = transient retry, 2 = permanent/config failure
+                    // (critical may dead-letter), 3 = monthly-quota hold
+                    // (kept, never dead-lettered, escalated to mail).
+                    let output: Result<(std::process::ExitStatus, String), std::io::Error> =
+                        if let Some(cmd) = channel_cmd.as_ref() {
+                            Command::new(cmd)
+                                .args(["--channel", &ch])
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::piped())
+                                .spawn()
+                                .and_then(|mut child| {
+                                    use std::io::{Read, Write};
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        stdin.write_all(payload.as_bytes())?;
+                                    }
+                                    let status = child.wait()?;
+                                    let mut err_text = String::new();
+                                    if let Some(mut stderr) = child.stderr.take() {
+                                        let _ = stderr.read_to_string(&mut err_text);
+                                    }
+                                    Ok((status, err_text))
+                                })
+                        } else {
+                            let spec = &plugin_map[&ch];
+                            let image = spec
+                                .get("image")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let user = spec
+                                .get("user")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let secret_file = spec
+                                .get("secrets_file")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let network = spec
+                                .get("network")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if image.is_empty()
+                                || user == 0
+                                || secret_file.is_empty()
+                                || network.is_empty()
+                            {
+                                eprintln!(
+                                    "notify-core: channel {ch} plugin map incomplete (queue retained; loud)"
+                                );
+                                any_failed = true;
+                                break;
+                            }
+                            let subject = claimed.message.subject.as_str();
+                            let body = claimed.message.body.as_str();
+                            Command::new(&podman)
+                                // Start exactly with the contract-declared
+                                // network (host egress for the channel images),
+                                // pinned image only (--pull=never), non-root,
+                                // read-only rootfs, cap-drop ALL, and only its
+                                // own secret file mounted.
+                                .args(["run", "--rm", "--network", network, "--cap-drop", "ALL"])
+                                .args(["--pull=never", "--security-opt", "no-new-privileges"])
+                                .args(["--read-only", "--tmpfs", "/tmp"])
+                                .args(["--user", &format!("{user}:{user}")])
+                                .args(["-v", &format!("{secret_file}:/run/secrets/channel.env:ro")])
+                                .args([
+                                    image,
+                                    "--secrets",
+                                    "/run/secrets/channel.env",
+                                    "--subject",
+                                    subject,
+                                    "--body",
+                                    body,
+                                ])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::piped())
+                                .output()
+                                .map(|o| {
+                                    (o.status, String::from_utf8_lossy(&o.stderr).into_owned())
+                                })
+                                .map_err(|e| {
+                                    std::io::Error::other(format!("podman output failed: {e}"))
+                                })
+                        };
+                    enum Outcome {
+                        Delivered,
+                        Transient,
+                        Permanent,
+                        QuotaHeld,
+                    }
+                    let outcome = match output {
+                        Ok((s, _)) if s.success() => Outcome::Delivered,
+                        Ok((s, captured)) => {
+                            let trimmed: String = captured.chars().take(2000).collect();
+                            if !trimmed.trim().is_empty() {
+                                eprintln!(
+                                    "notify-core: channel {ch} plugin stderr for {}: {trimmed}",
+                                    claimed.message.id
+                                );
+                            }
+                            match s.code() {
+                                // Plugin contract: exit 2 = permanent/config
+                                // failure (critical may dead-letter);
+                                // exit 1 = transient retry with backoff;
+                                // exit 3 = monthly-quota hold (kept, never
+                                // dead-lettered, escalated to mail).
+                                // 429 is never permanent: the body above
+                                // tells a rate limit (retry) apart from the
+                                // monthly quota (hold).
+                                Some(2) => Outcome::Permanent,
+                                Some(3) => Outcome::QuotaHeld,
+                                _ => Outcome::Transient,
+                            }
                         }
                         Err(e) => {
                             eprintln!(
                                 "notify-core: channel {ch} spawn/io failure for {}: {e} (transient retry)",
                                 claimed.message.id
                             );
-                            (false, false)
+                            Outcome::Transient
                         }
                     };
-                    if ok {
-                        if let Err(e) = spool.ack(&claimed) {
-                            eprintln!(
-                                "notify-core: ack failed for {}--{ch}: {e} (loud; claim remains for expiry)",
-                                claimed.message.id
-                            );
-                            any_failed = true;
+                    match outcome {
+                        Outcome::Delivered => {
+                            if let Err(e) = spool.ack(&claimed) {
+                                eprintln!(
+                                    "notify-core: ack failed for {}--{ch}: {e} (loud; claim remains for expiry)",
+                                    claimed.message.id
+                                );
+                                any_failed = true;
+                            }
                         }
-                    } else {
-                        any_failed = true;
-                        if let Err(e) = spool.fail(&claimed, permanent, 8, monotonic_now(), 30) {
-                            eprintln!(
-                                "notify-core: fail/requeue failed for {}--{ch}: {e} (loud; claim remains for expiry)",
-                                claimed.message.id
-                            );
+                        Outcome::Transient => {
+                            any_failed = true;
+                            if let Err(e) = spool.fail(&claimed, false, 8, monotonic_now(), 30) {
+                                eprintln!(
+                                    "notify-core: fail/requeue failed for {}--{ch}: {e} (loud; claim remains for expiry)",
+                                    claimed.message.id
+                                );
+                            }
+                        }
+                        Outcome::Permanent => {
+                            any_failed = true;
+                            if let Err(e) = spool.fail(&claimed, true, 8, monotonic_now(), 30) {
+                                eprintln!(
+                                    "notify-core: fail/requeue failed for {}--{ch}: {e} (loud; claim remains for expiry)",
+                                    claimed.message.id
+                                );
+                            }
+                        }
+                        Outcome::QuotaHeld => {
+                            // Monthly quota: hold the copy with a long
+                            // backoff (attempts untouched, so it can never
+                            // dead-letter on exhaustion) and escalate a
+                            // mail copy so the notice still reaches the
+                            // operator. Loud, like every other retention.
+                            any_failed = true;
+                            if ch == "line" {
+                                let mut mail = claimed.message.clone();
+                                mail.body = format!(
+                                    "{}\n\n[escalated from LINE: monthly quota reached; LINE copy held, never dropped]",
+                                    mail.body
+                                );
+                                match spool.enqueue(&mail, "gmail", monotonic_now()) {
+                                    Ok(_) => eprintln!(
+                                        "notify-core: channel line monthly quota for {}: held + escalated to gmail",
+                                        claimed.message.id
+                                    ),
+                                    Err(e) => eprintln!(
+                                        "notify-core: channel line monthly quota for {}: held, gmail escalation failed: {e} (loud; line copy retained)",
+                                        claimed.message.id
+                                    ),
+                                }
+                            } else {
+                                eprintln!(
+                                    "notify-core: channel {ch} monthly quota for {}: held (retained, backoff 1h)",
+                                    claimed.message.id
+                                );
+                            }
+                            if let Err(e) = spool.hold(&claimed, monotonic_now(), 3600) {
+                                eprintln!(
+                                    "notify-core: hold failed for {}--{ch}: {e} (loud; claim remains for expiry)",
+                                    claimed.message.id
+                                );
+                            }
                         }
                     }
                 }

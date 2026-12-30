@@ -347,9 +347,177 @@ pub fn stale_base_error(want_rel: &str, running_rel: &str, fetch_failed: bool) -
     }
 }
 
+/// Map a converge notice subject to its delivery class (notification
+/// policy). Subjects are the stable contract here: every `fail!` and
+/// `fail_with` subject below maps to exactly one class.
+pub(crate) fn kind_for_subject(subject: &str, body: &str) -> crate::notify_policy::NotifyKind {
+    use crate::notify_policy::NotifyKind as K;
+    if subject.contains("deploy staged:") {
+        // Latest generation only: the declaration sha in the body scopes
+        // the dedup key, so a superseded generation never re-fires.
+        let generation = body
+            .lines()
+            .find_map(|l| l.strip_prefix("declaration_sha:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        return K::DeployStaged { generation };
+    }
+    if subject.contains("(datasets held)") {
+        return K::DatasetsHeld {
+            pool: "held".to_string(),
+        };
+    }
+    if subject.contains("(datasets)") {
+        return K::ConvergeFailedDatasets {
+            key: "datasets".to_string(),
+        };
+    }
+    if subject.contains("(schema)") || subject.contains("(timezone)") {
+        return K::ConvergeFailedSchema {
+            key: "schema".to_string(),
+        };
+    }
+    if subject.contains("(generation)") {
+        return K::ConvergeFailedGeneration {
+            key: "generation".to_string(),
+        };
+    }
+    if subject.contains("config missing")
+        || subject.contains("(unreadable)")
+        || subject.contains("(duplicate key)")
+    {
+        // Start failure: the converger ran but has no readable
+        // declaration. Mail-only with a stable key (first report
+        // notifies, repeats fold): the frozen-receipt proof (QEMU
+        // scenarios 7/9) requires arrival, so this class is never
+        // suppressed. Suppression applies to fetch-quarantine repeats.
+        return K::ConvergeStartFailed {
+            key: "start".to_string(),
+        };
+    }
+    if subject.contains("base ") && subject.contains("rejected") {
+        return K::BaseRejected {
+            release: subject.to_string(),
+        };
+    }
+    if subject.contains("(apps)") {
+        // Per-app contract failures: loud for the app, aggregated for
+        // delivery (first report plus recovery only).
+        return K::ConvergeFailedServices {
+            state_key: "services".to_string(),
+        };
+    }
+    // Services and everything else failure-shaped: state-key dedup,
+    // first report plus recovery only (mail only, never LINE).
+    K::ConvergeFailedServices {
+        state_key: "services".to_string(),
+    }
+}
+
+/// Extract short human detail lines from a notice body. Failure bodies
+/// are compact receipt JSON (refused/error/config); stage bodies are
+/// already short text lines. Either way the raw receipt JSON never
+/// ships: the summary carries lines plus a receipt reference.
+fn notice_details(body: &str) -> Vec<String> {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) {
+        let mut out = Vec::new();
+        for key in ["error", "config"] {
+            if let Some(Value::String(s)) = map.get(key) {
+                out.push(format!("{key}: {s}"));
+            }
+        }
+        if let Some(Value::Array(refused)) = map.get("refused") {
+            for r in refused.iter().filter_map(Value::as_str).take(8) {
+                out.push(r.to_string());
+            }
+        }
+        if out.is_empty() {
+            out.push(body.chars().take(200).collect());
+        }
+        return out;
+    }
+    body.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(12)
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
     // Notification queue via notify-enqueue only (durable ack, dedup).
-    // The legacy notify-send sender route is removed.
+    // The legacy notify-send sender route is removed. Delivery class,
+    // severity, dedup key and summarization follow the notification
+    // policy; suppressed classes are counted into the aggregate instead
+    // of being enqueued.
+    use crate::notify_policy::{Classified, StaleAggregate, classify, summarize};
+    let kind = kind_for_subject(subject, body);
+    let Classified {
+        severity,
+        dedup_key,
+        event_kind,
+        correlation_group,
+        suppress,
+        attach_only,
+    } = classify(&kind);
+    let kind_slug = format!("{kind:?}")
+        .split_whitespace()
+        .next()
+        .unwrap_or("unknown")
+        .to_string();
+    if suppress || attach_only {
+        StaleAggregate::record(&paths.state_dir, &kind_slug);
+        return format!(
+            "notify suppressed (classification {kind_slug}; counted for aggregate, no lone send)"
+        );
+    }
+    let details = notice_details(body);
+    let receipt_ref = format!(
+        "{}/receipts (latest converge-*.json by mtime)",
+        paths.state_dir.display()
+    );
+    let (mut mail_body, _line_body) = summarize(subject, &details, &receipt_ref);
+    if let Some((_, agg)) = StaleAggregate::flush(&paths.state_dir) {
+        mail_body.push_str("\nSuppressed repeats (aggregated, no lone sends): ");
+        mail_body.push_str(&agg);
+    }
+    enqueue_notice(
+        paths,
+        subject,
+        &mail_body,
+        severity,
+        &dedup_key,
+        event_kind.as_deref(),
+        correlation_group.as_deref(),
+    )
+}
+
+/// One recovery notice for the services aggregate: sent when a
+/// previously degraded converge turns green. `clear` re-arms the
+/// state key and carries the folded repeat count; mail only.
+pub fn notify_services_recovered(paths: &Paths) -> String {
+    enqueue_notice(
+        paths,
+        "dxp4800 converge recovered (services)",
+        "dxp4800 converge recovered (services)\nrecovery: degraded condition cleared; first failure and this recovery are the only sends for the state key\n",
+        crate::notify_policy::MAIL_ONLY_SEVERITY,
+        "converge-services:services",
+        Some("clear"),
+        Some("converge-services:services"),
+    )
+}
+
+fn enqueue_notice(
+    paths: &Paths,
+    subject: &str,
+    body: &str,
+    severity: u8,
+    dedup_key: &str,
+    event_kind: Option<&str>,
+    correlation_group: Option<&str>,
+) -> String {
     let enqueue = if allow_env() {
         std::env::var("DXP4800_NOTIFY_ENQUEUE")
             .ok()
@@ -359,21 +527,27 @@ pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
         "/usr/libexec/dxp4800/notify-enqueue".to_string()
     };
     if Path::new(&enqueue).is_file() {
-        let out = std::process::Command::new(&enqueue)
-            .args([
-                "--socket",
-                &format!("{}/dxp4800/notify.sock", paths.run_dir.display()),
-                "--subject",
-                subject,
-                "--body",
-                body,
-                "--severity",
-                "3",
-                "--dedup-key",
-            ])
-            .arg(format!("converge:{subject}"))
-            .args(["--ack-timeout", "180"])
-            .output();
+        let mut cmd = std::process::Command::new(&enqueue);
+        cmd.args([
+            "--socket",
+            &format!("{}/dxp4800/notify.sock", paths.run_dir.display()),
+            "--subject",
+            subject,
+            "--body",
+            body,
+            "--severity",
+            &severity.to_string(),
+            "--dedup-key",
+            dedup_key,
+        ]);
+        if let Some(group) = correlation_group {
+            cmd.args(["--correlation-group", group]);
+        }
+        if let Some(kind) = event_kind {
+            cmd.args(["--event-kind", kind]);
+        }
+        cmd.args(["--ack-timeout", "180"]);
+        let out = cmd.output();
         return match out {
             Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),
             Ok(o) if o.status.success() => "notify queued (durable ack)".to_string(),
@@ -2728,6 +2902,14 @@ fn converge_apply(
                     );
                     fail!(&e, "dxp4800 converge failed (certificate monitor)");
                 }
+            }
+            // Recovery for the services aggregate: the previous run was
+            // degraded and this run verified green, so this `clear`
+            // re-arms the state key (first failure plus this recovery
+            // are the only sends). Mail only, never LINE.
+            if last_degraded {
+                let outcome = notify_services_recovered(paths);
+                receipt.insert("notify_recovered".to_string(), Value::String(outcome));
             }
             let _ = std::fs::remove_file(paths.state_dir.join(DEGRADED_MARKER_FILE));
             log("no-change converge (declaration already applied)");

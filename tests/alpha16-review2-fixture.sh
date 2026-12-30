@@ -229,7 +229,7 @@ PATH="${TMP}/curlbin:${PATH}" DXP4800_CHANNEL=gmail FAKE_CURL_CODE=301 \
 rc=$?
 set -e
 [[ "${rc}" == 2 ]] || fail "HTTP 301 misconfiguration must be permanent exit 2 (got ${rc})"
-grep -q "permanent=2" "${TMP}/ch301.out" || fail "HTTP 301 classification not logged"
+grep -q "class=2" "${TMP}/ch301.out" || fail "HTTP 301 classification not logged"
 set +e
 PATH="${TMP}/curlbin:${PATH}" DXP4800_CHANNEL=gmail FAKE_CURL_CODE=503 \
     "${CHANNEL_SH}" --secrets "${TMP}/gmail-good.env" --subject S --body B \

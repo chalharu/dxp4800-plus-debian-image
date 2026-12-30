@@ -246,6 +246,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tar",
+ "time",
  "ureq",
 ]
 

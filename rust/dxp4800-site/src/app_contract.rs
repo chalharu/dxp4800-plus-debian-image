@@ -831,13 +831,38 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
             ));
         }
     }
+    // `backup_time` is parsed by the `time` crate (ISO 8601 accepted
+    // forms), never by a contract `pattern` regex: a pattern would
+    // re-impose spelling limits (seconds, fractions, basic form, short
+    // offsets) that the normalizer accepts. The declaration contract
+    // therefore carries no `pattern` for it; validation here is the
+    // authority and refuses loud on anything unparsable.
+    if ename == "backup_time"
+        && let Value::String(s) = value
+    {
+        if s.is_empty() {
+            return Some(
+                "param \"backup_time\": must not be empty (leave it unset for no scheduled backup)"
+                    .to_string(),
+            );
+        }
+        if let Err(e) = crate::backup_time::normalize_backup_time(s) {
+            return Some(format!("apps[{decl_name}].param \"backup_time\": {e}"));
+        }
+        // Valid: fall through to the generic tail checks
+        // (control characters, `..`) below; only the `pattern`/`enum`
+        // spelling gate is skipped for this param.
+    }
     if ptype == "string" {
-        if let (Some(Value::Array(enums)), Value::String(s)) = (entry_map.get("enum"), value)
+        if ename != "backup_time"
+            && let (Some(Value::Array(enums)), Value::String(s)) = (entry_map.get("enum"), value)
             && !enums.iter().any(|e| e.as_str() == Some(s))
         {
             return Some(format!("param {ename:?}: must be one of {enums:?}"));
         }
-        if let (Some(Value::String(pat)), Value::String(s)) = (entry_map.get("pattern"), value) {
+        if ename != "backup_time"
+            && let (Some(Value::String(pat)), Value::String(s)) = (entry_map.get("pattern"), value)
+        {
             let anchored = format!("^(?:{pat})$");
             match Regex::new(&anchored) {
                 Ok(rx) => {
