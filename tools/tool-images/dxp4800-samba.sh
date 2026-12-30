@@ -871,7 +871,7 @@ run_subscribed_stream() {
     local line _drain _sync_rc=0 _fenced=0
     LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" \
         -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no \
-        -E sync=rp -b "${SUFFIX}" -s sub \
+        -E sync=rp -b "${WANT_SUFFIX}" -s sub \
         '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 \
         2>"${STATE_DIR}/ldap-subscribe.err" | {
         set +e
@@ -918,7 +918,7 @@ ldap_sync_preflight() {
     local _probe_out="" _probe_rc=0
     if _probe_out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 15 ldapsearch -x \
         -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
-        -LLL -o ldif-wrap=no -E sync=rp -b "${SUFFIX}" -s sub -z 1 \
+        -LLL -o ldif-wrap=no -E sync=rp -b "${WANT_SUFFIX}" -s sub -z 1 \
         '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 2>&1)"; then
         _probe_rc=0
     else

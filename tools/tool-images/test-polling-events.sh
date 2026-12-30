@@ -113,9 +113,9 @@ mkdir -p "${STATE_DIR}"
 # shellcheck disable=SC2034
 # Read by the sourced desired_ctdb_nodes (empty cluster config for tests).
 CTDB_CONFIGURED_NODES=()
-export SUFFIX="dc=test,dc=invalid"
-export PEOPLE="ou=people,${SUFFIX}"
-export READER_DN="cn=reader,${SUFFIX}"
+export WANT_SUFFIX="dc=test,dc=invalid"
+export PEOPLE="ou=people,${WANT_SUFFIX}"
+export READER_DN="cn=reader,${WANT_SUFFIX}"
 export LDAP_READ_PASS="test"
 export LDAP_URI="ldaps://127.0.0.1:636"
 export LDAP_CONF="${STATE_DIR}/ldap.conf"
