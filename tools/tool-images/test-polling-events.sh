@@ -6,8 +6,9 @@
 #   peers watch  — per-generation FIFO, producer-notified on rewrite
 #   fence        — log-stream EOF (daemon death) + CTDB event-script
 #                  POKEs (degraded ticks); reads block, EOF is death
-#   LDAP sync    — persistent refreshAndPersist subscription +
-#                  resubscribe trigger FIFO when DOWN
+#   LDAP sync    — one persistent refreshAndPersist subscription per
+#                  ledger scope (people/groups, onelevel) + a resubscribe
+#                  trigger FIFO per stream when DOWN
 #
 # Static part proves no inotifywait/--timeout/sleep remains in the
 # serving paths; dynamic part fires each event path (node change,
@@ -115,6 +116,7 @@ mkdir -p "${STATE_DIR}"
 CTDB_CONFIGURED_NODES=()
 export WANT_SUFFIX="dc=test,dc=invalid"
 export PEOPLE="ou=people,${WANT_SUFFIX}"
+export GROUPS_OU="ou=groups,${WANT_SUFFIX}"
 export READER_DN="cn=reader,${WANT_SUFFIX}"
 export LDAP_READ_PASS="test"
 export LDAP_URI="ldaps://127.0.0.1:636"
@@ -306,12 +308,18 @@ case "${FAKE_LDAP_MODE:-burst}" in
         exit 0
         ;;
     preflight-limit)
-        # -z 1 on a non-empty directory: one entry, then the server
-        # closes with sizelimitExceeded (rc 4). The entry on the wire
-        # still proves the control was accepted.
+        # Server-side sizelimit on a non-empty scope: one entry, then
+        # the server closes with sizelimitExceeded (rc 4). The entry on
+        # the wire still proves the present phase delivers.
         printf 'dn: uid=alice,ou=people,dc=test,dc=invalid\n\n'
         echo "ldap_result: Size limit exceeded (4)" >&2
         exit 4
+        ;;
+    preflight-empty)
+        # Clean done on an empty scope: zero bytes, rc 0. Legit for
+        # ou=groups (may be empty), loud for ou=people (guaranteed
+        # non-empty at startup).
+        exit 0
         ;;
     preflight-bad)
         echo "ldapsearch: critical extension is unavailable" >&2
@@ -352,9 +360,9 @@ ldap_search() { return "${STUB_LDAP_PROBE_RC:-0}"; }
 export -f sync_cycle ldap_search
 export STUB_SYNC_RC=0 STUB_LDAP_PROBE_RC=0
 
-# Case A: one change burst reconciles exactly once.
+# Case A: one change burst reconciles exactly once, on the people scope.
 export FAKE_LDAP_MODE=burst
-if ( run_subscribed_stream >>"${TEST_TMP}/sub-a.log" 2>&1 ); then
+if ( run_subscribed_stream people >>"${TEST_TMP}/sub-a.log" 2>&1 ); then
     ok "LDAP: stream end returns 0"
 else
     bad "LDAP: stream end returned nonzero"
@@ -363,6 +371,37 @@ if (( $(wc -l <"${SYNC_LOG}") == 1 )); then
     ok "LDAP: one change burst reconciles exactly once"
 else
     bad "LDAP: $(wc -l <"${SYNC_LOG}") syncs for one burst (want 1)"
+fi
+if grep -q -- "-b ou=people,${WANT_SUFFIX} -s one" "${FAKE_LDAP_COUNT}"; then
+    ok "LDAP: people stream searches its own ledger scope onelevel"
+else
+    bad "LDAP: people stream did not search ou=people onelevel (log: $(cat "${FAKE_LDAP_COUNT}" 2>/dev/null))"
+fi
+# Case A2: the groups stream watches its own scope, not the subtree.
+# FAKE_LDAP_COUNT stays cumulative so the no-subtree check below
+# covers both streams.
+: >"${SYNC_LOG}"
+if ( run_subscribed_stream groups >>"${TEST_TMP}/sub-a2.log" 2>&1 ); then
+    ok "LDAP: groups stream end returns 0"
+else
+    bad "LDAP: groups stream end returned nonzero"
+fi
+if (( $(wc -l <"${SYNC_LOG}") == 1 )); then
+    ok "LDAP: groups change burst reconciles exactly once"
+else
+    bad "LDAP: $(wc -l <"${SYNC_LOG}") syncs for one groups burst (want 1)"
+fi
+if grep -q -- "-b ou=groups,${WANT_SUFFIX} -s one" "${FAKE_LDAP_COUNT}"; then
+    ok "LDAP: groups stream searches its own ledger scope onelevel"
+else
+    bad "LDAP: groups stream did not search ou=groups onelevel (log: $(cat "${FAKE_LDAP_COUNT}" 2>/dev/null))"
+fi
+# Neither stream may use the poisoned full-subtree scope (samba smoke
+# 2026-12-30: full-subtree refreshAndPersist delivers zero bytes).
+if grep -q -- '-s sub' "${FAKE_LDAP_COUNT}"; then
+    bad "LDAP: a stream used subtree scope (poisoned; must be onelevel)"
+else
+    ok "LDAP: no stream uses subtree scope"
 fi
 # Regression (samba smoke 2026-12-30): ldapsearch block-buffers a pipe
 # and a healthy persist connection never closes to flush it, so the
@@ -379,9 +418,9 @@ export FAKE_LDAP_MODE=flap-once
 export STUB_LDAP_PROBE_RC=0
 : >"${SYNC_LOG}"
 : >"${FAKE_LDAP_COUNT}"
-REQFIFO="$(ldap_sync_reqfifo)"
+REQFIFO="$(ldap_sync_reqfifo people)"
 [[ -p "${REQFIFO}" ]] || mkfifo -m 600 "${REQFIFO}"
-( ldap_sync_serve "${REQFIFO}" >>"${TEST_TMP}/serve-b.log" 2>&1 ) &
+( ldap_sync_serve "${REQFIFO}" people >>"${TEST_TMP}/serve-b.log" 2>&1 ) &
 SERVE_B=$!
 if wait_for_lines "${FAKE_LDAP_COUNT}" 2 10; then
     ok "LDAP: disconnect resubscribes immediately when directory is reachable"
@@ -400,7 +439,7 @@ wait "${SERVE_B}" 2>/dev/null || true
 # Case C: unreachable directory parks DOWN until a trigger arrives.
 export STUB_LDAP_PROBE_RC=1
 : >"${FAKE_LDAP_COUNT}"
-( ldap_sync_serve "${REQFIFO}" >>"${TEST_TMP}/serve-c.log" 2>&1 ) &
+( ldap_sync_serve "${REQFIFO}" people >>"${TEST_TMP}/serve-c.log" 2>&1 ) &
 SERVE_C=$!
 # Wait for the DOWN marker itself, not just any line: the stream now
 # logs lifecycle lines (starting/ended) before the park, so a first-line
@@ -436,33 +475,56 @@ fi
 kill "${SERVE_C}" 2>/dev/null || true
 wait "${SERVE_C}" 2>/dev/null || true
 
-# Case D: preflight proves the control, loud when missing.
+# Case D: preflight proves the full present delivers per scope, loud
+# when missing. The probe is refreshOnly (full present, clean close):
+# unlike a killed persist probe it leaves no lingering search behind.
 export FAKE_LDAP_MODE=preflight-ok
-if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-ok.log" 2>&1 ); then
-    ok "LDAP: preflight accepts a working subscription"
+if ( ldap_sync_preflight people >>"${TEST_TMP}/preflight-ok.log" 2>&1 ); then
+    ok "LDAP: preflight accepts a working people present"
 else
-    bad "LDAP: preflight rejected a working subscription"
+    bad "LDAP: preflight rejected a working people present"
+fi
+if ( ldap_sync_preflight groups >>"${TEST_TMP}/preflight-ok-groups.log" 2>&1 ); then
+    ok "LDAP: preflight accepts a working groups present"
+else
+    bad "LDAP: preflight rejected a working groups present"
 fi
 export FAKE_LDAP_MODE=preflight-bad
-if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-bad.log" 2>&1 ); then
+if ( ldap_sync_preflight people >>"${TEST_TMP}/preflight-bad.log" 2>&1 ); then
     bad "LDAP: preflight accepted a directory without sync support"
 else
     ok "LDAP: preflight fails loud without the sync control"
 fi
 export FAKE_LDAP_MODE=preflight-limit
-if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-limit.log" 2>&1 ); then
-    ok "LDAP: preflight accepts a sizelimit-truncated probe (rc 4 with entries)"
+if ( ldap_sync_preflight people >>"${TEST_TMP}/preflight-limit.log" 2>&1 ); then
+    ok "LDAP: preflight accepts a sizelimit-truncated present (rc 4 with entries)"
 else
-    bad "LDAP: preflight rejected a sizelimit-truncated probe"
+    bad "LDAP: preflight rejected a sizelimit-truncated present"
 fi
 # Regression (samba smoke 2026-12-30): a held sync connection with zero
 # refresh bytes (rc 124, no output) must NOT pass as "supported" — that
-# false positive parks the serving stream silent forever.
+# false positive parks the serving stream silent forever. A refreshOnly
+# search must END (no persist phase), so a timeout kill fails loud
+# even if partial entries arrived.
 export FAKE_LDAP_MODE=preflight-hung
-if ( ldap_sync_preflight >>"${TEST_TMP}/preflight-hung.log" 2>&1 ); then
+if ( ldap_sync_preflight people >>"${TEST_TMP}/preflight-hung.log" 2>&1 ); then
     bad "LDAP: preflight accepted a held connection with no refresh bytes (silent-death false positive)"
 else
     ok "LDAP: preflight fails loud on a held connection with no refresh bytes"
+fi
+# ou=groups may legitimately be empty (mirror fetch_ldap_ledger): a
+# clean done with zero bytes passes there, while the guaranteed
+# non-empty ou=people fails loud on the same output.
+export FAKE_LDAP_MODE=preflight-empty
+if ( ldap_sync_preflight groups >>"${TEST_TMP}/preflight-empty-groups.log" 2>&1 ); then
+    ok "LDAP: preflight accepts a clean empty groups present"
+else
+    bad "LDAP: preflight rejected a clean empty groups present"
+fi
+if ( ldap_sync_preflight people >>"${TEST_TMP}/preflight-empty-people.log" 2>&1 ); then
+    bad "LDAP: preflight accepted an empty people present (ou=people is guaranteed non-empty)"
+else
+    ok "LDAP: preflight fails loud on an empty people present"
 fi
 
 # --- event script: counts unhealthy ticks, pokes at three ------------
@@ -517,25 +579,36 @@ else
     bad "event script: nonzero exit with a failing ctdb"
 fi
 
-# --- request path: explicit trigger reaches the FIFO -----------------
+# --- request path: one trigger wakes BOTH loops --------------------
 # The reader must hold the FIFO open before the writer writes: a byte
 # written with no holding reader is lost with the writer's close, and
 # a later open-for-read would block forever on the trigger that
 # already came and went. The production loop holds its end for life.
+# Two parked loops share nothing: one byte on a shared FIFO would
+# wake a single reader and leave the other parked, so request_ldap_sync
+# pokes each stream's own FIFO and the test holds both.
 STATE_DIR_SAVED="${STATE_DIR}"
 export STATE_DIR="${TEST_TMP}/reqstate"
 mkdir -p "${STATE_DIR}"
-mkfifo -m 600 "$(ldap_sync_reqfifo)"
-exec {req_hold}<>"$(ldap_sync_reqfifo)"
+mkfifo -m 600 "$(ldap_sync_reqfifo people)"
+mkfifo -m 600 "$(ldap_sync_reqfifo groups)"
+exec {req_hold}<>"$(ldap_sync_reqfifo people)"
+exec {req_hold_g}<>"$(ldap_sync_reqfifo groups)"
 ( request_ldap_sync ) &
 sleep 0.5
 if IFS= read -t 5 -r _req <&"${req_hold}"; then
-    ok "request_ldap_sync: explicit trigger reaches the FIFO"
+    ok "request_ldap_sync: explicit trigger reaches the people FIFO"
 else
-    bad "request_ldap_sync: no byte arrived"
+    bad "request_ldap_sync: no byte arrived on the people FIFO"
+fi
+if IFS= read -t 5 -r _req <&"${req_hold_g}"; then
+    ok "request_ldap_sync: explicit trigger reaches the groups FIFO"
+else
+    bad "request_ldap_sync: no byte arrived on the groups FIFO"
 fi
 wait 2>/dev/null || true
 exec {req_hold}>&- 2>/dev/null || true
+exec {req_hold_g}>&- 2>/dev/null || true
 export STATE_DIR="${STATE_DIR_SAVED}"
 
 echo "polling-events: ${PASS} passed, ${FAIL} failed"
