@@ -3478,8 +3478,7 @@ check_grep tools/build-tool-images.sh 'stage_ldap_sync_sources' "samba build sta
 check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_sync' "samba supervises the single ledger sync pair (Rust client + reconcile pump)"
 check_grep tools/tool-images/dxp4800-samba.sh '--scope sub' "ledger subscription uses subtree scope (single search covers people+groups)"
 check_grep tools/tool-images/dxp4800-samba.sh 'ldap-sync-ledger.pid' "fence and smoke track the single ledger supervisor pidfile"
-check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null & _sync_child=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
-check_grep tools/tool-images/dxp4800-samba.sh 'kill -TERM "${_sync_child}"' "pump forwards TERM to an in-flight reconcile so the respawn never orphans a racing sync (chmod EPERM / double groupadd)"
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null || _rc=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
 check_grep tools/tool-images/dxp4800-samba.sh '_stop_wait < 60' "supervisor stops the survivor with a bounded drain grace before KILL (restart is an event, not a poll)"
 check_grep tools/tool-images/dxp4800-samba.sh 'adopt_existing_group' "creation races are adopted idempotently (a respawn overlap cannot fatal the sync)"
 check_grep tools/tool-images/dxp4800-samba.sh 'adopt_existing_user' "useradd races are adopted idempotently (uid:gid match, mismatch stays loud)"
@@ -4588,12 +4587,16 @@ if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dx
 else
     ok "no broad read-any ACL on the directory"
 fi
-check_grep tools/tool-images/dxp4800-samba.sh 'wait "${_sync_child}" || _rc=' "samba subscribed sync waits the backgrounded reconcile so TERM can reach an in-flight sync (no orphan races the respawn)"
-# Fixture proves pump TERM-forwarding end to end: a real ldap_sync_pump
-# (extracted from the entrypoint, stubbed world) with a slow in-flight
-# sync dies on TERM without letting the sync complete. Fail-before: the
-# old synchronous subshell deferred TERM until the sync finished, so a
-# respawned pair raced the orphan (chmod EPERM, double groupadd).
+check_grep tools/tool-images/dxp4800-samba.sh "trap '_term_pending=1; printf" "pump TERM trap records the stop and self-pokes (never forwards: forwarding would murder the in-flight sync)"
+# Fixture proves pump stop semantics end to end with a real
+# ldap_sync_pump (extracted from the entrypoint, stubbed world).
+# Case A locks graceful completion: TERM during a slow in-flight
+# sync defers until the sync finishes (marker present), then the
+# pump exits 143 — the trap records the stop without forwarding
+# it, so the foreground subshell is never murdered (a forwarding
+# trap would abort the wait: marker absent). The pre-existing
+# orphan path (supervisor KILL while a sync runs) is closed by the
+# bounded drain grace, not by the pump.
 _pump_fix="$(mktemp -d)"
 trap 'rm -rf "${_pump_fix}"' EXIT
 awk '/^drain_notify_fifo\(\)/{f=1} f{print} f&&/^}/{c++; if(c==1){f=0}}' \
@@ -4602,11 +4605,16 @@ awk '/^ldap_sync_pump\(\)/{f=1} f{print} f&&/^}/{if(x++)exit}' \
     tools/tool-images/dxp4800-samba.sh >>"${_pump_fix}/funcs.sh"
 mkfifo -m 600 "${_pump_fix}/notify.fifo"
 _PUMP_MARK="${_pump_fix}/sync-marker"
-export _PUMP_MARK
+_PUMP_STARTED="${_pump_fix}/sync-started"
+export _PUMP_MARK _PUMP_STARTED
 ldap_notify_fifo() { printf '%s' "${_pump_fix}/notify.fifo"; }
 export -f ldap_notify_fifo
-sync_cycle() { sleep 5; printf 'completed\n' >>"${_PUMP_MARK}"; return 0; }
+sync_cycle() { printf 'started\n' >>"${_PUMP_STARTED}"; sleep 5; printf 'completed\n' >>"${_PUMP_MARK}"; return 0; }
 export -f sync_cycle
+# Case A: TERM during a slow in-flight reconcile defers until the
+# sync completes, then the pump exits 143. The pump never orphans:
+# bash only defers TERM for a foreground child, and the supervisor
+# (not the pump) owns the KILL escalation with its drain grace.
 (
     log() { printf 'LOG: %s\n' "$*" >&2; }
     die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
@@ -4616,18 +4624,61 @@ export -f sync_cycle
     _pp=$!
     sleep 0.5
     printf 'poke\n' >"${_pump_fix}/notify.fifo"
+    # Wait for the sync to actually start (deterministic: the kill
+    # must land mid-sync, not during pump startup on a loaded box).
+    _spin=0
+    while [[ ! -e "${_PUMP_STARTED}" ]] && (( _spin < 50 )); do
+        sleep 0.2
+        _spin=$((_spin + 1))
+    done
+    kill -TERM "${_pp}"
+    _pp_rc=0
+    wait "${_pp}" || _pp_rc=$?
+    printf '%s' "${_pp_rc}" >"${_pump_fix}/pump-rc-a"
+) 2>"${_pump_fix}/pump-a.log" || true
+if [[ "$(cat "${_pump_fix}/pump-rc-a" 2>/dev/null || echo '?')" == "143" ]] \
+    && [[ -e "${_PUMP_MARK}" ]]; then
+    ok "pump TERM during sync defers to completion (marker present) then exits 143"
+else
+    cat "${_pump_fix}/pump-a.log" >&2 || true
+    bad "pump TERM aborted the in-flight sync (rc=$(cat "${_pump_fix}/pump-rc-a" 2>/dev/null || echo '?'), marker=$([[ -e "${_PUMP_MARK}" ]] && echo present || echo absent))"
+fi
+# Case B: TERM while idle in read stops the pump promptly with the
+# default disposition (no trap: a trap would keep a fifo-blocked
+# read wedged after firing — measured). The driver runs under
+# timeout so a regression fails fast (124) instead of hanging the
+# gate; stubs travel via export -f, paths via the environment.
+rm -f "${_PUMP_MARK}"
+export _pump_fix
+timeout -k 5 25 bash -c '
+    log() { printf "LOG: %s\n" "$*" >&2; }
+    die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
+    # shellcheck disable=SC1091
+    source "${_pump_fix}/funcs.sh"
+    ldap_sync_pump ledger &
+    _pp=$!
+    sleep 0.5
+    printf "poke\n" >"${_pump_fix}/notify.fifo"
+    # Wait until the triggered sync has completed so the kill lands
+    # while idle in read (not mid-sync, which case A covers).
+    _spin=0
+    while [[ ! -e "${_pump_fix}/sync-marker" ]] && (( _spin < 50 )); do
+        sleep 0.2
+        _spin=$((_spin + 1))
+    done
     sleep 1
     kill -TERM "${_pp}"
     _pp_rc=0
     wait "${_pp}" || _pp_rc=$?
-    printf '%s' "${_pp_rc}" >"${_pump_fix}/pump-rc"
-) 2>"${_pump_fix}/pump.log" || true
-if [[ "$(cat "${_pump_fix}/pump-rc" 2>/dev/null || echo '?')" == "143" ]] \
-    && [[ ! -e "${_PUMP_MARK}" ]]; then
-    ok "pump TERM-forwarding kills an in-flight sync with the pump (143, no orphan completion)"
+    printf "%s" "${_pp_rc}" >"${_pump_fix}/pump-rc-b"
+' 2>"${_pump_fix}/pump-b.log" || _b_to_rc=$?
+if [[ "${_b_to_rc:-0}" != "0" ]]; then
+    bad "pump TERM while idle hung the driver (timeout rc=${_b_to_rc}, see ${_pump_fix}/pump-b.log)"
+elif [[ "$(cat "${_pump_fix}/pump-rc-b" 2>/dev/null || echo '?')" == "143" ]]; then
+    ok "pump TERM while idle in read stops the pump promptly (143, default disposition)"
 else
-    cat "${_pump_fix}/pump.log" >&2 || true
-    bad "pump TERM-forwarding left an orphaned sync (rc=$(cat "${_pump_fix}/pump-rc" 2>/dev/null || echo '?'), marker=$([[ -e "${_PUMP_MARK}" ]] && echo present || echo absent))"
+    cat "${_pump_fix}/pump-b.log" >&2 || true
+    bad "pump TERM while idle ignored the stop (rc=$(cat "${_pump_fix}/pump-rc-b" 2>/dev/null || echo '?'))"
 fi
 trap - EXIT
 rm -rf "${_pump_fix}"

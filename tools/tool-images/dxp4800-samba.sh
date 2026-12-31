@@ -859,7 +859,7 @@ drain_notify_fifo() { # $1 = fifo path
 # supervisor recreates it and restarts the pair); normal operation
 # never returns.
 ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
-    local _scope="${1:?}" _fifo _b _rc _hold _sync_child="" _term_pending=0
+    local _scope="${1:?}" _fifo _b _rc _hold _term_pending=0
     _fifo="$(ldap_notify_fifo)"
     [[ -p "${_fifo}" ]] || die "LDAP notify fifo ${_fifo} missing (supervisor creates it before the pump)"
     # Lifelong read-write hold: pipe bytes persist ONLY while some fd
@@ -870,17 +870,39 @@ ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
     exec {_hold}<>"${_fifo}" \
         || die "cannot hold LDAP notify fifo ${_fifo} open"
     log "LDAP ${_scope} reconcile pump started"
-    # TERM forwarding: the supervisor stops this pump by signal, and an
-    # in-flight reconcile runs in a subshell child that must die WITH
-    # the pump — signalling only the pump orphans a mid-flight sync
-    # that then races the respawned pair (proven: chmod EPERM on
-    # Private dirs, double groupadd). Forward TERM at once; the trap
-    # ends true so a signal never trips this file's `set -e`.
-    trap '_term_pending=1; [[ -n "${_sync_child:-}" ]] && kill -TERM "${_sync_child}" 2>/dev/null; true' TERM
+    # TERM handling, and why it looks like this: the supervisor stops
+    # this pump by signal and the stop must be both prompt and
+    # graceful. The trap below only records the stop and pokes our own
+    # fifo hold — it deliberately does NOT forward the signal anywhere:
+    #   - TERM during a reconcile (the foreground subshell): bash
+    #     defers a trapped signal until that child finishes, so the
+    #     in-flight sync always completes and can never orphan (the
+    #     orphan path was the supervisor's KILL, now grace-bounded).
+    #     Forwarding TERM into the subshell would murder the healthy
+    #     sync the respawn is waiting for — measured.
+    #   - TERM while idle in `read`: a fifo read does NOT abort for a
+    #     trap on this bash (measured: the trap runs and the read
+    #     blocks on), so without the self-poke an idle pump ignores
+    #     the stop forever. The poke byte releases this read; it is
+    #     consumed here, and any real burst bytes queued behind it
+    #     stay for the respawned pair (one idempotent healing
+    #     reconcile). The trap ends true so a signal never trips this
+    #     file's `set -e`.
+    trap '_term_pending=1; printf "\n" >&"${_hold}" 2>/dev/null; true' TERM
     while [[ -p "${_fifo}" ]] && IFS= read -r _b <&"${_hold}"; do
+        # A stop that landed while blocked in read (or during the
+        # drain below): exit instead of reconciling into a dying pump.
+        # Queued bytes are NOT drained here — they stay for the
+        # respawned pair, so no change event is ever lost to a stop.
+        if (( _term_pending )); then
+            break
+        fi
         # Overflow collapses to a single pass: whatever else is already
         # queued belongs to the same burst, so drain it first.
         drain_notify_fifo "${_fifo}"
+        if (( _term_pending )); then
+            break
+        fi
         # Each reconcile runs in its own subshell with errexit active:
         # a die/exit or unguarded failure kills only that attempt. The
         # failure is loud and the next change event retries; serving
@@ -892,12 +914,7 @@ ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
         # kill the pump on the first failed reconcile instead of
         # warning and retrying on the next change event.
         _rc=0
-        ( set -e; sync_cycle ) </dev/null & _sync_child=$!
-        wait "${_sync_child}" || _rc=$?
-        _sync_child=""
-        # A supervisor stop that landed mid-reconcile: the in-flight
-        # attempt already got our forwarded TERM above, so exit
-        # instead of draining another change into a dying pump.
+        ( set -e; sync_cycle ) </dev/null || _rc=$?
         if (( _term_pending )); then
             break
         fi
@@ -908,9 +925,8 @@ ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
         fi
     done
     trap - TERM
-    _sync_child=""
     if (( _term_pending )); then
-        log "LDAP ${_scope} reconcile pump stopping on supervisor signal (in-flight sync signalled, respawn owns the next change)"
+        log "LDAP ${_scope} reconcile pump stopping on supervisor signal"
         return 143
     fi
     log "ERROR: LDAP ${_scope} notify fifo lost (pump exiting; supervisor restarts it)"
