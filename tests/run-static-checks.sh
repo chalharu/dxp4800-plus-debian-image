@@ -33,6 +33,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/tool-images/test-polling-events.sh \
             tools/tool-images/test-build-retry-classify.sh \
             tools/tool-images/build-retry-classify.sh \
+            tools/tool-images/stage-ldap-sync.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/pebble/run-e2e.sh \
             tools/tool-images/dxp4800-samba.sh \
@@ -3477,7 +3478,11 @@ check_grep tools/build-tool-images.sh 'stage_ldap_sync_sources' "samba build sta
 check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_sync' "samba supervises the single ledger sync pair (Rust client + reconcile pump)"
 check_grep tools/tool-images/dxp4800-samba.sh '--scope sub' "ledger subscription uses subtree scope (single search covers people+groups)"
 check_grep tools/tool-images/dxp4800-samba.sh 'ldap-sync-ledger.pid' "fence and smoke track the single ledger supervisor pidfile"
-check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null || _rc=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null & _sync_child=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
+check_grep tools/tool-images/dxp4800-samba.sh 'kill -TERM "${_sync_child}"' "pump forwards TERM to an in-flight reconcile so the respawn never orphans a racing sync (chmod EPERM / double groupadd)"
+check_grep tools/tool-images/dxp4800-samba.sh '_stop_wait < 60' "supervisor stops the survivor with a bounded drain grace before KILL (restart is an event, not a poll)"
+check_grep tools/tool-images/dxp4800-samba.sh 'adopt_existing_group' "creation races are adopted idempotently (a respawn overlap cannot fatal the sync)"
+check_grep tools/tool-images/dxp4800-samba.sh 'adopt_existing_user' "useradd races are adopted idempotently (uid:gid match, mismatch stays loud)"
 check_grep .github/workflows/app-images.yml "rust/dxp4800-ldap-sync/src/" "samba podman layer cache keys on the sync client sources"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/base-distroless.pin 'static-debian13@sha256:[0-9a-f]{64}' "distroless base pin is digest-anchored"
@@ -4583,7 +4588,49 @@ if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dx
 else
     ok "no broad read-any ACL on the directory"
 fi
-check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \)' "samba subscribed sync runs each reconcile in a subshell (die cannot kill the loop)"
+check_grep tools/tool-images/dxp4800-samba.sh 'wait "${_sync_child}" || _rc=' "samba subscribed sync waits the backgrounded reconcile so TERM can reach an in-flight sync (no orphan races the respawn)"
+# Fixture proves pump TERM-forwarding end to end: a real ldap_sync_pump
+# (extracted from the entrypoint, stubbed world) with a slow in-flight
+# sync dies on TERM without letting the sync complete. Fail-before: the
+# old synchronous subshell deferred TERM until the sync finished, so a
+# respawned pair raced the orphan (chmod EPERM, double groupadd).
+_pump_fix="$(mktemp -d)"
+trap 'rm -rf "${_pump_fix}"' EXIT
+awk '/^drain_notify_fifo\(\)/{f=1} f{print} f&&/^}/{c++; if(c==1){f=0}}' \
+    tools/tool-images/dxp4800-samba.sh >"${_pump_fix}/funcs.sh"
+awk '/^ldap_sync_pump\(\)/{f=1} f{print} f&&/^}/{if(x++)exit}' \
+    tools/tool-images/dxp4800-samba.sh >>"${_pump_fix}/funcs.sh"
+mkfifo -m 600 "${_pump_fix}/notify.fifo"
+_PUMP_MARK="${_pump_fix}/sync-marker"
+export _PUMP_MARK
+ldap_notify_fifo() { printf '%s' "${_pump_fix}/notify.fifo"; }
+export -f ldap_notify_fifo
+sync_cycle() { sleep 5; printf 'completed\n' >>"${_PUMP_MARK}"; return 0; }
+export -f sync_cycle
+(
+    log() { printf 'LOG: %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
+    # shellcheck disable=SC1091
+    source "${_pump_fix}/funcs.sh"
+    ldap_sync_pump ledger &
+    _pp=$!
+    sleep 0.5
+    printf 'poke\n' >"${_pump_fix}/notify.fifo"
+    sleep 1
+    kill -TERM "${_pp}"
+    _pp_rc=0
+    wait "${_pp}" || _pp_rc=$?
+    printf '%s' "${_pp_rc}" >"${_pump_fix}/pump-rc"
+) 2>"${_pump_fix}/pump.log" || true
+if [[ "$(cat "${_pump_fix}/pump-rc" 2>/dev/null || echo '?')" == "143" ]] \
+    && [[ ! -e "${_PUMP_MARK}" ]]; then
+    ok "pump TERM-forwarding kills an in-flight sync with the pump (143, no orphan completion)"
+else
+    cat "${_pump_fix}/pump.log" >&2 || true
+    bad "pump TERM-forwarding left an orphaned sync (rc=$(cat "${_pump_fix}/pump-rc" 2>/dev/null || echo '?'), marker=$([[ -e "${_PUMP_MARK}" ]] && echo present || echo absent))"
+fi
+trap - EXIT
+rm -rf "${_pump_fix}"
 check_grep tools/tool-images/dxp4800-samba.sh 'sambaAcctFlags' "samba reads sambaAcctFlags for disable reflection"
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_DISABLED' "samba removes passdb entries for disabled LDAP users"
 check_grep tools/tool-images/dxp4800-samba.sh 'allocation floor 3000' "samba validates uidNumber/gidNumber allocation floor"

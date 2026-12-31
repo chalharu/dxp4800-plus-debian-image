@@ -573,12 +573,36 @@ fetch_ldap_ledger() {
         || die "LDAP is missing group ${WANT_PUBLIC_GROUP} (Public share needs @${WANT_PUBLIC_GROUP}; add it with ldapadd)"
 }
 
+# adopt_existing_group <name> <gid>: tolerate losing a creation race —
+# an overlapping sync (a respawn-orphaned in-flight reconcile, or a
+# restarted-then-replayed one) may have created the entry first. Adopt
+# it iff it carries exactly the wanted gid; any mismatch stays loud.
+adopt_existing_group() {
+    local _name="$1" _gid="$2" _have
+    _have="$(getent group "${_name}" 2>/dev/null | cut -d: -f3 || true)"
+    [[ "${_have}" == "${_gid}" ]] \
+        || die "groupadd ${_name} race-lost: wanted gid ${_gid}, found ${_have:-missing}"
+    log "Unix group ${_name} already exists with gid ${_gid} (creation race adopted)"
+}
+
+# adopt_existing_user <name> <uid> <gid>: same for useradd.
+adopt_existing_user() {
+    local _name="$1" _uid="$2" _gid="$3" _have _have_uid _have_gid
+    _have="$(getent passwd "${_name}" 2>/dev/null || true)"
+    _have_uid="$(cut -d: -f3 <<<"${_have}" || true)"
+    _have_gid="$(cut -d: -f4 <<<"${_have}" || true)"
+    [[ "${_have_uid}" == "${_uid}" && "${_have_gid}" == "${_gid}" ]] \
+        || die "useradd ${_name} race-lost: wanted ${_uid}:${_gid}, found ${_have_uid:-missing}:${_have_gid:-missing}"
+    log "Unix user ${_name} already exists with uid:gid ${_uid}:${_gid} (creation race adopted)"
+}
+
 ensure_unix_accounts_from_ldap() {
     local gname uname have_uid have_gid _members _current _gid _primary_name _out
     for gname in $(printf '%s\n' "${!LDAP_GROUPS_GIDS[@]}" | sort); do
         if ! getent group "${gname}" >/dev/null 2>&1; then
             log "creating Unix group ${gname} (gid ${LDAP_GROUPS_GIDS[$gname]})"
-            groupadd -g "${LDAP_GROUPS_GIDS[$gname]}" "${gname}" || die "groupadd ${gname} failed"
+            groupadd -g "${LDAP_GROUPS_GIDS[$gname]}" "${gname}" \
+                || adopt_existing_group "${gname}" "${LDAP_GROUPS_GIDS[$gname]}"
         else
             have_gid="$(getent group "${gname}" | cut -d: -f3)"
             [[ "${have_gid}" == "${LDAP_GROUPS_GIDS[$gname]}" ]] \
@@ -619,7 +643,7 @@ ensure_unix_accounts_from_ldap() {
                 fi
                 log "creating primary Unix group ${_primary_name} (gid ${_gid} from LDAP gidNumber)"
                 groupadd -g "${_gid}" "${_primary_name}" \
-                    || die "groupadd primary group ${_primary_name} failed"
+                    || adopt_existing_group "${_primary_name}" "${_gid}"
             fi
         fi
         if getent passwd "${uname}" >/dev/null 2>&1; then
@@ -634,7 +658,7 @@ ensure_unix_accounts_from_ldap() {
         else
             log "creating Unix user ${uname} (uid ${LDAP_UIDS[$uname]}, gid ${_gid})"
             useradd -u "${LDAP_UIDS[$uname]}" -g "${_gid}" -M -s /usr/sbin/nologin "${uname}" \
-                || die "useradd ${uname} failed"
+                || adopt_existing_user "${uname}" "${LDAP_UIDS[$uname]}" "${_gid}"
         fi
         # Exact secondary-group set from memberUid inversion (never add-only drift).
         _members=""
@@ -835,7 +859,7 @@ drain_notify_fifo() { # $1 = fifo path
 # supervisor recreates it and restarts the pair); normal operation
 # never returns.
 ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
-    local _scope="${1:?}" _fifo _b _rc _hold
+    local _scope="${1:?}" _fifo _b _rc _hold _sync_child="" _term_pending=0
     _fifo="$(ldap_notify_fifo)"
     [[ -p "${_fifo}" ]] || die "LDAP notify fifo ${_fifo} missing (supervisor creates it before the pump)"
     # Lifelong read-write hold: pipe bytes persist ONLY while some fd
@@ -846,6 +870,13 @@ ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
     exec {_hold}<>"${_fifo}" \
         || die "cannot hold LDAP notify fifo ${_fifo} open"
     log "LDAP ${_scope} reconcile pump started"
+    # TERM forwarding: the supervisor stops this pump by signal, and an
+    # in-flight reconcile runs in a subshell child that must die WITH
+    # the pump — signalling only the pump orphans a mid-flight sync
+    # that then races the respawned pair (proven: chmod EPERM on
+    # Private dirs, double groupadd). Forward TERM at once; the trap
+    # ends true so a signal never trips this file's `set -e`.
+    trap '_term_pending=1; [[ -n "${_sync_child:-}" ]] && kill -TERM "${_sync_child}" 2>/dev/null; true' TERM
     while [[ -p "${_fifo}" ]] && IFS= read -r _b <&"${_hold}"; do
         # Overflow collapses to a single pass: whatever else is already
         # queued belongs to the same burst, so drain it first.
@@ -861,13 +892,27 @@ ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
         # kill the pump on the first failed reconcile instead of
         # warning and retrying on the next change event.
         _rc=0
-        ( set -e; sync_cycle ) </dev/null || _rc=$?
+        ( set -e; sync_cycle ) </dev/null & _sync_child=$!
+        wait "${_sync_child}" || _rc=$?
+        _sync_child=""
+        # A supervisor stop that landed mid-reconcile: the in-flight
+        # attempt already got our forwarded TERM above, so exit
+        # instead of draining another change into a dying pump.
+        if (( _term_pending )); then
+            break
+        fi
         if (( _rc == 0 )); then
             log "LDAP sync ok (subscribed change event, scope ${_scope})"
         else
             log "ERROR: LDAP sync failed on change event (scope ${_scope}; keeping previous state, will retry on next change event)"
         fi
     done
+    trap - TERM
+    _sync_child=""
+    if (( _term_pending )); then
+        log "LDAP ${_scope} reconcile pump stopping on supervisor signal (in-flight sync signalled, respawn owns the next change)"
+        return 143
+    fi
     log "ERROR: LDAP ${_scope} notify fifo lost (pump exiting; supervisor restarts it)"
     return 1
 }
@@ -882,7 +927,7 @@ ldap_sync_pump() { # $1 = ledger (the single scope; kept for log shape)
 # exits, and that exit is the event — a healthy subscription never
 # wakes this loop at all.
 supervise_ldap_sync() { # no args: the single ledger scope
-    local _scope="ledger" _fifo _pump _client _dead _rc=0 _survivor="" _sup_hold
+    local _scope="ledger" _fifo _pump _client _dead _rc=0 _survivor="" _sup_hold _stop_wait=0
     _fifo="$(ldap_notify_fifo)"
     command -v dxp4800-ldap-sync >/dev/null 2>&1 \
         || die "dxp4800-ldap-sync is missing (not installed in the image; refusing unwatched serving)"
@@ -940,9 +985,27 @@ supervise_ldap_sync() { # no args: the single ledger scope
             log "ERROR: LDAP ${_scope} sync client and pump both died (rc=${_rc}); restarting the pair"
         fi
         if [[ -n "${_survivor}" ]]; then
+            # Stop the survivor's whole subtree: the pump forwards TERM
+            # to its in-flight reconcile, but an orphaned mid-flight
+            # sync would race the respawned pair (proven: chmod EPERM
+            # on Private dirs, double groupadd). TERM first, then wait
+            # boundedly for the drain — every writer is already
+            # timeout-bounded (longest single leaf: ldapsearch 20s +
+            # 5s KILL), so 30s drains any in-flight sync that can still
+            # finish. KILL is the last resort for a stuck writer, and
+            # creation races are adopted idempotently below, so even
+            # that overlap cannot corrupt accounts. Bounded restart
+            # grace, not a poll: this runs only on a child-death event.
             kill -TERM "${_survivor}" 2>/dev/null || true
-            sleep 0.5
-            kill -KILL "${_survivor}" 2>/dev/null || true
+            _stop_wait=0
+            while kill -0 "${_survivor}" 2>/dev/null && (( _stop_wait < 60 )); do
+                sleep 0.5
+                _stop_wait=$((_stop_wait + 1))
+            done
+            if kill -0 "${_survivor}" 2>/dev/null; then
+                log "ERROR: LDAP ${_scope} survivor did not stop in 30s; KILLing (a stuck writer — see its timeout logs)"
+                kill -KILL "${_survivor}" 2>/dev/null || true
+            fi
             wait "${_survivor}" 2>/dev/null || true
         fi
         # Crash-loop backoff (NOT a poll: runs only after a child death
