@@ -3474,8 +3474,9 @@ check_grep tools/tool-images/dxp4800-samba.Containerfile 'cargo test --locked -p
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'COPY --from=rust-builder /tmp/fetched-ldap-sync' "samba ships only the in-image-built sync client into the runtime stage"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'default-toolchain "1\.100\.1"' "samba rust-builder pins the toolchain with the wrapper stages"
 check_grep tools/build-tool-images.sh 'stage_ldap_sync_sources' "samba build stages the locked sync workspace into the image context"
-check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_scope people' "samba supervises the people-scope sync pair (Rust client + reconcile pump)"
-check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_scope groups' "samba supervises the groups-scope sync pair (Rust client + reconcile pump)"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_sync' "samba supervises the single ledger sync pair (Rust client + reconcile pump)"
+check_grep tools/tool-images/dxp4800-samba.sh '--scope sub' "ledger subscription uses subtree scope (single search covers people+groups)"
+check_grep tools/tool-images/dxp4800-samba.sh 'ldap-sync-ledger.pid' "fence and smoke track the single ledger supervisor pidfile"
 check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null || _rc=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
 check_grep .github/workflows/app-images.yml "rust/dxp4800-ldap-sync/src/" "samba podman layer cache keys on the sync client sources"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
@@ -4566,7 +4567,10 @@ check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuse
 # subscribed change reconciles Unix + passdb from LDAP (no secrets hash
 # anymore, no timer).
 check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb on every subscribed change (startup is the first reconcile)"
-check_grep tools/tool-images/dxp4800-samba.sh 'LDAP sync ok \(subscribed change event\)' "samba subscribed sync marks each change reconcile and keeps serving on LDAP outage"
+# The pump logs per-scope ('... event, scope ledger)'); the smoke (and
+# this pin) match the paren-free prefix — the parenthesised full string
+# never appears in any log line (a comma follows 'event').
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP sync ok \(subscribed change event' "samba subscribed sync marks each change reconcile and keeps serving on LDAP outage"
 check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samba reconciles the passdb from LDAP (random unknown password, Kerberos-only)"
 # Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
 # survival, disable reflection, LDAP-derived validation, secrets

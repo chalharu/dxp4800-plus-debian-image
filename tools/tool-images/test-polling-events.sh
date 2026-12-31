@@ -6,13 +6,13 @@
 #   peers watch  — per-generation FIFO, producer-notified on rewrite
 #   fence        — log-stream EOF (daemon death) + CTDB event-script
 #                  POKEs (degraded ticks); reads block, EOF is death
-#   LDAP sync    — one dxp4800-ldap-sync process per ledger scope
-#                  (people/groups) subscribed via RFC 4533
-#                  refreshAndPersist with cookie resume and reconnect;
-#                  each change pokes a per-scope notify FIFO and the
-#                  reconcile pump collapses the burst into one sync.
-#                  A supervise_ldap_scope pair-watcher on wait -n
-#                  restarts a dead client or pump loud.
+#   LDAP sync    — one dxp4800-ldap-sync process for the whole ledger
+#                  subscribed via RFC 4533 refreshAndPersist with cookie
+#                  resume and reconnect; each change pokes the single
+#                  ledger notify FIFO and the reconcile pump collapses
+#                  the burst into one sync. A supervise_ldap_sync
+#                  pair-watcher on wait -n restarts a dead client or
+#                  pump loud.
 #
 # Static part proves no inotifywait/--timeout remains and sleeps only
 # as documented bounded one-shots; dynamic part fires each event path
@@ -100,11 +100,11 @@ for loop_fn in watch_ctdb_peers fence_serve_events ldap_sync_pump spawn_ctdb_log
         ok "event loop ${loop_fn} never sleeps"
     fi
 done
-# supervise_ldap_scope restarts a dead pair, so a crash-loop backoff
+# supervise_ldap_sync restarts a dead pair, so a crash-loop backoff
 # is load-bearing — but it must stay exactly the two documented
 # bounded one-shots (TERM-escalation settle, death-triggered 1s
 # backoff), both under wait -n, never a supervision period.
-sup_body="$(awk '/^supervise_ldap_scope\(\)/ { in_fn = 1; next } in_fn && /^\}/ { exit } in_fn { print }' "${SAMBA}")"
+sup_body="$(awk '/^supervise_ldap_sync\(\)/ { in_fn = 1; next } in_fn && /^\}/ { exit } in_fn { print }' "${SAMBA}")"
 if grep -q 'wait -n' <<<"${sup_body}"; then
     ok "LDAP supervisor blocks on wait -n (child death is the event)"
 else
@@ -311,7 +311,7 @@ wait "${FENCE_SERVE3}" 2>/dev/null || true
 # Removed shell subscription machinery must stay removed (the client
 # owns subscribe/resubscribe/preflight now; the trigger FIFOs and the
 # ldapsearch+stdbuf stream are gone with it).
-for _dead in run_subscribed_stream ldap_sync_serve ldap_sync_preflight ldap_sync_reqfifo request_ldap_sync drain_reqfifo smoke_slapd_read; do
+for _dead in run_subscribed_stream ldap_sync_serve ldap_sync_preflight ldap_sync_reqfifo request_ldap_sync drain_reqfifo smoke_slapd_read supervise_ldap_scope ldap_sync_scope_base ldap_sync_scope_filter; do
     if grep -qwF "${_dead}" "${SAMBA}"; then
         bad "LDAP: removed shell subscription helper ${_dead} is referenced again"
     else
@@ -327,7 +327,7 @@ fi
 # The supervisor must spawn the real client per scope with its resume
 # point and its wake-up channel, and refuse unwatched serving without
 # it. (Literal `--` needs `--` before the pattern for grep.)
-for _wire in 'dxp4800-ldap-sync \' '--scope-name' '--cookie-file' '--notify-fifo' 'DXP4800_LDAP_READ_PASS' 'command -v dxp4800-ldap-sync'; do
+for _wire in 'dxp4800-ldap-sync \' '--scope-name' '--scope sub' '--cookie-file' '--notify-fifo' 'ldap_sync_base' 'ldap_sync_filter' 'supervise_ldap_sync' 'DXP4800_LDAP_READ_PASS' 'command -v dxp4800-ldap-sync'; do
     if grep -qF -- "${_wire}" "${SAMBA}"; then
         ok "LDAP: supervisor wires ${_wire}"
     else
@@ -368,7 +368,7 @@ STUB_RC_FILE="${TEST_TMP}/stub-rc"
 printf '0' >"${STUB_RC_FILE}"
 sync_cycle() { echo "SYNC $(date +%s%N)" >>"${SYNC_LOG}"; return "$(cat "${STUB_RC_FILE}")"; }
 export -f sync_cycle
-PUMP_FIFO="$(ldap_notify_fifo people)"
+PUMP_FIFO="$(ldap_notify_fifo)"
 [[ -p "${PUMP_FIFO}" ]] || mkfifo -m 600 "${PUMP_FIFO}"
 # Stale bytes queued with no pump reading must never fire a phantom
 # reconcile later: seed the fifo, drain, and prove silence.
@@ -376,7 +376,7 @@ exec {seed_w}<>"${PUMP_FIFO}"
 printf '\n\n\n' >&"${seed_w}"
 exec {seed_w}>&-
 drain_notify_fifo "${PUMP_FIFO}"
-( ldap_sync_pump people >>"${TEST_TMP}/pump.log" 2>&1 ) &
+( ldap_sync_pump ledger >>"${TEST_TMP}/pump.log" 2>&1 ) &
 PUMP_PID=$!
 sleep 1
 if kill -0 "${PUMP_PID}" 2>/dev/null && (( $(wc -l <"${SYNC_LOG}") == 0 )); then
@@ -426,7 +426,7 @@ fi
 printf '0' >"${STUB_RC_FILE}"
 printf '\n' >&"${poke_w}"
 if wait_for_lines "${SYNC_LOG}" 4 10 \
-    && grep -q 'LDAP sync ok (subscribed change event, scope people)' "${TEST_TMP}/pump.log"; then
+    && grep -q 'LDAP sync ok (subscribed change event, scope ledger)' "${TEST_TMP}/pump.log"; then
     ok "LDAP: next change event retries and reconciles clean"
 else
     bad "LDAP: no clean retry on the next change event"
@@ -465,7 +465,7 @@ sleep 30
 EOF
 chmod +x "${FAKEBIN}/dxp4800-ldap-sync"
 SEED_COOKIE="seed-cookie-bytes"
-printf '%s' "${SEED_COOKIE}" >"$(ldap_sync_cookie_file people)"
+printf '%s' "${SEED_COOKIE}" >"$(ldap_sync_cookie_file)"
 : >"${SYNC_LOG}"
 # setsid detaches the supervisor tree so the test can reap the whole
 # group (supervisor plus pump plus fake client) with one group kill.
@@ -478,9 +478,9 @@ setsid bash -c "source '${SAMBA}'
 export STATE_DIR='${STATE_DIR}' PEOPLE='${PEOPLE}' GROUPS_OU='${GROUPS_OU}' READER_DN='${READER_DN}' LDAP_READ_PASS='${LDAP_READ_PASS}' LDAP_URI='${LDAP_URI}' LDAP_TRUST_BUNDLE='${LDAP_TRUST_BUNDLE}'
 sync_cycle() { echo \"SYNC \$(date +%s%N)\" >>\"${SYNC_LOG}\"; return \"\$(cat \"${STUB_RC_FILE}\")\"; }
 export -f sync_cycle
-supervise_ldap_scope people >>'${TEST_TMP}/sup.log' 2>&1" &
+supervise_ldap_sync >>'${TEST_TMP}/sup.log' 2>&1" &
 sleep 0.5
-SUP_PID="$(pgrep -f 'supervise_ldap_scope people' | head -n 1 || true)"
+SUP_PID="$(pgrep -f 'supervise_ldap_sync' | head -n 1 || true)"
 SUP_PGID=""
 if [[ -n "${SUP_PID}" ]]; then
     SUP_PGID="$(ps -o pgid= -p "${SUP_PID}" | tr -d ' ' || true)"
@@ -495,7 +495,7 @@ if wait_for_lines "${FAKE_CLIENT_LOG}" 2 15; then
 else
     bad "LDAP: no client restart after the death (spawns: $(wc -l <"${FAKE_CLIENT_LOG}"))"
 fi
-WANT_COOKIE_FILE="$(ldap_sync_cookie_file people)"
+WANT_COOKIE_FILE="$(ldap_sync_cookie_file)"
 if grep -q "cookie_file=${WANT_COOKIE_FILE} " "${FAKE_CLIENT_LOG}" \
     && (( $(grep -c "cookie_file=${WANT_COOKIE_FILE} " "${FAKE_CLIENT_LOG}") == 2 )); then
     ok "LDAP: both spawns share one STATE_DIR cookie file (resume plumbing)"
@@ -506,6 +506,11 @@ if grep -q "cookie_content=${SEED_COOKIE}" "${FAKE_CLIENT_LOG}"; then
     ok "LDAP: seeded cookie content reaches the respawn (continuity)"
 else
     bad "LDAP: respawn lost the seeded cookie (log: $(cat "${FAKE_CLIENT_LOG}" 2>/dev/null))"
+fi
+if (( $(grep -c "scope=ledger " "${FAKE_CLIENT_LOG}" || true) == 2 )); then
+    ok "LDAP: both spawns subscribe the single ledger scope"
+else
+    bad "LDAP: spawns do not use the ledger scope (log: $(cat "${FAKE_CLIENT_LOG}" 2>/dev/null))"
 fi
 if wait_for_lines "${SYNC_LOG}" 1 10; then
     ok "LDAP: death-poke reconciled exactly once through the pump"
@@ -533,7 +538,7 @@ if [[ -n "${SUP_PGID}" ]]; then
     kill -- -"${SUP_PGID}" 2>/dev/null || true
 fi
 sleep 1
-if [[ -z "$(pgrep -f 'supervise_ldap_scope people' || true)" ]] \
+if [[ -z "$(pgrep -f 'supervise_ldap_sync' || true)" ]] \
     && [[ -z "$(pgrep -f "${FAKEBIN}/dxp4800-ldap-sync" || true)" ]]; then
     ok "LDAP: supervisor tree reaped clean (no orphaned client or pump)"
 else
