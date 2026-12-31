@@ -30,6 +30,10 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/ci/detect-changes.sh tools/ci/check-gate.sh tools/ci/test-ci-gating.sh tools/ci/gate-expects.sh \
             tools/ci/run-with-cancel-kill.sh tools/ci/test-cancel-kill.sh \
             tools/tool-images/test-dxp4800-samba-waits.sh \
+            tools/tool-images/test-polling-events.sh \
+            tools/tool-images/test-build-retry-classify.sh \
+            tools/tool-images/build-retry-classify.sh \
+            tools/tool-images/stage-ldap-sync.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/pebble/run-e2e.sh \
             tools/tool-images/dxp4800-samba.sh \
@@ -180,6 +184,18 @@ if ./tools/tool-images/test-dxp4800-samba-waits.sh >/tmp/samba-waits.log 2>&1; t
 else
     bad "samba LDAP-wait unit tests fail (see /tmp/samba-waits.log)"
     tail -n 10 /tmp/samba-waits.log || true
+fi
+if ./tools/tool-images/test-polling-events.sh >/tmp/polling-events.log 2>&1; then
+    ok "polling-events tests pass (NAS-89 wait supervision + NAS-90 event wakes)"
+else
+    bad "polling-events tests fail (see /tmp/polling-events.log)"
+    tail -n 10 /tmp/polling-events.log || true
+fi
+if ./tools/tool-images/test-build-retry-classify.sh >/tmp/build-retry-classify.log 2>&1; then
+    ok "builder-error classifier tests pass (NAS-84 transient vs loud fail)"
+else
+    bad "builder-error classifier tests fail (see /tmp/build-retry-classify.log)"
+    tail -n 10 /tmp/build-retry-classify.log || true
 fi
 if ./tests/dataset-gate-fixture.sh >/tmp/dataset-gate-fixture.log 2>&1; then
     ok "declared-dataset gate fixtures pass (child-only unmounted, source mismatch, no-pool)"
@@ -3454,6 +3470,19 @@ fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'passwd=1:4\.20\.5-1' "samba pins the fixed shadow passwd (DSA-6714-1) instead of a waiver"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'AS rust-builder' "samba compiles the syncrepl client in-image (rust-builder stage, no host cargo)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'cargo test --locked -p dxp4800-ldap-sync' "samba image build gates on the sync client unit tests (green here or no image)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'COPY --from=rust-builder /tmp/fetched-ldap-sync' "samba ships only the in-image-built sync client into the runtime stage"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'default-toolchain "1\.100\.1"' "samba rust-builder pins the toolchain with the wrapper stages"
+check_grep tools/build-tool-images.sh 'stage_ldap_sync_sources' "samba build stages the locked sync workspace into the image context"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_sync' "samba supervises the single ledger sync pair (Rust client + reconcile pump)"
+check_grep tools/tool-images/dxp4800-samba.sh '--scope sub' "ledger subscription uses subtree scope (single search covers people+groups)"
+check_grep tools/tool-images/dxp4800-samba.sh 'ldap-sync-ledger.pid' "fence and smoke track the single ledger supervisor pidfile"
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null || _rc=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
+check_grep tools/tool-images/dxp4800-samba.sh '_stop_wait < 60' "supervisor stops the survivor with a bounded drain grace before KILL (restart is an event, not a poll)"
+check_grep tools/tool-images/dxp4800-samba.sh 'adopt_existing_group' "creation races are adopted idempotently (a respawn overlap cannot fatal the sync)"
+check_grep tools/tool-images/dxp4800-samba.sh 'adopt_existing_user' "useradd races are adopted idempotently (uid:gid match, mismatch stays loud)"
+check_grep .github/workflows/app-images.yml "rust/dxp4800-ldap-sync/src/" "samba podman layer cache keys on the sync client sources"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/base-distroless.pin 'static-debian13@sha256:[0-9a-f]{64}' "distroless base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
@@ -4016,12 +4045,22 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
 else
     bad "samba declaration/Containerfile/build wiring is incomplete"
 fi
-if [[ "$(grep -E '^FROM ' "${SAMBA_CF}")" \
-    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
-    ok "samba Containerfile FROM equals the forky base pin"
+# Multi-stage since the syncrepl client compiles in-image: the FINAL
+# (runtime) stage must equal the forky pin, and the rust-builder stage
+# must share the same base (the client links glibc dynamically, so a
+# builder/runtime libc skew would break it at startup).
+SAMBA_FORKY_PIN="$(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)"
+if [[ "$(grep -E '^FROM ' "${SAMBA_CF}" | tail -n 1 | cut -d' ' -f2)" == "${SAMBA_FORKY_PIN}" ]]; then
+    ok "samba Containerfile final FROM equals the forky base pin"
 else
-    bad "samba Containerfile FROM does not equal base-forky.pin"
+    bad "samba Containerfile final FROM does not equal base-forky.pin"
 fi
+if [[ "$(grep -E '^FROM ' "${SAMBA_CF}" | head -n 1 | cut -d' ' -f2)" == "${SAMBA_FORKY_PIN}" ]]; then
+    ok "samba rust-builder shares the forky base (client glibc matches runtime)"
+else
+    bad "samba rust-builder diverges from base-forky.pin (client/runtime libc skew)"
+fi
+unset SAMBA_FORKY_PIN
 check_grep tools/tool-images/dxp4800-discovery.Containerfile 'sha256sum -c' "discovery image wsdd2 deb is hash-verified before install"
 if grep -qE 'avahi|wsdd2' tools/tool-images/dxp4800-samba.Containerfile; then
     bad "samba image still co-locates avahi/wsdd2 (must move to discovery app)"
@@ -4527,16 +4566,20 @@ check_grep rust/dxp4800-site/src/converge/base.rs 'generation reuse' "same-finge
 check_grep rust/dxp4800-site/tests/converge.rs 'fn secret_ownership_correct_or_loud' "real-file owner/mode cell exists (or loud refusal)"
 # Fast path includes cleared_hold (loud, never a quiet no-change).
 check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuses quiet success on cleared_hold (post-reboot missing bake is loud)"
-# LDAP-canonical sync: startup is the first periodic iteration
-# (fail-closed), later outages warn and keep serving; every iteration
-# reconciles Unix + passdb from LDAP (no secrets hash anymore).
-check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb every interval (startup is the first iteration)"
-check_grep tools/tool-images/dxp4800-samba.sh 'periodic LDAP sync' "samba periodic sync warns loud and keeps serving on LDAP outage"
+# LDAP-canonical sync: startup is the first reconcile
+# (fail-closed), later outages park DOWN loud and keep serving; every
+# subscribed change reconciles Unix + passdb from LDAP (no secrets hash
+# anymore, no timer).
+check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb on every subscribed change (startup is the first reconcile)"
+# The pump logs per-scope ('... event, scope ledger)'); the smoke (and
+# this pin) match the paren-free prefix — the parenthesised full string
+# never appears in any log line (a comma follows 'event').
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP sync ok \(subscribed change event' "samba subscribed sync marks each change reconcile and keeps serving on LDAP outage"
 check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samba reconciles the passdb from LDAP (random unknown password, Kerberos-only)"
 # Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
 # survival, disable reflection, LDAP-derived validation, secrets
 # integrity (required keys + cross-app agreement).
-check_grep tools/tool-images/dxp4800-ldap.sh 'access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags' "ldap reader/users read is restricted to posix/group metadata"
+check_grep tools/tool-images/dxp4800-ldap.sh 'access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags,entryUUID,entryCSN' "ldap reader/users read is restricted to posix/group metadata plus sync replication identity (entryUUID/entryCSN, non-secret)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'by self =w' "ldap userPassword self access is write-only (hashes unreadable by the user)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'general user CAN read' "ldap smoke proves the general user cannot read hashes"
 if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dxp4800-ldap.sh; then
@@ -4544,7 +4587,107 @@ if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dx
 else
     ok "no broad read-any ACL on the directory"
 fi
-check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \)' "samba periodic sync runs each iteration in a subshell (die cannot kill the loop)"
+check_grep tools/tool-images/dxp4800-samba.sh "trap '_term_pending=1; printf" "pump TERM trap records the stop and self-pokes (never forwards: forwarding would murder the in-flight sync)"
+# Fixture proves pump stop semantics end to end with a real
+# ldap_sync_pump (extracted from the entrypoint, stubbed world).
+# Case A locks graceful completion: TERM during a slow in-flight
+# sync defers until the sync finishes (marker present), then the
+# pump exits 143 — the trap records the stop without forwarding
+# it, so the foreground subshell is never murdered (a forwarding
+# trap would abort the wait: marker absent). The pre-existing
+# orphan path (supervisor KILL while a sync runs) is closed by the
+# bounded drain grace, not by the pump.
+_pump_fix="$(mktemp -d)"
+trap 'rm -rf "${_pump_fix}"' EXIT
+awk '/^drain_notify_fifo\(\)/{f=1} f{print} f&&/^}/{c++; if(c==1){f=0}}' \
+    tools/tool-images/dxp4800-samba.sh >"${_pump_fix}/funcs.sh"
+awk '/^ldap_sync_pump\(\)/{f=1} f{print} f&&/^}/{if(x++)exit}' \
+    tools/tool-images/dxp4800-samba.sh >>"${_pump_fix}/funcs.sh"
+mkfifo -m 600 "${_pump_fix}/notify.fifo"
+_PUMP_MARK="${_pump_fix}/sync-marker"
+_PUMP_STARTED="${_pump_fix}/sync-started"
+export _PUMP_MARK _PUMP_STARTED
+ldap_notify_fifo() { printf '%s' "${_pump_fix}/notify.fifo"; }
+export -f ldap_notify_fifo
+sync_cycle() { printf 'started\n' >>"${_PUMP_STARTED}"; sleep 5; printf 'completed\n' >>"${_PUMP_MARK}"; return 0; }
+export -f sync_cycle
+# Case A: TERM during a slow in-flight reconcile defers until the
+# sync completes, then the pump exits 143. The pump never orphans:
+# bash only defers TERM for a foreground child, and the supervisor
+# (not the pump) owns the KILL escalation with its drain grace.
+(
+    # Invoked indirectly by the sourced pump below (log per cycle, die
+    # on loud failure); static analysis cannot see the call sites.
+    # shellcheck disable=SC2329
+    log() { printf 'LOG: %s\n' "$*" >&2; }
+    # shellcheck disable=SC2329
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
+    # shellcheck disable=SC1091
+    source "${_pump_fix}/funcs.sh"
+    ldap_sync_pump ledger &
+    _pp=$!
+    sleep 0.5
+    printf 'poke\n' >"${_pump_fix}/notify.fifo"
+    # Wait for the sync to actually start (deterministic: the kill
+    # must land mid-sync, not during pump startup on a loaded box).
+    _spin=0
+    while [[ ! -e "${_PUMP_STARTED}" ]] && (( _spin < 50 )); do
+        sleep 0.2
+        _spin=$((_spin + 1))
+    done
+    kill -TERM "${_pp}"
+    _pp_rc=0
+    wait "${_pp}" || _pp_rc=$?
+    printf '%s' "${_pp_rc}" >"${_pump_fix}/pump-rc-a"
+) 2>"${_pump_fix}/pump-a.log" || true
+if [[ "$(cat "${_pump_fix}/pump-rc-a" 2>/dev/null || echo '?')" == "143" ]] \
+    && [[ -e "${_PUMP_MARK}" ]]; then
+    ok "pump TERM during sync defers to completion (marker present) then exits 143"
+else
+    cat "${_pump_fix}/pump-a.log" >&2 || true
+    bad "pump TERM aborted the in-flight sync (rc=$(cat "${_pump_fix}/pump-rc-a" 2>/dev/null || echo '?'), marker=$([[ -e "${_PUMP_MARK}" ]] && echo present || echo absent))"
+fi
+# Case B: TERM while idle in read stops the pump promptly with the
+# default disposition (no trap: a trap would keep a fifo-blocked
+# read wedged after firing — measured). The driver runs under
+# timeout so a regression fails fast (124) instead of hanging the
+# gate; stubs travel via export -f, paths via the environment.
+rm -f "${_PUMP_MARK}"
+export _pump_fix
+# Deferred expansion is the point: the child shell expands these, not us.
+# shellcheck disable=SC2016
+timeout -k 5 25 bash -c '
+    log() { printf "LOG: %s\n" "$*" >&2; }
+    die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
+    # shellcheck disable=SC1091
+    source "${_pump_fix}/funcs.sh"
+    ldap_sync_pump ledger &
+    _pp=$!
+    sleep 0.5
+    printf "poke\n" >"${_pump_fix}/notify.fifo"
+    # Wait until the triggered sync has completed so the kill lands
+    # while idle in read (not mid-sync, which case A covers).
+    _spin=0
+    while [[ ! -e "${_pump_fix}/sync-marker" ]] && (( _spin < 50 )); do
+        sleep 0.2
+        _spin=$((_spin + 1))
+    done
+    sleep 1
+    kill -TERM "${_pp}"
+    _pp_rc=0
+    wait "${_pp}" || _pp_rc=$?
+    printf "%s" "${_pp_rc}" >"${_pump_fix}/pump-rc-b"
+' 2>"${_pump_fix}/pump-b.log" || _b_to_rc=$?
+if [[ "${_b_to_rc:-0}" != "0" ]]; then
+    bad "pump TERM while idle hung the driver (timeout rc=${_b_to_rc}, see ${_pump_fix}/pump-b.log)"
+elif [[ "$(cat "${_pump_fix}/pump-rc-b" 2>/dev/null || echo '?')" == "143" ]]; then
+    ok "pump TERM while idle in read stops the pump promptly (143, default disposition)"
+else
+    cat "${_pump_fix}/pump-b.log" >&2 || true
+    bad "pump TERM while idle ignored the stop (rc=$(cat "${_pump_fix}/pump-rc-b" 2>/dev/null || echo '?'))"
+fi
+trap - EXIT
+rm -rf "${_pump_fix}"
 check_grep tools/tool-images/dxp4800-samba.sh 'sambaAcctFlags' "samba reads sambaAcctFlags for disable reflection"
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_DISABLED' "samba removes passdb entries for disabled LDAP users"
 check_grep tools/tool-images/dxp4800-samba.sh 'allocation floor 3000' "samba validates uidNumber/gidNumber allocation floor"

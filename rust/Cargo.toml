@@ -5,6 +5,7 @@ members = [
   "dxp4800-outbox",
   "dxp4800-queue",
   "dxp4800-gate",
+  "dxp4800-ldap-sync",
   "dxp4800-notify",
   "dxp4800-site",
   "dxp4800-tools",

@@ -26,6 +26,21 @@ ignore = false
 
 [bans]
 multiple-versions = "deny"
+# Structural duplicates: the workspace has converged on the new majors
+# (syn 3.x / synstructure 0.14.x via its url/icu chain), while the pinned
+# ldap3 =0.12.1 X.509 stack (asn1-rs-derive 0.6.0, syn ^2.0 /
+# synstructure ^0.13; the newest derive line is still on those majors)
+# pins the old ones, so no version selection unifies them (verified both
+# directions with `cargo update -p --precise`: each side rejects the
+# other's major). Both skipped versions are introduced solely by that
+# one pinned upstream, not by our direct dependencies — and skipping the
+# introduced side (rather than the workspace side) keeps this entry
+# valid across renovate bumps of the workspace majors. A future bump of
+# the ldap3-introduced majors fails the gate loudly by design.
+skip = [
+  { name = "syn", version = "=2.0.119" },
+  { name = "synstructure", version = "=0.13.2" },
+]
 wildcards = "deny"
 # Intra-workspace path dependencies carry no version by design (the
 # workspace + Cargo.lock pin them as one unit, not floating ranges).

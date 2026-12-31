@@ -580,7 +580,9 @@ jobs:
               'tools/tool-images/base-forky.pin',
               'tools/tool-images/dxp4800-samba.sh',
               'tools/tool-images/dxp4800-samba.app.yaml',
-              'tools/tool-images/shares.conf.tmpl') }}
+              'tools/tool-images/shares.conf.tmpl',
+              'rust/Cargo.lock',
+              'rust/dxp4800-ldap-sync/src/**') }}
       - name: Unpack podman layer cache
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         run: |

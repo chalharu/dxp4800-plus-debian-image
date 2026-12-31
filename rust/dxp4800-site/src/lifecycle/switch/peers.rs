@@ -154,6 +154,17 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
     // lines — including `# ip` tombstones — keep their positions so CTDB
     // PNN (line index) stays stable for both generations across the
     // overlap window and every later switch.
+    // Event-channel contract with the in-container peers watcher
+    // (the file-share member entrypoint's watch_ctdb_peers): every
+    // running generation
+    // owns `peers.fifo.<gen-id>` in this directory and holds it open
+    // while blocking on reads; after the rename below, the producer
+    // notifies every present FIFO so each generation reloads exactly
+    // on change. No polling anywhere: the open is read-write (never
+    // blocks) and the byte is smaller than PIPE_BUF (atomic). Bytes
+    // are delivered only to a holding reader — a generation with no
+    // watcher has no stale state to miss, since newcomers always
+    // reconcile the file at startup.
     let target = dir.join("peers");
     // A first switch legitimately has no peers file yet (NotFound reads
     // as empty). Any other read failure is loud: merging over a silently
@@ -188,7 +199,65 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
             target.display()
         )
     })?;
+    notify_ctdb_peers_watchers(plan, &dir).map_err(|e| {
+        format!(
+            "app {}: peers file updated but watcher notify failed (a running generation would serve stale nodes): {e}",
+            plan.name
+        )
+    })?;
     Ok(())
+}
+
+/// Notify every in-container peers watcher of the rewritten peers
+/// file (see above): open each `peers.fifo.*` read-write (never
+/// blocks) and write one wake byte. The byte reaches only a watcher
+/// currently holding its FIFO open — which is exactly the set that
+/// could serve stale nodes. A missing FIFO set is normal (no running
+/// generation yet — newcomers reconcile at startup); any other
+/// failure is loud and fails the switch: a missed notification leaves
+/// a running generation serving a stale node list with no timer to
+/// recover it.
+pub(crate) fn notify_ctdb_peers_watchers(plan: &AppPlan, dir: &Path) -> Result<usize, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        format!(
+            "app {}: cannot list CTDB state dir {} for watcher notify: {e}",
+            plan.name,
+            dir.display()
+        )
+    })?;
+    let mut notified = 0;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "app {}: cannot list CTDB state dir entry for watcher notify: {e}",
+                plan.name
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("peers.fifo.") {
+            continue;
+        }
+        let fifo = dir.join(&name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true);
+        let mut fh = opts.open(&fifo).map_err(|e| {
+            format!(
+                "app {}: cannot open peers event FIFO {} for watcher notify: {e}",
+                plan.name,
+                fifo.display()
+            )
+        })?;
+        use std::io::Write as _;
+        fh.write_all(b"1\n").map_err(|e| {
+            format!(
+                "app {}: cannot notify peers event FIFO {}: {e}",
+                plan.name,
+                fifo.display()
+            )
+        })?;
+        notified += 1;
+    }
+    Ok(notified)
 }
 
 /// Mark a CTDB blue/green overlap window so the in-container lock-loss
@@ -575,6 +644,104 @@ mod tests {
             err.contains("tombstones must survive"),
             "unreadable peers must fail loud: {err}"
         );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn mkfifo(path: &Path) {
+        let st = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo must exist on the test host");
+        assert!(st.success(), "mkfifo {} failed", path.display());
+    }
+
+    fn read_fifo_expect(path: &Path, notify: impl FnOnce()) -> String {
+        // Hold the FIFO open (like the in-container watcher) while the
+        // producer notifies, then read the wake byte. Bytes written
+        // with no holding reader are lost with the closed pipe, so the
+        // holder must exist before the notify runs — the barrier below
+        // enforces that order. A missing byte fails the test instead
+        // of hanging it.
+        use std::sync::mpsc::channel;
+        let path = path.to_path_buf();
+        let (ready_tx, ready_rx) = channel::<()>();
+        let (data_tx, data_rx) = channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true);
+            let mut fh = opts.open(&path).expect("test fifo must open");
+            let _ = ready_tx.send(());
+            use std::io::Read as _;
+            let mut buf = [0u8; 64];
+            let n = fh.read(&mut buf).expect("fifo read must succeed");
+            let _ = data_tx.send(buf[..n].to_vec());
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder must open its FIFO before the notify runs");
+        notify();
+        let bytes = data_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("notify byte must arrive: producer failed to wake the watcher");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn ctdb_peers_notify_wakes_every_present_watcher_fifo() {
+        // Event contract: after the peers rewrite, every
+        // `peers.fifo.*` present in the ctdb dir receives a byte, so
+        // each running generation's blocked watcher wakes exactly on
+        // change. Non-FIFO files are ignored.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-n1-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "notify");
+        let dir = state.join("notify/ctdb");
+        std::fs::create_dir_all(&dir).unwrap();
+        mkfifo(&dir.join("peers.fifo.10.0.0.1"));
+        mkfifo(&dir.join("peers.fifo.10.0.0.2"));
+        mkfifo(&dir.join("peers.ignored.txt"));
+        // Each generation holds its own FIFO; one producer pass wakes
+        // both (each read races its own notify — the producer writes
+        // every present FIFO on every pass).
+        for fifo in ["peers.fifo.10.0.0.1", "peers.fifo.10.0.0.2"] {
+            let n = read_fifo_expect(&dir.join(fifo), || {
+                let got = notify_ctdb_peers_watchers(&plan, &dir).unwrap();
+                assert_eq!(
+                    got, 2,
+                    "both generation FIFOs are notified, never the ignored file"
+                );
+            });
+            assert_eq!(n, "1\n", "{fifo} wakes its holder");
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn ctdb_peers_notify_with_no_watchers_is_a_quiet_success() {
+        // No running generation yet (no FIFOs): the rewrite still
+        // succeeds — newcomers reconcile at startup, so there is
+        // nothing to wake.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-n2-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "notify-none");
+        let dir = state.join("notify-none/ctdb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = notify_ctdb_peers_watchers(&plan, &dir).unwrap();
+        assert_eq!(n, 0);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn ctdb_peers_write_notifies_watchers_after_rename() {
+        // End to end: the writer rewrites the file AND notifies, so a
+        // blocked watcher learns the new node list without polling.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-n3-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "notify-e2e");
+        let dir = state.join("notify-e2e/ctdb");
+        std::fs::create_dir_all(&dir).unwrap();
+        mkfifo(&dir.join("peers.fifo.10.0.0.9"));
+        let n = read_fifo_expect(&dir.join("peers.fifo.10.0.0.9"), || {
+            write_ctdb_peers_file(&plan, &["10.0.0.9".to_string()]).unwrap();
+        });
+        assert_eq!(n, "1\n");
         let _ = std::fs::remove_dir_all(&state);
     }
 

@@ -106,6 +106,17 @@ IMG_DIR="${REPO_ROOT}/tools/tool-images"
 
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/images.pin"
+# NAS-84: builder error classification (transient store-race retry vs
+# loud fail) shared with tools/build-tool-images.sh.
+# shellcheck disable=SC1091
+source "${IMG_DIR}/build-retry-classify.sh"
+# Rust syncrepl client staging, shared with tools/build-tool-images.sh:
+# the samba Containerfile compiles the client in-image from this staged dir.
+# shellcheck disable=SC1091
+source "${IMG_DIR}/stage-ldap-sync.sh"
+# NAS-84: bounded retry budget for transient builder flakes (same as
+# the app-images build path). Attempts are logged, never silent.
+BUILD_RETRY_MAX_ATTEMPTS="${DXP4800_BUILD_RETRY_MAX_ATTEMPTS:-2}"
 
 BUILDER="${BUILDER:-podman}"
 if ! command -v "${BUILDER}" >/dev/null 2>&1; then
@@ -317,26 +328,34 @@ DECLARED="$(python3 -c "import yaml; print(' '.join(e['name'] for e in yaml.safe
 log "preflight: declared params: ${DECLARED}"
 }
 
+e2e_build_image() { # $1 = tag, $2 = containerfile
+    # NAS-84: classified retry for the transient builder store race
+    # (e.g. `layer not known`, which failed this E2E's heimdal build on
+    # a clean rerun-green shape); persistent errors fail loud with the
+    # full log, never silently retried.
+    local _tag="$1" _cf="$2" _log
+    _log="$(mktemp)"
+    if ! run_with_classified_retry "${_log}" "${BUILD_RETRY_MAX_ATTEMPTS}" -- \
+        "${BUILDER}" build --format docker -t "${_tag}" -f "${_cf}" "${IMG_DIR}"; then
+        log "--- failed build log (${_tag}) ---"
+        cat "${_log}" >&2 || true
+        rm -f "${_log}" || true
+        die "${_tag} image build failed (see log above)"
+    fi
+    rm -f "${_log}" || true
+}
+
 phase_images() {
 # --- images ---------------------------------------------------------------
 log "building localhost/dxp4800-{lego,ldap,heimdal,samba}:1"
-"${BUILDER}" build --format docker -t localhost/dxp4800-lego:1 \
-    -f "${IMG_DIR}/dxp4800-lego.Containerfile" "${IMG_DIR}" >/dev/null \
-    || die "lego image build failed"
-"${BUILDER}" build --format docker -t localhost/dxp4800-ldap:1 \
-    -f "${IMG_DIR}/dxp4800-ldap.Containerfile" "${IMG_DIR}" >/dev/null \
-    || die "ldap image build failed"
-"${BUILDER}" build --format docker -t localhost/dxp4800-heimdal:1 \
-    -f "${IMG_DIR}/dxp4800-heimdal.Containerfile" "${IMG_DIR}" >/dev/null \
-    || die "heimdal image build failed"
-"${BUILDER}" build --format docker -t localhost/dxp4800-samba:1 \
-    -f "${IMG_DIR}/dxp4800-samba.Containerfile" "${IMG_DIR}" >/dev/null \
-    || die "samba image build failed"
+e2e_build_image localhost/dxp4800-lego:1 "${IMG_DIR}/dxp4800-lego.Containerfile"
+e2e_build_image localhost/dxp4800-ldap:1 "${IMG_DIR}/dxp4800-ldap.Containerfile"
+e2e_build_image localhost/dxp4800-heimdal:1 "${IMG_DIR}/dxp4800-heimdal.Containerfile"
+stage_ldap_sync_sources || die "LDAP sync source staging failed (samba build needs rust-ldap-sync/)"
+e2e_build_image localhost/dxp4800-samba:1 "${IMG_DIR}/dxp4800-samba.Containerfile"
 # The e2e-tools curl sidecar (sleep + curl; the distroless lego image
 # no longer provides either).
-"${BUILDER}" build --format docker -t localhost/dxp4800-discovery:1 \
-    -f "${IMG_DIR}/dxp4800-discovery.Containerfile" "${IMG_DIR}" >/dev/null \
-    || die "discovery image build failed"
+e2e_build_image localhost/dxp4800-discovery:1 "${IMG_DIR}/dxp4800-discovery.Containerfile"
 # Declaration linkage: the built image proves the pinned version.
 LEGO_VER="$("${BUILDER}" run --rm --entrypoint lego localhost/dxp4800-lego:1 --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 DECL_VER="$(grep -E '^version: ' "${DECL}" | head -n 1 | sed 's/^version: //; s/-p[0-9]*$//')"
@@ -1041,7 +1060,7 @@ EOF" >/dev/null \
     -e "DXP4800_SAMBA_SHARES_CONF=/etc/samba/e2e-shares.conf" \
     localhost/dxp4800-samba:1 >/dev/null \
     || die "P3b: samba container failed to start"
-wait_log e2e-samba "periodic LDAP sync ok" 90 \
+wait_log e2e-samba "LDAP sync ok (subscribed change event" 90 \
     || die "P3b: samba reader bind did not succeed against chain + system root"
 S_BUNDLE_PATH="$("${BUILDER}" exec e2e-samba sh -c \
     "awk '\$1 == \"TLS_CACERT\" {print \$2}' /var/lib/samba/ldap.conf")"

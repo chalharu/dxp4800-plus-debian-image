@@ -470,14 +470,29 @@ run_heimdal() {
     kadmin_l get "krbtgt/${realm}@${realm}" >/dev/null 2>&1 \
         || die "kinit liveness: krbtgt missing after provision"
     log "kinit liveness proven (krbtgt present, keytab valid)"
-    while true; do
-        sleep 60
-        if ! (exec 3<>"/dev/tcp/127.0.0.1/${KDC_PORT}") 2>/dev/null; then
-            die "kdc stopped answering :${KDC_PORT} (failing loud for restart)"
+    # NAS-89: no periodic port probe. The KDC process is supervised with
+    # wait (event: process exit), so a KDC stop is detected without any
+    # sleep-driven polling. The single startup readiness probe above is
+    # the only port check; it runs once, never periodically.
+    # A daemonizing KDC (parent exit with the port still bound) is a
+    # loud failure: silent port supervision would reintroduce polling.
+    local _kdc_rc=0
+    if ! kill -0 "${kdc_pid}" 2>/dev/null; then
+        if (exec 3<>"/dev/tcp/127.0.0.1/${KDC_PORT}") 2>/dev/null; then
+            exec 3<&- 3>&-
+            die "kdc daemonized (starter pid exited while :${KDC_PORT} answers); run the KDC in the foreground so wait supervises it"
         fi
-        exec 3<&- 3>&-
-        kill -0 "${kdc_pid}" 2>/dev/null || log "kdc daemonized (supervising the port)"
-    done
+        set +e
+        wait "${kdc_pid}"
+        _kdc_rc=$?
+        set -e
+        die "kdc exited during startup (rc=${_kdc_rc}); failing loud for restart"
+    fi
+    set +e
+    wait "${kdc_pid}"
+    _kdc_rc=$?
+    set -e
+    die "kdc exited (rc=${_kdc_rc}); failing loud for restart"
 }
 
 smoke() {

@@ -48,6 +48,49 @@
 # The trivy scan proves the waiver removal; if the archive supersedes
 # this pin the build fails loud and the pin is reviewed, exactly like
 # the samba suite pin above it.
+
+# Stage 1 (rust-builder): compile the syncrepl subscription client
+# (dxp4800-ldap-sync, a real Cargo crate with crates.io dependencies).
+# build-tool-images.sh stages the locked workspace
+# (tools/tool-images/rust-ldap-sync/) into the build context; the
+# lockfile pins every dependency exactly, so the build resolves
+# byte-identically to the lint job's `cargo build --locked`. Unit
+# tests run here — a test failure fails the image build, never the
+# smoke (the lego/versitygw wrapper pattern). Builder toolchain only
+# (never ships); pins match the wrapper stages, bumped together.
+FROM docker.io/library/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d5238d01301ff307429a3f0ca9f3fbd0015c AS rust-builder
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+# gcc alone is not enough with --no-install-recommends (the crt
+# objects and libc dev symlinks come from libc6-dev, which gcc only
+# recommends): without it the link fails with missing Scrt1.o.
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gcc \
+        libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+# Pinned rustup + toolchain (immutable upstream archives, never a
+# floating `stable`): bump both pins together, never one alone.
+RUN RUSTUP_VERSION="1.28.2" \
+    && RUSTUP_SHA256="20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c" \
+    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+        -o /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+    && printf '%s  /tmp/rustup-init\n' "${RUSTUP_SHA256}" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --profile minimal --default-toolchain "1.100.1" \
+    && rm -f /tmp/rustup-init
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /tmp/ldap-sync
+COPY rust-ldap-sync/ ./
+# Green here or no image: unit tests first, then the release binary —
+# the only artifact carried into the runtime stage.
+RUN cargo test --locked -p dxp4800-ldap-sync \
+    && cargo build --locked --release -p dxp4800-ldap-sync \
+    && cp target/release/dxp4800-ldap-sync /tmp/fetched-ldap-sync
+
 FROM docker.io/library/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d5238d01301ff307429a3f0ca9f3fbd0015c
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
@@ -68,8 +111,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         passwd=1:4.20.5-1 \
     && rm -rf /var/lib/apt/lists/* \
     && test "$(dpkg-query -W -f='${Version}' passwd)" = "1:4.20.5-1"
+# Rust syncrepl subscription client (compiled in the rust-builder
+# stage above from the staged locked workspace; never apt-installed).
+COPY --from=rust-builder /tmp/fetched-ldap-sync /usr/local/sbin/dxp4800-ldap-sync
 COPY dxp4800-samba.sh /usr/local/sbin/dxp4800-samba
-RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
+COPY 10-dxp4800-fence-health.script /usr/local/sbin/10-dxp4800-fence-health.script
+RUN chmod 0755 /usr/local/sbin/dxp4800-ldap-sync /usr/local/sbin/dxp4800-samba /usr/local/sbin/10-dxp4800-fence-health.script \
     && mkdir -p /var/lib/samba /etc/samba/keytab \
     && chmod 0700 /var/lib/samba
 # Samba's own privilege model: smbd must start as root to switch to each
