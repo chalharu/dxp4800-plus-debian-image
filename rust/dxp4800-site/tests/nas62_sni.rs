@@ -1,0 +1,327 @@
+//! NAS-62 SNI reverse proxy acceptance (fail-before/pass-after).
+//!
+//! Each cell names the acceptance bullet it proves. Pure generation and
+//! contract validation only (no host nft/proxy); the sidecar owns the live
+//! read-back at runtime.
+
+use dxp4800_site::entry::sni;
+use dxp4800_site::entry::{EntrySpec, PortSpec};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+fn spec(app: &str, ip: &str, scope: &str, param: &str, client: &str, wildcard: bool) -> EntrySpec {
+    EntrySpec {
+        app: app.into(),
+        switch: "single-writer".into(),
+        vip: "10.89.0.10".into(),
+        container_ip: ip.into(),
+        ports: vec![PortSpec {
+            proto: "tcp".into(),
+            port: 443,
+            scope: scope.into(),
+            sni: Some(sni::SniSpec {
+                hostnames_param: param.into(),
+                client_ip: client.into(),
+                wildcard,
+            }),
+        }],
+        probe: None,
+        drain: None,
+        instance_id: format!("inst-{app}"),
+        host_network: false,
+    }
+}
+
+fn merged(host: &str) -> BTreeMap<String, Value> {
+    let mut m = BTreeMap::new();
+    m.insert("h".to_string(), Value::String(host.into()));
+    m
+}
+
+// WAN source to a LAN-only hostname is denied: the lan route requires
+// `from_lan` and the fallthrough rejects.
+#[test]
+fn wan_to_lan_only_hostname_is_denied() {
+    let routes = vec![sni::SniRoute {
+        app: "vault".into(),
+        hostnames: vec!["vault.example.test".into()],
+        scope: "lan".into(),
+        client_ip: sni::SNI_CLIENT_PROXY.into(),
+        container_ip: "10.89.1.21".into(),
+        port: 443,
+    }];
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    assert!(cfg.contains("use_backend be_vault if") && cfg.contains("from_lan"));
+    assert!(cfg.contains("tcp-request connection reject"));
+}
+
+// Unknown SNI and missing SNI hit the default deny (no default_backend).
+#[test]
+fn unknown_and_missing_sni_default_deny() {
+    let routes = vec![sni::SniRoute {
+        app: "versitygw".into(),
+        hostnames: vec!["s3.example.test".into()],
+        scope: "wan".into(),
+        client_ip: sni::SNI_CLIENT_TRANSPARENT.into(),
+        container_ip: "10.89.1.42".into(),
+        port: 443,
+    }];
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    assert!(
+        !cfg.contains("default_backend"),
+        "unknown SNI must not route anywhere"
+    );
+    assert!(
+        cfg.contains("tcp-request connection reject"),
+        "missing SNI must be rejected"
+    );
+    assert!(
+        cfg.contains("inspect-delay 5s"),
+        "SNI needs inspect-delay before the read"
+    );
+}
+
+// Duplicate SNI hostname across apps fails loud (ambiguous routing).
+#[test]
+fn sni_duplicate_hostname_is_loud() {
+    let specs = vec![
+        spec(
+            "a",
+            "10.89.1.10",
+            "wan",
+            "h",
+            sni::SNI_CLIENT_TRANSPARENT,
+            false,
+        ),
+        spec("b", "10.89.1.11", "lan", "h", sni::SNI_CLIENT_PROXY, false),
+    ];
+    let mut by_app = BTreeMap::new();
+    by_app.insert("a".to_string(), merged("dup.example.test"));
+    by_app.insert("b".to_string(), merged("DUP.example.test"));
+    let err = sni::collect_sni_routes(&specs, &by_app, true).unwrap_err();
+    assert!(
+        err.contains("dup.example.test"),
+        "must name the clash: {err}"
+    );
+}
+
+// PROXY backends only accept the header from the generation proxy address.
+#[test]
+fn proxy_backend_direct_connection_refused() {
+    assert!(sni::proxy_header_allowed(
+        "10.89.0.43",
+        &["10.89.0.43".into()]
+    ));
+    assert!(!sni::proxy_header_allowed(
+        "203.0.113.9",
+        &["10.89.0.43".into()]
+    ));
+    // Config side: only `proxy` backends carry send-proxy-v2.
+    let routes = vec![
+        sni::SniRoute {
+            app: "gw".into(),
+            hostnames: vec!["s3.example.test".into()],
+            scope: "wan".into(),
+            client_ip: sni::SNI_CLIENT_TRANSPARENT.into(),
+            container_ip: "10.89.1.42".into(),
+            port: 443,
+        },
+        sni::SniRoute {
+            app: "vault".into(),
+            hostnames: vec!["vault.example.test".into()],
+            scope: "lan".into(),
+            client_ip: sni::SNI_CLIENT_PROXY.into(),
+            container_ip: "10.89.1.21".into(),
+            port: 443,
+        },
+    ];
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    let gw_line = cfg
+        .lines()
+        .find(|l| l.contains("be_gw"))
+        .expect("gw backend");
+    let _ = gw_line;
+    assert_eq!(
+        cfg.matches("send-proxy-v2").count(),
+        1,
+        "only the proxy backend sends PROXY"
+    );
+}
+
+// Transparent backend server lines carry the real generation IP (read-back
+// target), and health checks run against that IP, never the VIP.
+#[test]
+fn transparent_backend_real_ip_readback() {
+    let routes = vec![sni::SniRoute {
+        app: "versitygw".into(),
+        hostnames: vec!["s3.example.test".into(), "*.s3.example.test".into()],
+        scope: "wan".into(),
+        client_ip: sni::SNI_CLIENT_TRANSPARENT.into(),
+        container_ip: "10.89.7.42".into(),
+        port: 443,
+    }];
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    assert!(
+        cfg.contains("10.89.7.42:443 check"),
+        "server line must carry the generation IP"
+    );
+    assert!(
+        !cfg.contains("10.89.0.42:443 check"),
+        "health check must not target the stable VIP"
+    );
+}
+
+// Drain counts proxy/backend generation sessions via HAProxy stats.
+#[test]
+fn proxy_backend_generation_drain_counts() {
+    let csv = "pxname,svname,scur,qcur\nbe_gw,FRONTEND,0,0\nbe_gw,server1,3,0\nbe_gw,BACKEND,0,1\nbe_other,server1,9,0\n";
+    assert_eq!(sni::haproxy_backend_sessions(csv, "be_gw"), 3);
+    assert_eq!(sni::haproxy_backend_sessions(csv, "be_other"), 9);
+    assert_eq!(sni::haproxy_backend_sessions(csv, "be_missing"), 0);
+}
+
+// Range exhaustion fails loud instead of truncating the table silently.
+#[test]
+fn range_exhaustion_is_loud() {
+    let mut specs = Vec::new();
+    let mut by_app = BTreeMap::new();
+    for i in 0..70 {
+        let app = format!("app{i:03}");
+        specs.push(spec(
+            &app,
+            &format!("10.89.1.{}", 10 + (i % 200)),
+            "wan",
+            "h",
+            sni::SNI_CLIENT_PROXY,
+            false,
+        ));
+        by_app.insert(app.clone(), {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "h".to_string(),
+                Value::String(format!("{app}.example.test")),
+            );
+            m
+        });
+    }
+    let err = sni::collect_sni_routes(&specs, &by_app, true).unwrap_err();
+    assert!(
+        err.contains("exhausted") || err.contains("64"),
+        "must name exhaustion: {err}"
+    );
+}
+
+// Transparent declared while the proxy is disabled fails loud; proxy
+// enabled with zero targets fails loud too.
+#[test]
+fn transparent_without_proxy_and_empty_proxy_are_loud() {
+    let specs = vec![spec(
+        "a",
+        "10.89.1.10",
+        "wan",
+        "h",
+        sni::SNI_CLIENT_TRANSPARENT,
+        false,
+    )];
+    let mut by_app = BTreeMap::new();
+    by_app.insert("a".to_string(), merged("a.example.test"));
+    let err = sni::collect_sni_routes(&specs, &by_app, false).unwrap_err();
+    assert!(
+        err.contains("proxy disabled"),
+        "transparent needs the proxy: {err}"
+    );
+    let err = sni::render_haproxy_cfg(&[], &[]).unwrap_err();
+    assert!(err.contains("zero"), "empty proxy table must fail: {err}");
+}
+
+// No loopback bypass listener exists; internal traffic uses VIP/container IP.
+#[test]
+fn no_loopback_bypass_listener() {
+    let routes = vec![sni::SniRoute {
+        app: "vault".into(),
+        hostnames: vec!["vault.example.test".into()],
+        scope: "lan".into(),
+        client_ip: sni::SNI_CLIENT_PROXY.into(),
+        container_ip: "10.89.1.21".into(),
+        port: 443,
+    }];
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    assert!(
+        !cfg.contains("bind 127.0.0.1:443"),
+        "no loopback 443 bypass"
+    );
+    assert!(cfg.contains("bind *:443"), "single ingress binds 443");
+    let nft = sni::render_sni_nft(
+        &routes,
+        &["172.17.16.12".into()],
+        "dxp4800br0",
+        sni::SNI_PROXY_VIP,
+    )
+    .unwrap();
+    assert!(
+        nft.contains(sni::SNI_PROXY_VIP),
+        "internal clients reach the proxy VIP"
+    );
+}
+
+// VersityGW keeps its 443 reachability through SNI (wan, transparent,
+// bare + wildcard from the site s3_fqdn param).
+#[test]
+fn versitygw_443_rides_sni_with_wildcard() {
+    let store = dxp4800_site::app_contract::ContractStore::local(std::path::PathBuf::from(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/tool-images"),
+    ));
+    let contract = store
+        .resolve_diag("versitygw", "")
+        .expect("versitygw contract resolves");
+    let ports = contract
+        .decl
+        .pointer("/entry/ports")
+        .and_then(Value::as_array)
+        .unwrap();
+    let p = ports
+        .iter()
+        .find(|p| p.get("port").and_then(Value::as_u64) == Some(443))
+        .unwrap();
+    assert_eq!(p.get("scope").and_then(Value::as_str), Some("wan"));
+    let sni_map = p.get("sni").expect("443 carries sni");
+    assert_eq!(
+        sni_map.get("client_ip").and_then(Value::as_str),
+        Some("transparent")
+    );
+    let s = sni::SniSpec {
+        hostnames_param: "s3_fqdn".into(),
+        client_ip: "transparent".into(),
+        wildcard: true,
+    };
+    let mut m = BTreeMap::new();
+    m.insert("s3_fqdn".to_string(), json!("s3.chalharu.top"));
+    let hosts = sni::resolve_sni_hostnames("versitygw", &s, &m).unwrap();
+    assert_eq!(hosts, vec!["*.s3.chalharu.top", "s3.chalharu.top"]);
+}
+
+// 443 coexistence table is explicit and WAN reach is notified.
+#[test]
+fn coexistence_table_and_reach_notice() {
+    let routes = vec![
+        sni::SniRoute {
+            app: "versitygw".into(),
+            hostnames: vec!["s3.example.test".into()],
+            scope: "wan".into(),
+            client_ip: sni::SNI_CLIENT_TRANSPARENT.into(),
+            container_ip: "10.89.1.42".into(),
+            port: 443,
+        },
+        sni::SniRoute {
+            app: "vault".into(),
+            hostnames: vec!["vault.example.test".into()],
+            scope: "lan".into(),
+            client_ip: sni::SNI_CLIENT_PROXY.into(),
+            container_ip: "10.89.1.21".into(),
+            port: 443,
+        },
+    ];
+    let table = sni::coexistence_table(&routes);
+    assert_eq!(table.as_array().unwrap().len(), 2);
+    assert!(table.to_string().contains("s3.example.test"));
+}

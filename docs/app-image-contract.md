@@ -57,9 +57,10 @@ Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
 | `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg `[host]`, ldap/heimdal/samba `[host, bridge]` default `bridge`, iscsi `[host]`; discovery host network); the site does NOT choose |
 | `devices` | `{ patterns: [...] }` — fixed host-enumerated globs (smart by-id); the site does NOT list devices |
 | `volumes` | fixed mount templates with `{{param}}` holes (paths come from site params, never raw volume strings) |
-| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba/ldap/heimdal: documented in `privileges`) |
+| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba/ldap/heimdal: documented in `privileges`). An entry port may carry an `sni` map (`hostnames_param`, `client_ip`, optional `wildcard`) for NAS-62 L4 passthrough; `scope` admits `wan` for SNI reach |
 | `params` | changeable parameters (see §3) — the ONLY site-overridable surface |
 | `healthcheck` | `none` (job) or exec probe (service) |
+| `containers` | (SNI proxy contract only) pod member enumeration `[{name, image}]` (HAProxy official image + netns-shared divert sidecar; sidecar generated only with a transparent backend) |
 | `smoke` | `{ run, expect }` harmless in-image probe + optional `smoke_caps`; CI executes it on build AND on the reloaded tarball |
 | `privileges` / `scan_waivers` | grants with reasons; `scan_waivers` covers image CVEs rendered by the app-images workflow. Config misconfigurations use the path-scoped `/.trivyignore.yaml` (referenced by `trivy.yaml`), never a repo-wide plain ignore. |
 
@@ -308,3 +309,23 @@ The converger renders ONLY from declaration + validated site params:
   Rollbacks reuse the old generation directory by fingerprint, with
   `current`/`last-good` ALWAYS re-pointed (a reused directory without
   the relink would silently keep the newer generation).
+
+## 8. NAS-62 SNI passthrough (443)
+
+`entry.ports[]` may carry `sni: {hostnames_param, client_ip[, wildcard]}`
+on tcp/443 with `scope: lan|wan`. Hostnames and reach values resolve from
+site params (`hostnames_param` names a declared string or string-list
+param; `wildcard: true` also serves `*.<fqdn>`); `client_ip`
+(`transparent|proxy`) is contract self-declaration and the site cannot
+override it (`client_ip`/`sni_client_ip` params are refused). Convergence
+aggregates effective apps into `haproxy/haproxy.cfg` (inspect-delay,
+SNI×source ACLs, per-generation-IP backends, `send-proxy-v2` only for
+`proxy` backends, default deny for unknown/missing SNI and WAN->lan-only),
+host mark rules + ingress DNAT (`nftables/dxp4800-sni.nft`), the proxy VIP
+(`10.89.0.43`) and the 443 coexistence table (`entry/sni-443.json`, notified
+on change; `wan` reach is an explicit notice). Duplicates, transparent
+without proxy, empty proxy tables and range exhaustion fail loud. The proxy
+is a pod (HAProxy official image + netns-shared divert sidecar from
+`containers`; sidecar only with a transparent backend) with dynamic slot
+IPs; drain counts via HAProxy stats (`drain.detect: haproxy-stats`); no
+loopback 443 bypass exists.

@@ -455,8 +455,12 @@ fn entry_probe_target(data: &Value, plan: &AppPlan, host_param: Option<&str>) ->
             .and_then(Value::as_array);
         let needs_lan = ports
             .map(|l| {
-                l.iter()
-                    .any(|p| p.get("scope").and_then(Value::as_str) == Some("lan"))
+                l.iter().any(|p| {
+                    matches!(
+                        p.get("scope").and_then(Value::as_str),
+                        Some("lan") | Some("wan")
+                    )
+                })
             })
             .unwrap_or(true);
         if needs_lan && let Some(ip) = lan.first() {

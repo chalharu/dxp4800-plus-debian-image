@@ -172,8 +172,15 @@ entry:
     max_grace_secs: 3600
     overrun: abort
     overrun_allowed: [abort]
+    detect: haproxy-stats
   ports:
-    - {proto: tcp, port: 443, scope: lan}
+    # NAS-62 SNI passthrough: 443 rides the proxy (WAN+LAN). Hostnames
+    # resolve from the site `s3_fqdn` param (bare + wildcard); client_ip
+    # is contract self-declaration (transparent, TPROXY-style).
+    - proto: tcp
+      port: 443
+      scope: wan
+      sni: {hostnames_param: s3_fqdn, client_ip: transparent, wildcard: true}
   probe:
     kind: command
     host_param: s3_fqdn

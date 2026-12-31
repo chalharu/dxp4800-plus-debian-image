@@ -83,8 +83,36 @@ fn drain_has_sessions(
                 .map_err(|e| format!("drain probe cannot read {}: {e}", path.display()))?;
             Ok(conntrack_reply_sessions_for_ports(&text, old_ip, ports) > 0)
         }
+        "haproxy-stats" => {
+            // NAS-62: proxy/backend generation drain counts via HAProxy
+            // stats (per-backend live sessions), not conntrack. The stats
+            // socket is queried through the proxy container; the CSV is
+            // parsed by `haproxy_backend_sessions`.
+            let out = std::process::Command::new(podman)
+                .args([
+                    "exec",
+                    old_container,
+                    "sh",
+                    "-c",
+                    "echo 'show stat' | socat unix-connect:/run/haproxy/admin.sock stdio 2>/dev/null || cat /run/haproxy/stats.csv 2>/dev/null",
+                ])
+                .output()
+                .map_err(|e| format!("haproxy-stats drain probe spawn failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "haproxy-stats drain probe exited {}: {}",
+                    out.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string()),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            Ok(crate::entry::sni::haproxy_backend_sessions(&text, old_container) > 0)
+        }
         other => Err(format!(
-            "unknown drain detector {other:?} (conntrack-reply|app-layer)"
+            "unknown drain detector {other:?} (conntrack-reply|app-layer|haproxy-stats)"
         )),
     }
 }

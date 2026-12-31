@@ -706,6 +706,7 @@ mod tests {
                 proto: "tcp".to_string(),
                 port: 1791,
                 scope: "lan".to_string(),
+                sni: None,
             }],
             probe: None,
             drain: None,
