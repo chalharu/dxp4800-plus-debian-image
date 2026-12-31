@@ -3469,6 +3469,15 @@ fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'passwd=1:4\.20\.5-1' "samba pins the fixed shadow passwd (DSA-6714-1) instead of a waiver"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'AS rust-builder' "samba compiles the syncrepl client in-image (rust-builder stage, no host cargo)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'cargo test --locked -p dxp4800-ldap-sync' "samba image build gates on the sync client unit tests (green here or no image)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'COPY --from=rust-builder /tmp/fetched-ldap-sync' "samba ships only the in-image-built sync client into the runtime stage"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'default-toolchain "1\.100\.1"' "samba rust-builder pins the toolchain with the wrapper stages"
+check_grep tools/build-tool-images.sh 'stage_ldap_sync_sources' "samba build stages the locked sync workspace into the image context"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_scope people' "samba supervises the people-scope sync pair (Rust client + reconcile pump)"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervise_ldap_scope groups' "samba supervises the groups-scope sync pair (Rust client + reconcile pump)"
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \) </dev/null || _rc=' "pump guards the reconcile subshell so a failed sync warns instead of killing the pump (set -e)"
+check_grep .github/workflows/app-images.yml "rust/dxp4800-ldap-sync/src/" "samba podman layer cache keys on the sync client sources"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/base-distroless.pin 'static-debian13@sha256:[0-9a-f]{64}' "distroless base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
@@ -4031,12 +4040,22 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
 else
     bad "samba declaration/Containerfile/build wiring is incomplete"
 fi
-if [[ "$(grep -E '^FROM ' "${SAMBA_CF}")" \
-    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
-    ok "samba Containerfile FROM equals the forky base pin"
+# Multi-stage since the syncrepl client compiles in-image: the FINAL
+# (runtime) stage must equal the forky pin, and the rust-builder stage
+# must share the same base (the client links glibc dynamically, so a
+# builder/runtime libc skew would break it at startup).
+SAMBA_FORKY_PIN="$(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)"
+if [[ "$(grep -E '^FROM ' "${SAMBA_CF}" | tail -n 1 | cut -d' ' -f2)" == "${SAMBA_FORKY_PIN}" ]]; then
+    ok "samba Containerfile final FROM equals the forky base pin"
 else
-    bad "samba Containerfile FROM does not equal base-forky.pin"
+    bad "samba Containerfile final FROM does not equal base-forky.pin"
 fi
+if [[ "$(grep -E '^FROM ' "${SAMBA_CF}" | head -n 1 | cut -d' ' -f2)" == "${SAMBA_FORKY_PIN}" ]]; then
+    ok "samba rust-builder shares the forky base (client glibc matches runtime)"
+else
+    bad "samba rust-builder diverges from base-forky.pin (client/runtime libc skew)"
+fi
+unset SAMBA_FORKY_PIN
 check_grep tools/tool-images/dxp4800-discovery.Containerfile 'sha256sum -c' "discovery image wsdd2 deb is hash-verified before install"
 if grep -qE 'avahi|wsdd2' tools/tool-images/dxp4800-samba.Containerfile; then
     bad "samba image still co-locates avahi/wsdd2 (must move to discovery app)"
