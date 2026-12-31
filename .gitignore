@@ -5,6 +5,9 @@ build/
 dist/
 rust/target/
 tools/tool-images/wrappers/target/
+# LDAP sync crate sources staged for the samba image build context
+# (copied on demand by build-tool-images.sh; never committed).
+tools/tool-images/rust-ldap-sync/
 # rust/Cargo.lock IS committed: every dependency is pinned `=X.Y.Z` and
 # the lock makes CI builds resolve byte-identically (cargo --locked is
 # used by the static gate and the release build).

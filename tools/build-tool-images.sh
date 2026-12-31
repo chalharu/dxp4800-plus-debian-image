@@ -708,35 +708,6 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
                     stop)
                         _out="$(timeout -k 5 30 "${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
                         ;;
-                    slapdlogs)
-                        # Read-only slapd log tail (the daemon runs -d 0,
-                        # so this carries startup/config notes only, never
-                        # per-op traces; threads come from slapdstate).
-                        _out="$(timeout -k 5 30 "${BUILDER}" logs --tail 80 "${ldap_name}" 2>&1)" || _rc=$?
-                        ;;
-                    slapdstate)
-                        # Read-only slapd thread/socket introspection, no
-                        # new LDAP traffic and no daemon restart: per-
-                        # thread state/wchan/CPU plus the process socket
-                        # set and the container TCP tables, so a hung
-                        # sync search can be told apart as spinning
-                        # (R + CPU burn), lock-blocked (futex on every
-                        # worker = global wedge), or never-dispatched
-                        # (workers idle-polling, conn open, op nowhere).
-                        # cat/ls/ps/readlink only; never fails the proxy
-                        # loop (rc carries into the response).
-                        _out="$(timeout -k 5 25 "${BUILDER}" exec "${ldap_name}" sh -c '
-                            p=$(pidof slapd 2>/dev/null | tr " " "\n" | head -n 1)
-                            [ -n "$p" ] || p=$(pgrep -x slapd 2>/dev/null | head -n 1)
-                            [ -n "$p" ] || { echo "NO-SLAPD-PID"; exit 1; }
-                            echo "slapd pid=$p"
-                            ps -T -o tid,stat,wchan:36,etimes,time,comm -p "$p" 2>&1
-                            echo "--- socket fds ---"
-                            ls -l /proc/"$p"/fd 2>/dev/null | grep -o "socket:\[[0-9]*\]" | sort | uniq -c || echo "<no fds>"
-                            echo "--- tcp ---"
-                            cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || echo "<no tcp tables>"
-                        ' 2>&1)" || _rc=$?
-                        ;;
                     start)
                         _out="$(timeout -k 5 40 "${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
                         if (( _rc == 0 )); then
@@ -1563,11 +1534,52 @@ if [[ -n "${CELL_MODE:-}" && -n "${DXP4800_CELL_TARBALL_DIR:-}" ]]; then
     done
 fi
 
+# Rust syncrepl subscription client for the samba image: the crate sources
+# are staged from the locked rust/ workspace into the build context
+# (tools/tool-images/rust-ldap-sync/) and compiled in-image by the
+# Containerfile's rust-builder stage with the pinned rustup/toolchain
+# pair — the same provenance pattern as the lego/versitygw wrappers.
+# No host cargo is needed, and a missing stage dir fails loud instead
+# of shipping a samba image without its subscription client.
+stage_ldap_sync_sources() {
+    local dest="${IMG_DIR}/rust-ldap-sync"
+    rm -rf "${dest}"
+    mkdir -p "${dest}"
+    cp "${REPO_ROOT}/rust/Cargo.toml" "${REPO_ROOT}/rust/Cargo.lock" "${dest}/" \
+        || { echo "error: cannot stage the LDAP sync workspace manifests" >&2; return 1; }
+    # The workspace manifest names every member crate, so cargo refuses
+    # a partial checkout: stage every member manifest for workspace
+    # resolution plus the full LDAP sync sources (the only member the
+    # image builds — unrelated crates stay manifest-only so their
+    # changes never bust the builder layer cache).
+    for member in "${REPO_ROOT}"/rust/dx*; do
+        [[ -f "${member}/Cargo.toml" ]] || continue
+        [[ "$(basename "${member}")" == "dxp4800-ldap-sync" ]] && continue
+        mkdir -p "${dest}/$(basename "${member}")/src"
+        cp "${member}/Cargo.toml" "${dest}/$(basename "${member}")/" \
+            || { echo "error: cannot stage LDAP sync manifest ${member}" >&2; return 1; }
+        # Workspace-resolution ballast: cargo rejects a member with no
+        # targets, but these members are never built in-image (the only
+        # build target is -p dxp4800-ldap-sync, which has no path deps).
+        printf '// Workspace-resolution stub: never built in this image.\n' \
+            > "${dest}/$(basename "${member}")/src/lib.rs"
+    done
+    rm -rf "${dest}/dxp4800-ldap-sync"
+    cp -r "${REPO_ROOT}/rust/dxp4800-ldap-sync" "${dest}/" \
+        || { echo "error: cannot stage LDAP sync crate sources" >&2; return 1; }
+    test -f "${dest}/dxp4800-ldap-sync/Cargo.toml" \
+        || { echo "error: LDAP sync crate missing from ${dest}" >&2; return 1; }
+    echo "==> staged LDAP sync sources in ${dest}"
+}
+
 for job in ${JOBS}; do
     img="localhost/dxp4800-${job}:1"
     # docker format: OCI silently drops HEALTHCHECK ("will be ignored"),
     # which would void the genuine iscsi probe — healthcheck_kept below
     # proves the metadata survived.
+    if [[ "${job}" == "samba" ]]; then
+        stage_ldap_sync_sources || exit 1
+    fi
     if [[ -n "${CELL_MODE:-}" && -n "${DXP4800_CELL_TARBALL_DIR:-}" ]] \
         && "${BUILDER}" image exists "${img}" >/dev/null 2>&1; then
         echo "==> using preloaded ${img} (cell tarball dir, no rebuild)"
