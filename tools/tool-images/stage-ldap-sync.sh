@@ -40,7 +40,7 @@ stage_ldap_sync_sources() {
             > "${dest}/$(basename "${member}")/src/lib.rs"
     done
     rm -rf "${dest}/dxp4800-ldap-sync"
-    cp -r "${REPO_ROOT}/rust/dxp4800-ldap-sync" "${dest}/" \
+    cp -r "${REPO_ROOT}/rust/dxp4800-ldap-sync" "${dest}" \
         || { echo "error: cannot stage LDAP sync crate sources" >&2; return 1; }
     test -f "${dest}/dxp4800-ldap-sync/Cargo.toml" \
         || { echo "error: LDAP sync crate missing from ${dest}" >&2; return 1; }

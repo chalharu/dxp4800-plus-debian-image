@@ -22,6 +22,7 @@ use ldap3::{
         ControlParser, MakeCritical, RefreshMode, SyncDone, SyncRequest, SyncState, parse_syncinfo,
     },
 };
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 
 const PROG: &str = "dxp4800-ldap-sync";
 
@@ -132,8 +133,10 @@ fn parse_args() -> Config {
 fn build_tls_config(ca_bundle: &Path) -> Result<Arc<rustls::ClientConfig>, String> {
     let data = std::fs::read(ca_bundle)
         .map_err(|e| format!("cannot read CA bundle {}: {e}", ca_bundle.display()))?;
-    let mut reader = std::io::BufReader::new(&data[..]);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader).collect();
+    // Same iterator rustls-pemfile::certs wrapped (it is a thin wrapper
+    // over this API): CERTIFICATE sections only, parse errors surfaced
+    // per item below.
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(&data).collect();
     if certs.is_empty() {
         return Err(format!(
             "CA bundle {} holds no certificates (TLS would verify nothing)",

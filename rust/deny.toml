@@ -26,6 +26,18 @@ ignore = false
 
 [bans]
 multiple-versions = "deny"
+# Structural duplicates inside the pinned ldap3 =0.12.1 tree: its X.509
+# stack (asn1-rs-derive 0.6.0, syn ^2.0 / synstructure ^0.13, newest line
+# still on those majors) and its URL stack (url ^2.5.7 -> icu 2.x ->
+# yoke-derive, syn ^3 / synstructure ^0.14) require different majors, so
+# no version selection unifies them (verified both downgrade directions
+# with `cargo update -p --precise`: each side rejects the other's major).
+# Both pairs come from crates.io manifests of the same pinned upstream,
+# not from our direct dependencies, so the gate skips exactly these two.
+skip = [
+  { name = "syn", version = "=3.0.10" },
+  { name = "synstructure", version = "=0.14.0" },
+]
 wildcards = "deny"
 # Intra-workspace path dependencies carry no version by design (the
 # workspace + Cargo.lock pin them as one unit, not floating ranges).

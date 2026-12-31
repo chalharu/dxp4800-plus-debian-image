@@ -4616,7 +4616,11 @@ export -f sync_cycle
 # bash only defers TERM for a foreground child, and the supervisor
 # (not the pump) owns the KILL escalation with its drain grace.
 (
+    # Invoked indirectly by the sourced pump below (log per cycle, die
+    # on loud failure); static analysis cannot see the call sites.
+    # shellcheck disable=SC2329
     log() { printf 'LOG: %s\n' "$*" >&2; }
+    # shellcheck disable=SC2329
     die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
     # shellcheck disable=SC1091
     source "${_pump_fix}/funcs.sh"
@@ -4650,6 +4654,8 @@ fi
 # gate; stubs travel via export -f, paths via the environment.
 rm -f "${_PUMP_MARK}"
 export _pump_fix
+# Deferred expansion is the point: the child shell expands these, not us.
+# shellcheck disable=SC2016
 timeout -k 5 25 bash -c '
     log() { printf "LOG: %s\n" "$*" >&2; }
     die() { printf "DIE: %s\n" "$*" >&2; exit 1; }

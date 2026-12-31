@@ -327,7 +327,7 @@ fi
 # The supervisor must spawn the real client per scope with its resume
 # point and its wake-up channel, and refuse unwatched serving without
 # it. (Literal `--` needs `--` before the pattern for grep.)
-for _wire in 'dxp4800-ldap-sync \' '--scope-name' '--scope sub' '--cookie-file' '--notify-fifo' 'ldap_sync_base' 'ldap_sync_filter' 'supervise_ldap_sync' 'DXP4800_LDAP_READ_PASS' 'command -v dxp4800-ldap-sync'; do
+for _wire in "dxp4800-ldap-sync \\" '--scope-name' '--scope sub' '--cookie-file' '--notify-fifo' 'ldap_sync_base' 'ldap_sync_filter' 'supervise_ldap_sync' 'DXP4800_LDAP_READ_PASS' 'command -v dxp4800-ldap-sync'; do
     if grep -qF -- "${_wire}" "${SAMBA}"; then
         ok "LDAP: supervisor wires ${_wire}"
     else
