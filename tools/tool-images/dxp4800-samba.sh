@@ -3210,7 +3210,7 @@ smoke() {
     # changes. The description attribute touches nothing the ledger
     # consumes, so this reconcile must be a state-preserving no-op.
     # Bounded wait for the async event only; a missing marker is loud.
-    _live_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    _live_before="$(grep -c "LDAP sync ok (subscribed change event" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_live_before}" ]] || _live_before=0
     smoke_ldap_admin modify "dn: uid=smokeuser,ou=people,${suffix}
 changetype: modify
@@ -3218,7 +3218,7 @@ replace: description
 description: liveness-probe"
     _live_after=0
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _live_after="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+        _live_after="$(grep -c "LDAP sync ok (subscribed change event" "${tmp}/smbd.log" 2>/dev/null || true)"
         [[ -n "${_live_after}" ]] || _live_after=0
         if (( _live_after > _live_before )); then break; fi
         sleep 1
@@ -3497,7 +3497,7 @@ EOF
     # resubscribe by themselves with the stored cookie (resume, no
     # full re-burst), and the next injected change reconciles with NO
     # manual trigger. Bounded waits for async events only.
-    _ok_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    _ok_before="$(grep -c "LDAP sync ok (subscribed change event" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_before}" ]] || _ok_before=0
     _sub_before="$(grep -c "subscribing with stored cookie" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_sub_before}" ]] || _sub_before=0
@@ -3523,7 +3523,7 @@ EOF
     log "smoke: LDAP outage fails loud in the sync client; smbd stays up and listening"
     # No phantom reconcile while down: nothing can wake the pumps with
     # the directory unreachable, so the marker count must be unchanged.
-    _ok_still="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    _ok_still="$(grep -c "LDAP sync ok (subscribed change event" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_still}" ]] || _ok_still=0
     if (( _ok_still != _ok_before )); then
         tail -30 "${tmp}/smbd.log" >&2
@@ -3595,7 +3595,7 @@ EOF
         die "smoke: supervisor did not respawn the killed client with a cookie resume"
     fi
     log "smoke: killed client respawned loud and resumed with the stored cookie"
-    _ok_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    _ok_before="$(grep -c "LDAP sync ok (subscribed change event" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_before}" ]] || _ok_before=0
     smoke_ldap_admin modify "dn: uid=smokeuser2,ou=people,${suffix}
 changetype: modify
@@ -3603,7 +3603,7 @@ replace: description
 description: post-respawn-probe"
     _ok_after=0
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _ok_after="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+        _ok_after="$(grep -c "LDAP sync ok (subscribed change event" "${tmp}/smbd.log" 2>/dev/null || true)"
         [[ -n "${_ok_after}" ]] || _ok_after=0
         if (( _ok_after > _ok_before )); then break; fi
         sleep 1
