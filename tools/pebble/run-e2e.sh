@@ -110,6 +110,10 @@ source "${SCRIPT_DIR}/images.pin"
 # loud fail) shared with tools/build-tool-images.sh.
 # shellcheck disable=SC1091
 source "${IMG_DIR}/build-retry-classify.sh"
+# Rust syncrepl client staging, shared with tools/build-tool-images.sh:
+# the samba Containerfile compiles the client in-image from this staged dir.
+# shellcheck disable=SC1091
+source "${IMG_DIR}/stage-ldap-sync.sh"
 # NAS-84: bounded retry budget for transient builder flakes (same as
 # the app-images build path). Attempts are logged, never silent.
 BUILD_RETRY_MAX_ATTEMPTS="${DXP4800_BUILD_RETRY_MAX_ATTEMPTS:-2}"
@@ -347,6 +351,7 @@ log "building localhost/dxp4800-{lego,ldap,heimdal,samba}:1"
 e2e_build_image localhost/dxp4800-lego:1 "${IMG_DIR}/dxp4800-lego.Containerfile"
 e2e_build_image localhost/dxp4800-ldap:1 "${IMG_DIR}/dxp4800-ldap.Containerfile"
 e2e_build_image localhost/dxp4800-heimdal:1 "${IMG_DIR}/dxp4800-heimdal.Containerfile"
+stage_ldap_sync_sources || die "LDAP sync source staging failed (samba build needs rust-ldap-sync/)"
 e2e_build_image localhost/dxp4800-samba:1 "${IMG_DIR}/dxp4800-samba.Containerfile"
 # The e2e-tools curl sidecar (sleep + curl; the distroless lego image
 # no longer provides either).
