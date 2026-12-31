@@ -339,20 +339,12 @@ ppolicy_use_lockout
 # Provider-side replication hook: allows a future consumer to syncrepl
 # from this directory; no syncrepl consumer directive is generated.
 # The samba member holds a refreshAndPersist subscription (RFC 4533)
-# against this provider for live change delivery.
-# DIAGNOSTIC CYCLE (samba smoke 2026-12-30): syncprov-sessionlog is
-# OFF. The session log is the only syncprov component the persist
-# phase needs and refreshOnly does not, and every rp hang so far
-# (full-subtree and onelevel, single and dual stream, zero prior rp)
-# is consistent with a wedged session-log path while plain and
-# refreshOnly searches fly. If the burst marker arrives now, the log
-# was the wedge; the departed-user smoke cell in the same run then
-# decides whether delete visibility survives without it (the samba
-# consumer re-reads the full ledger on every wake-up and sweeps by
-# absence, so a modify-then-delete departure still reconciles via the
-# modify's wake-up either way).
+# against this provider for live change delivery. Deletions propagate
+# through the session log: without syncprov-sessionlog, delete
+# operations are invisible to persist-mode subscribers, and departed
+# users would only be noticed on the next full refresh.
 overlay syncprov
-# syncprov-sessionlog 100 (disabled this cycle, see above)
+syncprov-sessionlog 100
 ${constraint_overlay}
 # Least privilege (review 2026-12-17 blocker-1): userPassword is
 # auth-only (plus write-only self for Password Modify and manage for

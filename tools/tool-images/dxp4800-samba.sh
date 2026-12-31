@@ -768,314 +768,179 @@ EOF
 
 # -------------------------------------------------------------- main path --
 
-# Resubscribe trigger FIFOs, one per subscription stream
-# (people|groups). A byte written here wakes a DOWN sync loop (LDAP
-# was unreachable) to retry its subscription. The writer opens
-# read-write and never blocks; the loop reads only while DOWN.
-# Trigger sources are operator/host actions (echo into the FIFO) or a
-# future LDAP-side hook — change delivery itself needs no trigger:
-# the persistent subscription below carries every LDAP change live.
-# The people FIFO keeps the historic ldap-sync.req path; the groups
-# stream gets its own so one trigger byte cannot wake only one of two
-# parked loops (a shared FIFO would deliver a single byte to a single
-# reader and leave the other parked).
-ldap_sync_reqfifo() { # $1 = people|groups (default people)
-    case "${1:-people}" in
-        people) printf '%s/ldap-sync.req' "${STATE_DIR}" ;;
-        groups) printf '%s/ldap-sync-groups.req' "${STATE_DIR}" ;;
-        *) die "unknown LDAP subscription stream '${1:-}' (want people|groups)" ;;
-    esac
-}
-
-request_ldap_sync() {
-    local _stream fifo _w
-    for _stream in people groups; do
-        fifo="$(ldap_sync_reqfifo "${_stream}")"
-        if [[ ! -p "${fifo}" ]]; then
-            log "WARN: LDAP resubscribe channel is missing (${fifo} is not a FIFO)"
-            continue
-        fi
-        if exec {_w}<>"${fifo}" 2>/dev/null; then
-            printf '\n' >&"${_w}" \
-                || log "WARN: cannot signal the LDAP resubscribe channel"
-            exec {_w}>&- 2>/dev/null || true
-        else
-            log "WARN: cannot open the LDAP resubscribe channel"
-        fi
-    done
-}
-
-# Drain stale bytes queued on a FIFO path (best effort, nonblocking):
-# a trigger that arrived while the loop was subscribed must not fire
-# a phantom resubscribe later. Never blocks, never sleeps.
-drain_reqfifo() { # $1 = fifo path
-    local _f="$1" _d _b
-    exec {_d}<>"${_f}" 2>/dev/null || return 0
-    while IFS= read -t 0 -r _b <&"${_d}" 2>/dev/null; do
-        IFS= read -r _b <&"${_d}" 2>/dev/null || break
-    done
-    exec {_d}>&- 2>/dev/null || true
-}
-
-# One-shot directory reachability probe (bounded, like every startup
-# probe): decides whether a dropped subscription is worth resubscribing
-# immediately or the loop must park DOWN. Never a loop, never a timer.
-ldap_probe_once() {
-    ldap_search -b "${PEOPLE}" -s base dn >/dev/null 2>&1
-}
-
-# One subscription stream watches one ledger scope (people|groups):
-# the ledger reads exactly two onelevel scopes (fetch_ldap_ledger:
-# ou=people plus ou=groups), so one persistent stream per scope
-# covers the consumer exactly — nothing subscribed that the consumer
-# ignores, nothing consumed that is unwatched. Onelevel (never
-# subtree) keeps each present phase small: the samba smoke of
-# 2026-12-30 proved a full-subtree refreshAndPersist present hangs
-# emitting zero bytes (while a sizelimited probe on the same
-# base/scope/filter delivers entry #1 and a plain full walk
-# completes), so the subscription no longer uses the poisoned scope.
-# Two independent loops also isolate faults: a wedged people stream
-# resubscribes on its own while group changes keep flowing.
-ldap_stream_base() { # $1 = people|groups; prints the search base
+# LDAP change subscription (RFC 4533 refreshAndPersist) is a Rust
+# client now (dxp4800-ldap-sync): one process per ledger scope
+# (people|groups) holds the persistent search, tracks present
+# completion and resume cookies in a state machine, and pokes a notify
+# FIFO on every live change. The shell below only pumps (block, drain,
+# reconcile) and supervises (respawn loud on death). No shell LDAP
+# subscription, no trigger FIFOs, no probes.
+#
+# Scope coverage contract: the ledger reads posixAccount entries from
+# ou=people and posixGroup entries from ou=groups (fetch_ldap_ledger),
+# so each scope subscribes exactly its consumed class — a change the
+# consumer reads always wakes its pump, and no pump watches entries
+# the consumer ignores. Single-class filters only: the samba smoke of
+# 2026-12-30 proved a full refreshAndPersist present on the
+# (|(objectClass=posixAccount)(objectClass=posixGroup)) OR shape hangs
+# emitting zero bytes on both scopes while narrower filters deliver,
+# so the OR shape is never subscribed.
+ldap_sync_scope_base() { # $1 = people|groups; prints the search base
     case "${1:?}" in
         people) printf '%s' "${PEOPLE}" ;;
         groups) printf '%s' "${GROUPS_OU}" ;;
-        *) die "unknown LDAP subscription stream '${1}' (want people|groups)" ;;
+        *) die "unknown LDAP sync scope '${1}' (want people|groups)" ;;
     esac
 }
 
-ldap_stream_errfile() { # $1 = people|groups; prints the stream stderr path
-    printf '%s/ldap-subscribe-%s.err' "${STATE_DIR}" "${1:?}"
+ldap_sync_scope_filter() { # $1 = people|groups; prints the subscription filter
+    case "${1:?}" in
+        people) printf '(objectClass=posixAccount)' ;;
+        groups) printf '(objectClass=posixGroup)' ;;
+        *) die "unknown LDAP sync scope '${1}' (want people|groups)" ;;
+    esac
 }
 
-# Persistent change subscription (RFC 4533 refreshAndPersist): the
-# directory pushes every change in the stream's scope down this
-# connection, so the loop below reconciles on delivery instead of on
-# a timer. The initial refresh burst triggers exactly one full
-# reconcile (it IS the current state); reconnects likewise start from
-# a full refresh. No sizelimit, no nettimeout, no client-side idle
-# kill: an idle subscription is healthy silence, and any disconnect
-# surfaces as EOF. Deliberately requests no attributes (1.1): the
-# stream is only the wake-up; every reconcile re-reads the
-# authoritative ledger itself.
-ldap_sync_serve() { # $1 = resubscribe trigger FIFO path, $2 = people|groups; the serving loop, extracted for testing
-    # The serving half of the LDAP sync loop. Blocks on the
-    # subscription stream; on disconnect probes once and either
-    # resubscribes immediately (refresh burst reconciles once) or
-    # parks DOWN until an explicit resubscribe trigger arrives. No
-    # timer, no poll — a quiet directory is healthy silence, and an
-    # unreachable one keeps serving last-good state loudly.
-    local _reqfifo="${1:?}" _stream="${2:?}" _stream_rc=0 _req="" _req_hold=""
-    # Hold the trigger FIFO open read-write for the loop's lifetime: a
-    # trigger byte written while nobody reads would be lost with the
-    # writer's close, and a bare open-for-read could then block
-    # forever on a trigger that already came and went. The held end
-    # queues every byte; each DOWN episode below opens (immediate —
-    # a writer is always present) and reads one.
-    exec {_req_hold}<>"${_reqfifo}" \
-        || die "cannot hold LDAP resubscribe channel ${_reqfifo} open (refusing unwatched serving)"
-    while true; do
-        # The `||` capture keeps the nonzero stream end from tripping
-        # errexit.
-        _stream_rc=0
-        run_subscribed_stream "${_stream}" || _stream_rc=$?
-        # Every stream end is an event worth one line: a healthy
-        # subscription ends only on disconnect (resubscribe or DOWN
-        # follows), and a silent loop exit here would otherwise be
-        # indistinguishable from healthy silence.
-        log "LDAP ${_stream} subscription stream ended (rc=${_stream_rc})"
-        if (( _stream_rc == 2 )); then
-            log "LDAP sync loop stopping (fenced)"
-            break
-        fi
-        if ldap_probe_once; then
-            log "LDAP subscription dropped while the directory is reachable; resubscribing"
-            continue
-        fi
-        log "ERROR: LDAP unreachable; serving last-good state until a resubscribe trigger arrives (${_reqfifo})"
-        drain_reqfifo "${_reqfifo}"
-        if [[ ! -p "${_reqfifo}" ]]; then
-            die "LDAP resubscribe channel lost (refusing unwatched serving)"
-        fi
-        if IFS= read -r _req <"${_reqfifo}"; then
-            log "resubscribe triggered; retrying the LDAP subscription"
+# Change notification channels, one per ledger scope. The Rust client
+# writes one byte here per live change; the pump below collapses each
+# burst into exactly one full reconcile. Bytes queue in the pipe while
+# the pump drains, so no change is lost between reconciles. The writer
+# opens read-write and never blocks; the pump holds its end open for
+# life. Scope-suffixed names: these are wake-ups, never resubscribe
+# triggers (reconnect is the client's own job now).
+ldap_notify_fifo() { # $1 = people|groups
+    case "${1:?}" in
+        people) printf '%s/ldap-notify-people.fifo' "${STATE_DIR}" ;;
+        groups) printf '%s/ldap-notify-groups.fifo' "${STATE_DIR}" ;;
+        *) die "unknown LDAP sync scope '${1}' (want people|groups)" ;;
+    esac
+}
+
+ldap_sync_cookie_file() { # $1 = people|groups
+    printf '%s/ldap-cookie-%s.bin' "${STATE_DIR}" "${1:?}"
+}
+
+# Drain stale bytes queued on a FIFO path (best-effort, nonblocking):
+# a wake that arrived while no pump was reading must not fire a
+# phantom reconcile later. Never blocks, never sleeps.
+drain_notify_fifo() { # $1 = fifo path
+    local _f="$1" _d _b
+    # NB: no 2>/dev/null on the exec lines: `exec` with no command
+    # applies redirections PERMANENTLY to this shell, so silencing
+    # stderr here would swallow every later loud log (and xtrace) of
+    # the pump/supervisor. Failure still returns quietly via ||.
+    exec {_d}<>"${_f}" || return 0
+    while IFS= read -t 0 -r _b <&"${_d}" 2>/dev/null; do
+        IFS= read -r _b <&"${_d}" 2>/dev/null || break
+    done
+    exec {_d}>&- || true
+}
+
+# Reconcile pump for one LDAP scope: block on the notify FIFO, collapse
+# each change burst into exactly one full reconcile, warn loud and keep
+# serving on failure (the next change event retries). Pure event wait:
+# no timer, no poll — a quiet directory is healthy silence. Exits
+# non-zero only if the fifo vanishes (the supervisor restarts it);
+# normal operation never returns.
+ldap_sync_pump() { # $1 = people|groups
+    local _scope="${1:?}" _fifo _b _rc
+    _fifo="$(ldap_notify_fifo "${_scope}")"
+    [[ -p "${_fifo}" ]] || die "LDAP notify fifo ${_fifo} missing (supervisor creates it before the pump)"
+    log "LDAP ${_scope} reconcile pump started"
+    while IFS= read -r _b <>"${_fifo}"; do
+        # Overflow collapses to a single pass: whatever else is already
+        # queued belongs to the same burst, so drain it first.
+        drain_notify_fifo "${_fifo}"
+        # Each reconcile runs in its own subshell with errexit active:
+        # a die/exit or unguarded failure kills only that attempt. The
+        # failure is loud and the next change event retries; serving
+        # never stops. Stdin comes from /dev/null, never the fifo: a
+        # password-prompting tool must never drink wake-up bytes.
+        # NB: the || guard is load-bearing. The subshell's nonzero
+        # exit must NEVER reach the caller's `set -e` (this file
+        # sources `set -euo pipefail`): a bare subshell line would
+        # kill the pump on the first failed reconcile instead of
+        # warning and retrying on the next change event.
+        _rc=0
+        ( set -e; sync_cycle ) </dev/null || _rc=$?
+        if (( _rc == 0 )); then
+            log "LDAP sync ok (subscribed change event, scope ${_scope})"
         else
-            die "LDAP resubscribe channel lost (refusing unwatched serving)"
+            log "ERROR: LDAP sync failed on change event (scope ${_scope}; keeping previous state, will retry on next change event)"
         fi
+    done
+    log "ERROR: LDAP ${_scope} notify fifo lost (pump exiting; supervisor restarts it)"
+    return 1
+}
+
+# Per-scope sync supervisor (process-group leader): keeps exactly one
+# Rust syncrepl client alive per scope, restarting it loud on death.
+# The reconcile pump runs as a sibling child so one `wait -n` watches
+# both: whichever child dies first restarts the pair (a pump death
+# without a client restart would leave wake-ups queued with no reader
+# draining them). All stops are process-group based (the fence kills
+# the supervisor's group), so orphans cannot survive. No timers:
+# `wait -n` blocks until a child exits, and that exit is the event —
+# a healthy subscription never wakes this loop at all.
+supervise_ldap_scope() { # $1 = people|groups
+    local _scope="${1:?}" _fifo _pump _client _dead _rc=0 _survivor=""
+    _fifo="$(ldap_notify_fifo "${_scope}")"
+    if [[ -e "${_fifo}" && ! -p "${_fifo}" ]]; then
+        die "LDAP notify channel ${_fifo} exists and is not a FIFO (state dir corrupt?)"
+    fi
+    [[ -p "${_fifo}" ]] || mkfifo -m 600 "${_fifo}" \
+        || die "cannot create LDAP notify FIFO ${_fifo}"
+    drain_notify_fifo "${_fifo}"
+    command -v dxp4800-ldap-sync >/dev/null 2>&1 \
+        || die "dxp4800-ldap-sync is missing (not installed in the image; refusing unwatched serving)"
+    while true; do
+        ldap_sync_pump "${_scope}" &
+        _pump=$!
+        DXP4800_LDAP_READ_PASS="${LDAP_READ_PASS}" dxp4800-ldap-sync \
+            --scope-name "${_scope}" \
+            --uri "${LDAP_URI}" \
+            --bind-dn "${READER_DN}" \
+            --base "$(ldap_sync_scope_base "${_scope}")" \
+            --filter "$(ldap_sync_scope_filter "${_scope}")" \
+            --ca-bundle "${LDAP_TRUST_BUNDLE}" \
+            --cookie-file "$(ldap_sync_cookie_file "${_scope}")" \
+            --notify-fifo "${_fifo}" &
+        _client=$!
+        log "LDAP ${_scope} sync supervisor started (pump ${_pump}, client ${_client})"
+        _rc=0
+        wait -n "${_pump}" "${_client}" || _rc=$?
+        # One child died (the event). Stop the survivor explicitly by
+        # pid — never the group, which is our own — then respawn the
+        # pair loud. The cookie file carries the resume point, so the
+        # new client resubscribes where the dead one left off.
+        _survivor=""
+        if kill -0 "${_pump}" 2>/dev/null; then
+            _dead="${_client}"
+            _survivor="${_pump}"
+            log "ERROR: LDAP ${_scope} sync client died (rc=${_rc}); restarting the pair"
+        elif kill -0 "${_client}" 2>/dev/null; then
+            _dead="${_pump}"
+            _survivor="${_client}"
+            log "ERROR: LDAP ${_scope} reconcile pump died (rc=${_rc}); restarting the pair"
+        else
+            _dead="both"
+            log "ERROR: LDAP ${_scope} sync client and pump both died (rc=${_rc}); restarting the pair"
+        fi
+        if [[ -n "${_survivor}" ]]; then
+            kill -TERM "${_survivor}" 2>/dev/null || true
+            sleep 0.5
+            kill -KILL "${_survivor}" 2>/dev/null || true
+            wait "${_survivor}" 2>/dev/null || true
+        fi
+        # Crash-loop backoff (NOT a poll: runs only after a child death
+        # event, then re-blocks on wait -n; a healthy pair never wakes
+        # here). Keeps an instantly-dying client from hot-spinning the
+        # supervisor; the respawn itself is the loud record.
+        log "LDAP ${_scope} respawning the pair in 1s (crash-loop backoff)"
+        sleep 1
     done
 }
 
-run_subscribed_stream() {
-    # $1 = people|groups (which ledger scope this stream watches).
-    # The pipeline's right side runs in a subshell, so it communicates
-    # via exit code only (exit, never return): 0 = stream ended
-    # (disconnect; the caller probes and resubscribes or parks DOWN),
-    # 2 = fenced stop requested.
-    local _stream="${1:?}" _base line _drain _sync_rc=0 _fenced=0
-    _base="$(ldap_stream_base "${_stream}")"
-    # stdbuf is load-bearing, not cosmetic: ldapsearch block-buffers a
-    # pipe, and a healthy refreshAndPersist connection never closes to
-    # flush it — the initial refresh burst would sit in libc's buffer
-    # forever, no line would ever reach the loop below, and no change
-    # would ever reconcile. Unbuffered delivery only; never a timer.
-    command -v stdbuf >/dev/null 2>&1 \
-        || die "stdbuf is missing (LDAP subscription needs unbuffered delivery; refusing unwatched serving)"
-    # One line per attempt: reaching the pipeline at all distinguishes
-    # "loop never runs" from "stream connects but never delivers".
-    log "LDAP ${_stream} subscription stream starting (refreshAndPersist)"
-    LDAPCONF="${LDAP_CONF}" stdbuf -o0 -e0 ldapsearch -x -D "${READER_DN}" \
-        -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no \
-        -E sync=rp -b "${_base}" -s one \
-        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 \
-        2>"$(ldap_stream_errfile "${_stream}")" | {
-        set +e
-        while IFS= read -r line; do
-            # One full reconcile per change burst: whatever else is
-            # already queued belongs to the same burst (overflow
-            # collapses to a single pass), so drain it first.
-            while IFS= read -t 0 -r _drain 2>/dev/null; do
-                IFS= read -r _drain 2>/dev/null || break
-            done
-            if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
-                log "ERROR: CTDB fence flag present; stopping LDAP sync"
-                _fenced=1
-                break
-            fi
-            # Each reconcile runs in its own subshell with errexit
-            # active (the outer `set +e` allows capturing the status
-            # instead of exiting the stream): a die/exit or unguarded
-            # failure kills only that attempt. The failure is loud and
-            # the next change event retries; serving never stops.
-            ( set -e; sync_cycle )
-            _sync_rc=$?
-            if (( _sync_rc == 0 )); then
-                log "LDAP sync ok (subscribed change event)"
-            else
-                log "ERROR: LDAP sync failed on change event (keeping previous state; will retry on next change event)"
-            fi
-        done
-        (( _fenced == 1 )) && exit 2
-        exit 0
-    }
-}
-
-# Startup preflight: prove the exact sync present phase the serving
-# stream needs delivers on each ledger scope (RFC 4533 refreshOnly) —
-# one bounded attempt per scope, never a retry loop. A refreshOnly
-# request runs the full present phase (same walk, same filter as the
-# stream) and closes cleanly with refreshDone: unlike a killed
-# refreshAndPersist probe it leaves no lingering persist search on
-# the server. DELIVERY IS REQUIRED, not just an open connection: a
-# server that accepts the control but never emits the present (or a
-# buffered client that never delivers it) would park the serving
-# stream in silent healthy-looking death. Startup already guaranteed
-# non-empty ou=people, so the people present always has entry bytes
-# to show; ou=groups may legitimately be empty (mirror
-# fetch_ldap_ledger: a clean done with zero bytes passes there, a
-# held or failed search fails loud). Loud and fail-closed — without
-# delivery there is no event path, and polling is not an acceptable
-# substitute.
-ldap_sync_preflight() { # $1 = people|groups
-    local _stream="${1:?}" _base _probe_out="" _probe_rc=0 _t0=$SECONDS
-    _base="$(ldap_stream_base "${_stream}")"
-    command -v ldapsearch >/dev/null 2>&1 \
-        || die "ldapsearch is missing (no subscription path without it; refusing unwatched serving)"
-    # No client timelimit (-l): a slow-but-working present must not be
-    # mistaken for a wedged one; the outer timeout bounds it instead.
-    # Captured output needs no stdbuf (process exit flushes everything).
-    if _probe_out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 30 ldapsearch -x \
-        -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
-        -LLL -o ldif-wrap=no -E sync=ro -b "${_base}" -s one \
-        '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 2>&1)"; then
-        _probe_rc=0
-    else
-        _probe_rc=$?
-    fi
-    # Entries on the wire prove the control was accepted AND the
-    # present phase delivers: a clean done (rc 0) or a server-side
-    # sizelimit-truncated done (rc 4) with entries. A refreshOnly
-    # search must END (it has no persist phase), so a timeout kill
-    # (rc 124) or any other nonzero rc means the present never
-    # completed — loud, even with partial entries.
-    if (( _probe_rc == 0 )) || { (( _probe_rc == 4 )) && grep -q '^dn: ' <<<"${_probe_out}"; }; then
-        if [[ "${_stream}" == "groups" ]] || grep -q '^dn: ' <<<"${_probe_out}"; then
-            log "directory ${_stream} sync present ok (refreshOnly delivered in $((SECONDS - _t0))s)"
-            return 0
-        fi
-    fi
-    if grep -qiE 'critical extension|unavailable|unsupported.*control|unknown.*control' <<<"${_probe_out}"; then
-        die "directory rejects the sync request control (RFC 4533 refresh unavailable; refusing unwatched serving)"
-    fi
-    die "sync present probe for ${_stream} delivered nothing usable (rc=${_probe_rc} in $((SECONDS - _t0))s; a present phase that never completes would park serving silent; refusing unwatched serving): ${_probe_out:0:500}"
-}
-
-# Walk probe: run the exact subscription filter as a PLAIN onelevel
-# search per ledger scope (bounded by ldap_search: 20s outer, 5s net,
-# 10s server limit) and require a clean walk. A walk that hangs or
-# fails means the subscription never had a chance, and startup
-# refuses loud here with the layer named (walk vs sync present)
-# instead of parking the serving stream silent. Fail-closed on both
-# the exit code and the bytes: a walk that delivers entries then fails
-# did not complete cleanly. ou=groups mirrors fetch_ldap_ledger (a
-# clean empty result passes; a non-empty result without entries is a
-# broken search and fails).
-ldap_walk_probe() { # $1 = people|groups
-    local _stream="${1:?}" _base _walk_out="" _walk_rc=0
-    _base="$(ldap_stream_base "${_stream}")"
-    if _walk_out="$(ldap_search -b "${_base}" -s one '(|(objectClass=posixAccount)(objectClass=posixGroup))' 1.1 2>&1)"; then
-        _walk_rc=0
-    else
-        _walk_rc=$?
-    fi
-    (( _walk_rc == 0 )) \
-        || die "directory ${_stream} walk failed (rc=${_walk_rc}; the subscription refresh needs the walk; refusing unwatched serving): ${_walk_out:0:300}"
-    if [[ "${_stream}" == "groups" ]] && [[ -z "${_walk_out}" ]]; then
-        log "directory ${_stream} walk ok (clean empty scope)"
-        return 0
-    fi
-    grep -q '^dn: ' <<<"${_walk_out}" \
-        || die "directory ${_stream} walk returned no entries (empty directory; refusing to serve empty shares)"
-    log "directory ${_stream} walk ok (candidate walk completes; sync present probed next)"
-}
-
-# DIAGNOSTIC CYCLE (samba smoke 2026-12-30): candidate-filter probes
-# for the silent rp present. Narrowed rp filters (singletons,
-# exclusion) deliver instantly while the full
-# (|(objectClass=posixAccount)(objectClass=posixGroup)) filter hangs
-# silent on BOTH scopes — and both scopes hang on that same OR shape.
-# Prime suspect is the OR shape itself (index-union/completion path
-# the full present takes but -z 1 abandons and narrowed filters
-# dodge). Probe single-class filters per scope (each scope's natural
-# class = exact coverage by construction: the ledger reads posix
-# people from ou=people and posix groups from ou=groups, nothing
-# else) plus full-filter controls on both scopes. Log-only, never
-# fails: the PATTERN is the data. Delivery judged by BYTES ONLY (one
-# line through head -1); exit codes are meaningless (persist never
-# closes: delivery ends by SIGPIPE-abandon, hang by timeout-kill).
-# If single-class delivers on both scopes, it ships as the
-# subscription filter with fail-closed per-boot delivery gates.
-ldap_bisect_present() {
-    local _pbase _gbase _out
-    _pbase="$(ldap_stream_base people)"
-    _gbase="$(ldap_stream_base groups)"
-    _probe() { # $1 = label, $2 = base, $3 = filter
-        local _label="$1" _b="$2" _f="$3"
-        _out="$(LDAPCONF="${LDAP_CONF}" timeout --foreground -k 2 8 ldapsearch -x \
-            -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" \
-            -LLL -o ldif-wrap=no -E sync=rp -b "${_b}" -s one \
-            "${_f}" 1.1 2>/dev/null | head -1 || true)"
-        if [[ -n "${_out}" ]]; then
-            log "bisect rp ${_label}: DELIVERED"
-        else
-            log "bisect rp ${_label}: silent"
-        fi
-    }
-    _probe "people single-class" "${_pbase}" "(objectClass=posixAccount)"
-    _probe "groups single-class" "${_gbase}" "(objectClass=posixGroup)"
-    _probe "people full-filter control" "${_pbase}" "(|(objectClass=posixAccount)(objectClass=posixGroup))"
-    _probe "groups full-filter control" "${_gbase}" "(|(objectClass=posixAccount)(objectClass=posixGroup))"
-    return 0
-}
 
 sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)
     fetch_ldap_ledger || return 1
@@ -1509,20 +1374,21 @@ fence_local_samba_writes() {
     # the stop would leave smbd and the sync loop writing with no flag
     # for the restart gate to observe. The pid-file read below works
     # with or without the dir existing, so stopping first loses nothing.
-    # Two sync loops (people + groups streams) each record their own
-    # pidfile; both must stop, or the surviving loop keeps writing
+    # Two sync supervisors (people + groups scopes) each record their
+    # own pidfile; both must stop, or the surviving pair keeps writing
     # passdb after lock loss.
     local _sync_pid_file _p
-    for _sync_pid_file in "${CTDB_GEN_DIR}/sync-loop.pid" "${CTDB_GEN_DIR}/sync-loop-groups.pid"; do
+    for _sync_pid_file in "${CTDB_GEN_DIR}/ldap-sync-people.pid" "${CTDB_GEN_DIR}/ldap-sync-groups.pid"; do
         [[ -s "${_sync_pid_file}" ]] || continue
         _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
         if [[ "${_p}" =~ ^[0-9]+$ ]]; then
-            # The sync loop runs in its own process group (scoped job
-            # control at launch): stop the whole group so an in-flight
-            # sync_cycle child is stopped together with the loop parent.
-            # Killing the recorded parent PID alone would orphan the
-            # child and let it keep writing passdb after lock loss.
-            # Fall back to the parent PID when the group is already gone.
+            # The sync supervisor runs in its own process group (scoped
+            # job control at launch): stop the whole group so the Rust
+            # client, the pump, and an in-flight sync_cycle child all
+            # stop together. Killing the recorded parent PID alone would
+            # orphan the children and let them keep writing passdb
+            # after lock loss. Fall back to the parent PID when the
+            # group is already gone.
             kill -TERM -- -"${_p}" 2>/dev/null \
                 || kill -TERM "${_p}" 2>/dev/null || true
             sleep 0.5
@@ -1539,11 +1405,16 @@ fence_local_samba_writes() {
     pkill -TERM -x pdbedit 2>/dev/null || true
     pkill -TERM -x ldapsearch 2>/dev/null || true
     pkill -TERM -x smbd 2>/dev/null || true
+    # The Rust client binary name exceeds the 15-char comm limit, so -x
+    # can never match it: match its full command line instead (still
+    # confined to this container's PID namespace).
+    pkill -TERM -f 'dxp4800-ldap-sync --scope-name ' 2>/dev/null || true
     sleep 1
     pkill -KILL -x smbpasswd 2>/dev/null || true
     pkill -KILL -x pdbedit 2>/dev/null || true
     pkill -KILL -x ldapsearch 2>/dev/null || true
     pkill -KILL -x smbd 2>/dev/null || true
+    pkill -KILL -f 'dxp4800-ldap-sync --scope-name ' 2>/dev/null || true
     # Thirteenth-review finding 4, readback: never report fenced success
     # while a writer may still run. The recorded sync loop (pid AND its
     # process group) and every writer name must be gone; reap lag gets a
@@ -1557,15 +1428,15 @@ fence_local_samba_writes() {
     _fence_left=""
     while :; do
         _fence_left=""
-        for _sync_pid_file in "${CTDB_GEN_DIR}/sync-loop.pid" "${CTDB_GEN_DIR}/sync-loop-groups.pid"; do
+        for _sync_pid_file in "${CTDB_GEN_DIR}/ldap-sync-people.pid" "${CTDB_GEN_DIR}/ldap-sync-groups.pid"; do
             [[ -s "${_sync_pid_file}" ]] || continue
             _fp="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
             [[ "${_fp}" =~ ^[0-9]+$ ]] || continue
             if _fence_proc_live "${_fp}"; then
-                _fence_left="${_fence_left} sync-loop pid ${_fp}"
+                _fence_left="${_fence_left} sync supervisor pid ${_fp}"
             fi
             if _fence_group_live "${_fp}"; then
-                _fence_left="${_fence_left} sync-loop group ${_fp}"
+                _fence_left="${_fence_left} sync supervisor group ${_fp}"
             fi
         done
         for _w in smbd smbpasswd pdbedit ldapsearch; do
@@ -1573,6 +1444,9 @@ fence_local_samba_writes() {
                 _fence_left="${_fence_left} ${_w}"
             fi
         done
+        if [[ -n "$(pgrep -f 'dxp4800-ldap-sync --scope-name ' 2>/dev/null || true)" ]]; then
+            _fence_left="${_fence_left} dxp4800-ldap-sync"
+        fi
         if [[ -z "${_fence_left}" ]]; then
             break
         fi
@@ -2008,57 +1882,40 @@ run_member() {
     # sync blind against a dead cluster at boot).
     require_ctdb_lock_for_first_sync
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
-    # The subscription needs the walk AND the sync present on each
-    # ledger scope; without any of them there is no event path (loud
-    # fail, never a polling fallback). Walk first: a stalled walk
-    # parks the stream silent, so prove it completes before probing
-    # the sync layer. Each scope is gated separately so the failure
-    # names the scope and the layer (walk vs present).
-    ldap_walk_probe people
-    ldap_walk_probe groups
-    ldap_sync_preflight people
-    ldap_sync_preflight groups
-    # Diagnostic filter bisection (log-only, never fails): maps which
-    # candidate subsets deliver under full refreshAndPersist.
-    ldap_bisect_present
-    log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, LDAP sync via persistent subscription)"
-    # Persistent-subscription LDAP sync in the background: one serving
-    # loop per ledger scope (people, groups). The directory pushes
-    # every change in scope down that scope's refreshAndPersist
-    # connection, and each change burst runs exactly one full reconcile
-    # with NO restart and NO secrets change. A failed reconcile warns
-    # loud and keeps serving; the next change event retries. smbd stays
-    # the foreground process (exec) so the supervisor PID is smbd
-    # itself (the smoke proves the bad conf via the live cmdline).
-    # Each loop runs in its own process group (scoped job control) so
-    # the fence can stop an in-flight sync_cycle child together with
-    # the loop parent; killing the parent PID alone would orphan the
-    # child. Two pidfiles (one per stream) so the fence and the smoke
-    # reap stop BOTH loops — an orphaned second loop would otherwise
-    # keep rewriting Unix state after its smbd is killed.
-    local _stream _fifo
-    for _stream in people groups; do
-        _fifo="$(ldap_sync_reqfifo "${_stream}")"
-        if [[ -e "${_fifo}" && ! -p "${_fifo}" ]]; then
-            die "LDAP resubscribe channel ${_fifo} exists and is not a FIFO (refusing unwatched serving)"
-        fi
-        if [[ ! -p "${_fifo}" ]]; then
-            mkfifo -m 600 "${_fifo}" \
-                || die "cannot create LDAP resubscribe FIFO ${_fifo} (no event path without it)"
-        fi
-        drain_reqfifo "${_fifo}"
-    done
+    # Subscription health never gates startup: the sync above already
+    # established the serving state, and the subscription below only
+    # delivers later changes. If the Rust client cannot subscribe it
+    # logs loud and reconnects on its own; smbd starts regardless.
+    log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, LDAP sync via Rust syncrepl client)"
+    # LDAP change subscription in the background: one supervisor per
+    # ledger scope (people, groups). Each supervisor keeps one Rust
+    # syncrepl client plus its reconcile pump alive; every change burst
+    # runs exactly one full reconcile with NO restart and NO secrets
+    # change. A failed reconcile warns loud and keeps serving; the next
+    # change event retries. smbd stays the foreground process (exec) so
+    # the supervisor PID is smbd itself (the smoke proves the bad conf
+    # via the live cmdline).
+    # Each supervisor runs in its own process group (scoped job
+    # control) so the fence can stop an in-flight sync_cycle child
+    # together with the supervisor; killing the supervisor PID alone
+    # would orphan the client and the pump. Two pidfiles (one per
+    # scope) so the fence and the smoke reap stop BOTH supervisors —
+    # an orphaned second pair would otherwise keep rewriting Unix
+    # state after its smbd is killed.
+    # NOTE: LDAP_READ_PASS stays a plain shell variable (never
+    # exported): only the Rust client's own environment carries it, via
+    # the per-spawn DXP4800_LDAP_READ_PASS= prefix below.
     set -m
-    ldap_sync_serve "$(ldap_sync_reqfifo people)" people &
-    local _sync_loop_pgid=$!
-    ldap_sync_serve "$(ldap_sync_reqfifo groups)" groups &
-    local _sync_loop_groups_pgid=$!
+    supervise_ldap_scope people &
+    local _sync_pgid=$!
+    supervise_ldap_scope groups &
+    local _sync_groups_pgid=$!
     set +m
-    # Track both sync loop process groups so the smoke can reap them
-    # with the bad cell (an orphaned bad loop would otherwise keep
+    # Track both supervisor process groups so the smoke can reap them
+    # with the bad cell (an orphaned bad pair would otherwise keep
     # rewriting Unix state after its smbd is killed).
-    echo "${_sync_loop_pgid}" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
-    echo "${_sync_loop_groups_pgid}" >"${CTDB_GEN_DIR}/sync-loop-groups.pid" 2>/dev/null || true
+    echo "${_sync_pgid}" >"${CTDB_GEN_DIR}/ldap-sync-people.pid" 2>/dev/null || true
+    echo "${_sync_groups_pgid}" >"${CTDB_GEN_DIR}/ldap-sync-groups.pid" 2>/dev/null || true
     # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
     # terminate smbd and exit non-zero loudly (container stops; both
     # generations observe the shared cluster and fence).
@@ -2099,119 +1956,6 @@ smoke_cleanup() {
     rm -f /run/samba/smbd.pid /var/lib/samba/lock/smbd.pid 2>/dev/null || true
 }
 
-# Failure diagnostics for the subscription proof (never dies, never
-# hangs): are the sync loops alive, are their ldapsearches connected,
-# and what did ldapsearch itself report on stderr? All best-effort —
-# the caller already decided to die loud; this only locates
-# loop-vs-server. The dump NEVER opens a sync-control search itself:
-# every persist connection opened post-mortem leaks server-side when
-# killed, and a barrage of them wedges the very server under
-# diagnosis (proven samba smoke 2026-12-30: repeated killed sync
-# probes degraded the directory from slow to refusing). One plain
-# read-only probe is the only new LDAP traffic.
-smoke_dump_sync_state() {
-    # /proc scan: no ps/pgrep dependency (slim images may lack procps).
-    # State+wchan locate the stall: connect-wait (e.g. inet_csk_) vs an
-    # idle persist read (pipe_wait) vs a missing process.
-    local _pidfile _looppid _p _cmd _found=0 _st _wch _ppid _tcp_tables _udp_tables _r1 _r2 _pf
-    _pidfile="$(find "${STATE_DIR}/ctdb/nodes" -maxdepth 2 -name 'sync-loop*.pid' 2>/dev/null || true)"
-    printf '%s\n' '--- smoke sync-state dump ---'
-    if [[ -n "${_pidfile}" ]]; then
-        while IFS= read -r _pf; do
-            [[ -n "${_pf}" ]] || continue
-            _looppid="$(cat "${_pf}" 2>/dev/null || true)"
-            printf 'sync-loop pidfile %s: pid=%s alive=%s\n' "${_pf}" "${_looppid:-<empty>}" "$([ -n "${_looppid}" ] && kill -0 "${_looppid}" 2>/dev/null && echo yes || echo no)"
-        done <<<"${_pidfile}"
-    else
-        printf '<no sync-loop pidfile>\n'
-    fi
-    printf '%s\n' '--- ldap processes (cmdline/state/wchan) ---'
-    for _p in /proc/[0-9]*/cmdline; do
-        _cmd="$(tr '\0' ' ' <"${_p}" 2>/dev/null || true)"
-        case "${_cmd}" in *ldapsearch*|*ldap_sync_serve*)
-            _p="${_p%/cmdline}"
-            _st="$(awk '/^State:/{print $2}' "${_p}/status" 2>/dev/null || true)"
-            _wch="$(cat "${_p}/wchan" 2>/dev/null || true)"
-            _ppid="$(awk '/^PPid:/{print $2}' "${_p}/status" 2>/dev/null || true)"
-            printf 'pid %s ppid=%s state=%s wchan=%s :: %s\n' "${_p#/proc/}" "${_ppid:-?}" "${_st:-?}" "${_wch:-?}" "${_cmd}"
-            printf '  fds: %s\n' "$(ls -l "${_p}/fd" 2>/dev/null | awk '/socket:|pipe:/{printf "%s ", $NF}' || true)"
-            printf '  stack: %s\n' "$(tr '\n' ' ' <"${_p}/stack" 2>/dev/null || true)"
-            # rchar growth with zero printed lines = bytes arrived from
-            # the server but ldapsearch never wrote them out (userspace
-            # buffering stdbuf cannot touch); static rchar = the server
-            # truly sent nothing since establishment.
-            _r1="$(awk '/^rchar:/{print $2}' "${_p}/io" 2>/dev/null || true)"
-            sleep 3
-            _r2="$(awk '/^rchar:/{print $2}' "${_p}/io" 2>/dev/null || true)"
-            printf '  rchar: %s -> %s\n' "${_r1:-?}" "${_r2:-?}"
-            _found=1
-            ;;
-        esac
-    done
-    (( _found == 1 )) || printf '<no ldap sync processes>\n'
-    printf '%s\n' '--- tcp sockets (01=ESTABLISHED 02=SYN_SENT) ---'
-    _tcp_tables="$(cat /proc/net/tcp 2>/dev/null; cat /proc/net/tcp6 2>/dev/null)"
-    if [[ -z "${_tcp_tables}" ]]; then
-        printf '<tcp tables unreadable or empty>\n'
-    else
-        # shellcheck disable=SC2002
-        printf '%s\n' "${_tcp_tables}" | awk 'NR>1 && NF>=4 && $2 !~ /local/ {print $2, $3, $4}'
-    fi
-    printf '%s\n' '--- ss established (Send-Q/Recv-Q + timers; nonzero Recv-Q = server sent, client not reading) ---'
-    ss -t -n -o state established 2>/dev/null || printf '<ss unavailable>\n'
-    printf '%s\n' '--- ldap-subscribe err files ---'
-    cat "${STATE_DIR}"/ldap-subscribe-*.err 2>/dev/null || printf '<unreadable>\n'
-    printf '%s\n' '--- resubscribe fifos ---'
-    ls -l "${STATE_DIR}/ldap-sync.req" 2>/dev/null || printf '<people fifo missing>\n'
-    ls -l "${STATE_DIR}/ldap-sync-groups.req" 2>/dev/null || printf '<groups fifo missing>\n'
-    printf '%s\n' '--- name resolution (hosts/resolv/nsswitch/getent) ---'
-    grep -a . /etc/hosts 2>/dev/null | grep -aF "${WANT_FQDN:-nas.smoke.test}" || printf '<fqdn missing from /etc/hosts>\n'
-    cat /etc/resolv.conf 2>/dev/null || printf '<no resolv.conf>\n'
-    grep -a '^hosts:' /etc/nsswitch.conf 2>/dev/null || printf '<no nsswitch hosts line>\n'
-    if command -v getent >/dev/null 2>&1; then
-        timeout -k 2 5 getent hosts "${WANT_FQDN:-nas.smoke.test}" 2>&1 || printf '<getent failed or timed out>\n'
-    else
-        printf '<no getent>\n'
-    fi
-    printf '%s\n' '--- udp sockets ---'
-    _udp_tables="$(cat /proc/net/udp 2>/dev/null; cat /proc/net/udp6 2>/dev/null)"
-    if [[ -z "${_udp_tables}" ]]; then
-        printf '<udp tables unreadable or empty>\n'
-    else
-        printf '%s\n' "${_udp_tables}" | awk 'NR>1 && NF>=4 && $2 !~ /local/ {print $2, $3, $4}'
-    fi
-    # On-hang probes (bounded, best-effort): is the directory answering
-    # NEW connections while the stream sits silent? A working plain
-    # search with a hung stream means the stream's own connection is
-    # wedged (per-flow), not the server. A hung plain search means the
-    # server stopped answering new LDAP ops after the preflight.
-    printf '%s\n' '--- on-hang probes (bounded 8s) ---'
-    if ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
-        timeout -k 2 8 ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
-        -H "${LDAP_URI}" -LLL -o ldif-wrap=no -o nettimeout=5 -b "${PEOPLE}" -s one dn ) >/dev/null 2>&1; then
-        printf 'PLAIN_DURING_HANG=ok\n'
-    else
-        printf 'PLAIN_DURING_HANG=failed\n'
-    fi
-    # No sync-control probes here, ever (see the function header): the
-    # killed persist searches they leave behind wedge the directory
-    # under diagnosis. The plain probe above is the only new LDAP
-    # traffic in this dump.
-    # Server side, read-only, via the operator proxy (best effort):
-    # slapd's log tail plus its live thread/wchan/CPU and socket
-    # tables, so the client's "connected but silent" can be told
-    # apart as a spinning worker, a lock-blocked pool, or an op the
-    # server never dispatched. Never opens LDAP traffic itself.
-    printf '%s\n' '--- slapd log tail (via operator proxy) ---'
-    if ! smoke_slapd_read slapdlogs; then
-        printf '<slapd-logs unavailable>\n'
-    fi
-    printf '%s\n' '--- slapd threads/sockets (via operator proxy) ---'
-    if ! smoke_slapd_read slapdstate; then
-        printf '<slapd-state unavailable>\n'
-    fi
-    printf '%s\n' '--- end sync-state dump ---'
-}
 smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
     # The throwaway pod smoke pairs this with a host-side operator proxy
     # (it holds the throwaway admin password and runs ldapmodify/
@@ -2248,39 +1992,6 @@ smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
         sleep 0.2
     done
     die "smoke: LDAP operator ${op} timed out (no response from host proxy)"
-}
-
-# Server-side introspection via the operator proxy (best effort,
-# never dies): posts a slapdlogs/slapdstate request and prints the
-# response body. The dump calls this while the subscription hangs, so
-# slapd's own threads/sockets/log-tail land next to the client-side
-# state. Bounded ~40s (same 0.2s step as the operator waits); returns
-# 1 on any failure and prints nothing usable.
-smoke_slapd_read() { # $1 = slapdlogs|slapdstate
-    local op="$1" ctl token req tmp resp line _i
-    ctl="${DXP4800_SAMBA_SMOKE_CTL_DIR:-}"
-    [[ -n "${ctl}" && -d "${ctl}" ]] || return 1
-    token="smoke-$$-$(date +%s%N)-${RANDOM}"
-    req="${ctl}/req-${op}-${token}"
-    tmp="${ctl}/.req-${token}"
-    printf '%s\n' "${op}" >"${tmp}" || return 1
-    mv "${tmp}" "${req}" || return 1
-    for _i in $(seq 1 200); do
-        resp="${ctl}/resp-${op}-${token}"
-        if [[ -f "${resp}" ]]; then
-            line="$(head -n 1 "${resp}" 2>/dev/null || true)"
-            if [[ "${line}" != rc=0 ]]; then
-                cat "${resp}" >&2 || true
-                rm -f "${resp}"
-                return 1
-            fi
-            tail -n +2 "${resp}" 2>/dev/null || true
-            rm -f "${resp}"
-            return 0
-        fi
-        sleep 0.2
-    done
-    return 1
 }
 
 # NAS-83: children fork asynchronously after `&`: the first pgrep can
@@ -2486,7 +2197,12 @@ PGREP_EOF
     [[ -n "${_4_prod_smbd}" ]] || die "smoke: no production smbd to protect in cell 4"
     sleep 60 &
     syncpid=$!
-    printf '%s\n' "${syncpid}" >"${tmp}/ctdb-fence/sync-loop.pid"
+    printf '%s\n' "${syncpid}" >"${tmp}/ctdb-fence/ldap-sync-people.pid"
+    # Second scope supervisor: the fence must stop BOTH pidfiles, or a
+    # surviving pair keeps writing passdb after lock loss.
+    sleep 60 &
+    syncpid_groups=$!
+    printf '%s\n' "${syncpid_groups}" >"${tmp}/ctdb-fence/ldap-sync-groups.pid"
     ( PATH="${fakebin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-fence" \
         CTDB_FENCE_FLAG="${tmp}/ctdb-fence/fenced" fence_local_samba_writes )
     dead=0
@@ -2501,6 +2217,12 @@ PGREP_EOF
     [[ "${dead}" == "1" ]] \
         || die "smoke: fence did not terminate the subscribed passdb sync loop"
     wait "${syncpid}" 2>/dev/null || true
+    if [[ -e "/proc/${syncpid_groups}" ]] \
+        && [[ "$(awk '{print $3}' "/proc/${syncpid_groups}/stat" 2>/dev/null || true)" != "Z" ]]; then
+        kill -KILL "${syncpid_groups}" 2>/dev/null || true
+        die "smoke: fence stopped the people supervisor but left the groups supervisor running"
+    fi
+    wait "${syncpid_groups}" 2>/dev/null || true
     [[ -e "${tmp}/ctdb-fence/fenced" ]] \
         || die "smoke: fence did not write the fence flag"
     grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
@@ -2522,7 +2244,7 @@ PGREP_EOF
     ( timeout --foreground -k 5 300 sleep 300 ) &
     _fence2_pgid=$!
     set +m
-    printf '%s\n' "${_fence2_pgid}" >"${tmp}/ctdb-fence2/sync-loop.pid"
+    printf '%s\n' "${_fence2_pgid}" >"${tmp}/ctdb-fence2/ldap-sync-people.pid"
     _fence2_child="$(wait_for_pgid_child "${_fence2_pgid}" || true)"
     [[ -n "${_fence2_child}" ]] \
         || die "smoke: sync loop test topology produced no writer child"
@@ -2779,7 +2501,7 @@ PKILL_EOF
     # writers stopped, so run a sync-loop writer under the failing fence.
     sleep 60 &
     _4i_sync=$!
-    printf '%s\n' "${_4i_sync}" >"${tmp}/ctdb-sup-nodir/sync-loop.pid"
+    printf '%s\n' "${_4i_sync}" >"${tmp}/ctdb-sup-nodir/ldap-sync-people.pid"
     # Twelfth-review finding 2: 4i must also read back the smbd stop, not
     # just the sync-writer stop. The fence's `pkill -x smbd` stays
     # stub-shadowed (the production smbd must survive this cell), but the
@@ -2943,7 +2665,7 @@ PKILL_FAIL_EOF
     mkdir -p "${tmp}/ctdb-sup-pkillfail"
     sleep 60 &
     _4i_sync_c=$!
-    printf '%s\n' "${_4i_sync_c}" >"${tmp}/ctdb-sup-pkillfail/sync-loop.pid"
+    printf '%s\n' "${_4i_sync_c}" >"${tmp}/ctdb-sup-pkillfail/ldap-sync-people.pid"
     "${tmp}/smbd-standin/smbd" 60 &
     _4i_smbd_c=$!
     printf '%s\n' "${_4i_smbd_c}" >"${tmp}/standin-smbd.pid"
@@ -2991,7 +2713,7 @@ PKILL_FAIL_EOF
     mkdir -p "${tmp}/ctdb-sup-mondead"
     sleep 60 &
     _4j_sync=$!
-    printf '%s\n' "${_4j_sync}" >"${tmp}/ctdb-sup-mondead/sync-loop.pid"
+    printf '%s\n' "${_4j_sync}" >"${tmp}/ctdb-sup-mondead/ldap-sync-people.pid"
     "${tmp}/smbd-standin/smbd" 60 &
     _4j_smbd=$!
     printf '%s\n' "${_4j_smbd}" >"${tmp}/mon-standin-smbd.pid"
@@ -3481,26 +3203,31 @@ smoke() {
         die "smoke: smokeuser2 SEES smokeuser's probe.txt (Private/%U isolation broken)"
     fi
     log "smoke: Private/%U isolation proven (smokeuser2 cannot see smokeuser's files)"
-    # Subscription proof (LDAP-first immediacy): the persistent
-    # subscription's initial refresh burst must already have reconciled
-    # exactly once above (marker below) — users came from LDAP with no
-    # restart and no timer. Bounded wait for the async event only; a
-    # missing marker is loud.
-    # TEMPORARY DIAGNOSTIC (2026-12-30): +140s (165s total) to test
-    # whether the burst arrives late (transient ~35s server stall) or
-    # never (hard stall). Revert to +15 once the dump below root-causes
-    # it; the generous bound here is evidence-gathering, not policy.
-    _sync_seen=0
-    for _i in $(seq 1 $(( ldap_sync_interval + 140 ))); do
-        if grep -q "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null; then
-            _sync_seen=1
-            break
-        fi
+    # Subscription liveness proof (event-driven): inject a harmless
+    # directory change and expect the Rust syncrepl client to wake
+    # exactly one reconcile — users already came from the startup sync
+    # with no restart and no timer, so the subscription only owes later
+    # changes. The description attribute touches nothing the ledger
+    # consumes, so this reconcile must be a state-preserving no-op.
+    # Bounded wait for the async event only; a missing marker is loud.
+    _live_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_live_before}" ]] || _live_before=0
+    smoke_ldap_admin modify "dn: uid=smokeuser,ou=people,${suffix}
+changetype: modify
+replace: description
+description: liveness-probe"
+    _live_after=0
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _live_after="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+        [[ -n "${_live_after}" ]] || _live_after=0
+        if (( _live_after > _live_before )); then break; fi
         sleep 1
     done
-    (( _sync_seen == 1 )) \
-        || { tail -30 "${tmp}/smbd.log" >&2; smoke_dump_sync_state >&2; die "smoke: no subscribed LDAP sync completed (initial refresh burst never reconciled)"; }
-    log "smoke: subscribed LDAP sync proven (no-restart immediacy, no timer)"
+    if (( _live_after <= _live_before )); then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: injected LDAP change did not reconcile (subscription not delivering)"
+    fi
+    log "smoke: subscribed LDAP sync proven (change in, reconcile out, no timer)"
 
     # Negative proofs on the production keytab path (loud failures, no
     # silent success): missing and empty keytabs refuse loud through the
@@ -3645,7 +3372,7 @@ EOF
         # while the other survives would leave it rewriting state.
         while IFS= read -r _pidf; do
             [[ -n "${_pidf}" ]] && kill -KILL "$(cat "${_pidf}")" 2>/dev/null || true
-        done < <(find "${BAD_STATE}" -name 'sync-loop*.pid' -type f 2>/dev/null)
+        done < <(find "${BAD_STATE}" -name 'ldap-sync-*.pid' -type f 2>/dev/null)
     }
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
         STATE_DIR="${BAD_STATE}" DXP4800_SAMBA_STATE_DIR="${BAD_STATE}" \
@@ -3762,23 +3489,30 @@ EOF
         || die "smoke: DXP4800_SAMBA_SMOKE_CTL_DIR is required (LDAP operator proxy for subscribed-sync change proofs)"
     local _i _pdb _grp_now _down_before _down_after=0 _ok_before _ok_after=0
     local _grp_deny_out _disabled_out _departed_out _ldap_up=0
-    # 1) Subscription survival: stop the LDAP container (real outage).
-    # The dropped subscription must park DOWN loud (serving last-good
-    # state, no phantom reconcile) while smbd stays up and listening;
-    # after LDAP returns, exactly one explicit resubscribe trigger must
-    # resubscribe, and the refresh burst must reconcile exactly once.
+    # 1) Outage survival: stop the LDAP container (real outage). Both
+    # Rust clients must log loud and retry on their own (reconnect with
+    # capped backoff — no trigger, no timer); smbd stays up and
+    # listening with no phantom reconcile (nothing can wake the pumps
+    # while the directory is down). After LDAP returns, the clients
+    # resubscribe by themselves with the stored cookie (resume, no
+    # full re-burst), and the next injected change reconciles with NO
+    # manual trigger. Bounded waits for async events only.
+    _ok_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_ok_before}" ]] || _ok_before=0
+    _sub_before="$(grep -c "subscribing with stored cookie" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_sub_before}" ]] || _sub_before=0
     smoke_ldap_admin stop ""
-    _down_before="$(grep -c "serving last-good state until a resubscribe trigger arrives" "${tmp}/smbd.log" 2>/dev/null || true)"
+    _down_before="$(grep -c "dxp4800-ldap-sync: ERROR" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_down_before}" ]] || _down_before=0
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _down_after="$(grep -c "serving last-good state until a resubscribe trigger arrives" "${tmp}/smbd.log" 2>/dev/null || true)"
+        _down_after="$(grep -c "dxp4800-ldap-sync: ERROR" "${tmp}/smbd.log" 2>/dev/null || true)"
         [[ -n "${_down_after}" ]] || _down_after=0
         if (( _down_after > _down_before )); then break; fi
         sleep 1
     done
     if (( _down_after <= _down_before )); then
         tail -30 "${tmp}/smbd.log" >&2
-        die "smoke: subscription did not park DOWN loud during the LDAP outage"
+        die "smoke: subscription did not fail loud during the LDAP outage"
     fi
     kill -0 "${smbd_pid}" 2>/dev/null \
         || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: smbd exited during the LDAP outage (must keep serving)"; }
@@ -3786,13 +3520,19 @@ EOF
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: smbd stopped listening during the LDAP outage (must keep serving)"
     fi
-    log "smoke: LDAP outage parks DOWN loud; smbd stays up and listening"
+    log "smoke: LDAP outage fails loud in the sync client; smbd stays up and listening"
+    # No phantom reconcile while down: nothing can wake the pumps with
+    # the directory unreachable, so the marker count must be unchanged.
+    _ok_still="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_ok_still}" ]] || _ok_still=0
+    if (( _ok_still != _ok_before )); then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: reconcile marker moved during the LDAP outage (phantom reconcile)"
+    fi
     smoke_ldap_admin start ""
-    # One trigger resubscribes exactly once, but only if slapd really
-    # answers again: triggering against a still-starting directory
-    # parks DOWN again and would need another trigger. Bounded
-    # readiness gate first (same demand-verified bind as the auth
-    # E2E), then the single trigger.
+    # Resubscribe readiness gate (same demand-verified bind as the auth
+    # E2E): the clients retry on their own, but the change proof below
+    # needs the directory actually answering again.
     for _i in $(seq 1 60); do
         if ( require_site; load_secrets; LDAPCONF="${STATE_DIR}/ldap.conf" \
             timeout -k 5 20 ldapwhoami -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" \
@@ -3804,9 +3544,64 @@ EOF
     done
     (( _ldap_up == 1 )) \
         || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: LDAP did not answer after restart (cannot resubscribe)"; }
-    request_ldap_sync
+    # Automatic resubscribe, no trigger: both scopes must log a fresh
+    # subscribe with the stored cookie (resume, not initial) — two more
+    # than before the outage (one per scope).
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _sub_after="$(grep -c "subscribing with stored cookie" "${tmp}/smbd.log" 2>/dev/null || true)"
+        [[ -n "${_sub_after}" ]] || _sub_after=0
+        if (( _sub_after >= _sub_before + 2 )); then break; fi
+        sleep 1
+    done
+    _sub_after="$(grep -c "subscribing with stored cookie" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_sub_after}" ]] || _sub_after=0
+    if (( _sub_after < _sub_before + 2 )); then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: clients did not resubscribe with the stored cookie after the outage (wanted 2 scopes)"
+    fi
+    log "smoke: clients resubscribed automatically with stored cookies (no trigger)"
+    printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit smokeuser failed after LDAP recovered"
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
+        || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
+    log "smoke: subscribed sync survived the outage and recovered"
+
+    # 1b) Client death recovery + cookie continuity: kill -9 the people
+    # client; the supervisor must log loud, respawn it, and the new
+    # client must resubscribe WITH the stored cookie (resume, no full
+    # re-burst — the present completes empty). Then an injected change
+    # must still propagate through the respawned client.
+    _client_pid="$(grep -o "LDAP people sync supervisor started (pump [0-9]*, client [0-9]*)" "${tmp}/smbd.log" 2>/dev/null | tail -1 | grep -o '[0-9]*$' || true)"
+    [[ -n "${_client_pid}" ]] \
+        || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: no people client pid logged (cannot inject the death)"; }
+    _resume_before="$(grep -c "resumed=true" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_resume_before}" ]] || _resume_before=0
+    kill -KILL "${_client_pid}" 2>/dev/null \
+        || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: cannot kill people client ${_client_pid}"; }
+    log "smoke: killed people sync client ${_client_pid}, waiting for loud respawn with cookie resume"
+    _respawned=0
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _resume_after="$(grep -c "resumed=true" "${tmp}/smbd.log" 2>/dev/null || true)"
+        [[ -n "${_resume_after}" ]] || _resume_after=0
+        if (( _resume_after > _resume_before )) \
+            && grep -q "LDAP people sync client died" "${tmp}/smbd.log" 2>/dev/null; then
+            _respawned=1
+            break
+        fi
+        sleep 1
+    done
+    if (( _respawned == 0 )); then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: supervisor did not respawn the killed client with a cookie resume"
+    fi
+    log "smoke: killed client respawned loud and resumed with the stored cookie"
     _ok_before="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_before}" ]] || _ok_before=0
+    smoke_ldap_admin modify "dn: uid=smokeuser2,ou=people,${suffix}
+changetype: modify
+replace: description
+description: post-respawn-probe"
+    _ok_after=0
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
         _ok_after="$(grep -c "LDAP sync ok (subscribed change event)" "${tmp}/smbd.log" 2>/dev/null || true)"
         [[ -n "${_ok_after}" ]] || _ok_after=0
@@ -3815,13 +3610,9 @@ EOF
     done
     if (( _ok_after <= _ok_before )); then
         tail -30 "${tmp}/smbd.log" >&2
-        die "smoke: subscription did not resubscribe after the LDAP outage returned"
+        die "smoke: change did not propagate through the respawned client"
     fi
-    printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1 \
-        || die "smoke: kinit smokeuser failed after LDAP recovered"
-    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
-        || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
-    log "smoke: subscribed sync loop survived the failure and recovered"
+    log "smoke: respawned client delivers changes (recovery proven)"
 
     # 2) Group membership change reflected by subscribed sync (remove then
     # restore): Unix supplementary groups update and @smoke access follows.
