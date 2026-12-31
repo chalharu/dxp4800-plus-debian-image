@@ -2180,7 +2180,8 @@ PKILL_EOF
     # (standin oracle) already do. No in-scope writer exists here (the
     # sync standin is a sleep, and the smoke's own production smbd is
     # deliberately out of scope — the stubbed pkill must never touch
-    # it), so writer-name queries report absent while every other query
+    # it), so writer-name queries (both the -x writer names and the -f
+    # subscriber query) report absent while every other query
     # delegates to the real pgrep. Without this scope the readback
     # would (correctly, per F4) refuse the fence on the live
     # production smbd and this cell could never pass.
@@ -2191,6 +2192,17 @@ PKILL_EOF
 if [[ "\$1" == -x ]]; then
   case "\${2:-}" in
     smbd|smbpasswd|pdbedit|ldapsearch) exit 1 ;;
+  esac
+fi
+# No in-scope sync client exists here either (the sync standin is the
+# fake sleep pid): the smoke's own production client is deliberately
+# out of scope, so the -f subscriber query reports absent while every
+# other query delegates to the real pgrep. Without this scope the
+# readback would refuse the fence on the live production client and
+# this cell could never pass.
+if [[ "\$1" == -f ]]; then
+  case "\${2:-}" in
+    dxp4800-ldap-sync*) exit 1 ;;
   esac
 fi
 exec "${_real_pgrep_4}" "\$@"
