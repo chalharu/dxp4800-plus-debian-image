@@ -344,7 +344,14 @@ ppolicy_use_lockout
 # operations are invisible to persist-mode subscribers, and departed
 # users would only be noticed on the next full refresh.
 overlay syncprov
-syncprov-sessionlog 100
+# 1000 recent changes: a resubscribe with a cookie inside the log
+# replays incrementally; an older cookie (longer outage than the log
+# covers at this change rate) falls back to a full present, which is
+# correct but heavier. Sized for high-frequency change with reconnect
+# bursts — memory cost is one small entry per change. 100 was enough
+# for a quiet lab; large-scale operation must not full-present on
+# every short outage.
+syncprov-sessionlog 1000
 ${constraint_overlay}
 # Least privilege (review 2026-12-17 blocker-1): userPassword is
 # auth-only (plus write-only self for Password Modify and manage for
