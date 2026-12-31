@@ -3567,7 +3567,9 @@ EOF
     # client must resubscribe WITH the stored cookie (resume, no full
     # re-burst — the present completes empty). Then an injected change
     # must still propagate through the respawned client.
-    _client_pid="$(grep -o "LDAP ledger sync supervisor started (pump [0-9]*, client [0-9]*)" "${tmp}/smbd.log" 2>/dev/null | tail -1 | grep -o '[0-9]*$' || true)"
+    # The supervisor line ends with ')', so a trailing-digit match
+    # would match empty; anchor on 'client ' instead.
+    _client_pid="$(grep -o "LDAP ledger sync supervisor started (pump [0-9]*, client [0-9]*)" "${tmp}/smbd.log" 2>/dev/null | tail -1 | grep -o 'client [0-9][0-9]*' | grep -o '[0-9][0-9]*$' || true)"
     [[ -n "${_client_pid}" ]] \
         || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: no ledger client pid logged (cannot inject the death)"; }
     _resume_before="$(grep -c "resumed=true" "${tmp}/smbd.log" 2>/dev/null || true)"
