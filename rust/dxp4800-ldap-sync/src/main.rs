@@ -8,6 +8,7 @@
 //! configuration errors exit non-zero. Directory outages never exit:
 //! they are logged loud and retried with a capped backoff.
 
+use std::net::ToSocketAddrs as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,6 +188,18 @@ fn classify_fatal(err: &LdapError) -> Option<String> {
     }
 }
 
+/// Describe the resume point for reconnect logs: it must reflect the
+/// cookie actually held, never a stale earlier decision (every
+/// resubscribe builds a fresh state machine from the held cookie, so
+/// the wording and the request always agree).
+fn resume_wording(stored: &Option<Vec<u8>>) -> &'static str {
+    if stored.as_ref().is_some_and(|c| !c.is_empty()) {
+        "with stored cookie"
+    } else {
+        "without cookie (initial full present)"
+    }
+}
+
 // Capped backoff between reconnect attempts ONLY: the trigger is
 // always a failure event, never a timer. The cap keeps a downed or
 // flapping directory from spinning the supervisor; every wait is
@@ -201,8 +214,81 @@ fn backoff_sleep(cfg: &Config, failures: u32, cause: &str) {
     std::thread::sleep(Duration::from_secs(wait));
 }
 
+/// Connect timeout: a blackholed directory must fail loud instead of
+/// hanging the subscribe forever (the loop has no other timer).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Configuration errors become I/O errors with InvalidInput: they fail
+/// the connect loud and retryable, never misclassified as fatal.
+fn invalid_uri(msg: String) -> LdapError {
+    LdapError::from(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+}
+
+/// Parse an ldap(s) URI into host + port (explicit port wins, else the
+/// scheme default). Only what the client is configured with; no DNS
+/// tricks, no fallback hosts.
+fn split_host_port(uri: &str) -> Result<(String, u16), LdapError> {
+    let (scheme, rest) = uri
+        .split_once("://")
+        .ok_or_else(|| invalid_uri(format!("no scheme in URI: {uri}")))?;
+    let default_port = match scheme {
+        "ldap" => 389,
+        "ldaps" => 636,
+        _ => return Err(LdapError::UnknownScheme(scheme.to_string())),
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.strip_prefix('[') {
+        // Bracketed IPv6 literal, optional port.
+        Some(inner) => match inner.split_once("]:") {
+            Some((h, p)) => (format!("[{h}]"), p.parse().unwrap_or(default_port)),
+            None => (authority.to_string(), default_port),
+        },
+        None => match authority.rsplit_once(':') {
+            // A single trailing :port (hostname or IPv4 literal).
+            Some((h, p)) if !p.contains(':') => (h.to_string(), p.parse().unwrap_or(default_port)),
+            _ => (authority.to_string(), default_port),
+        },
+    };
+    if host.is_empty() {
+        return Err(invalid_uri(format!("no host in URI: {uri}")));
+    }
+    Ok((host, port))
+}
+
 fn connect_and_bind(cfg: &Config, tls: &Arc<rustls::ClientConfig>) -> Result<LdapConn, LdapError> {
-    let settings = LdapConnSettings::default().set_config(Arc::clone(tls));
+    // Own socket (not ldap3's bare connect): kernel TCP keepalive
+    // probes a half-open peer — a dead directory with no FIN/RST is
+    // detected at the TCP layer, with no application timer and no
+    // periodic wakeup. Idle 60s + 6 probes every 10s bounds silent
+    // death at ~2 minutes; the capped reconnect backoff takes over
+    // from there, loud.
+    let (host, port) = split_host_port(&cfg.uri)?;
+    let mut addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(LdapError::from)?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| invalid_uri(format!("cannot resolve: {host}")))?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(LdapError::from)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6);
+    socket
+        .set_tcp_keepalive(&keepalive)
+        .map_err(LdapError::from)?;
+    socket
+        .connect_timeout(&addr.into(), CONNECT_TIMEOUT)
+        .map_err(LdapError::from)?;
+    let std_stream: std::net::TcpStream = socket.into();
+    let settings = LdapConnSettings::default()
+        .set_config(Arc::clone(tls))
+        .set_std_stream(ldap3::StdStream::Tcp(std_stream));
     let mut conn = LdapConn::with_settings(settings, &cfg.uri)?;
     conn.simple_bind(&cfg.bind_dn, &cfg.bind_pass)?.success()?;
     Ok(conn)
@@ -285,16 +371,25 @@ fn run_subscription(
         let is_intermediate = entry.0.id == 25;
         if is_intermediate {
             let info = parse_syncinfo(entry);
-            let (done_cookie, new_cookie) = split_sync_info(info);
-            if let Some(c) = new_cookie {
+            let outcome = split_sync_info(info);
+            if let Some(c) = outcome.new_cookie {
                 for a in sub.on_event(Event::NewCookie(c)) {
                     live |= execute_live(&a, cfg, sub);
                 }
             }
-            if done_cookie.is_some() {
+            // A refreshDone ends the present even with no cookie (the
+            // server may confirm completion without a resume point);
+            // an id set wakes the reconciler (deletions sweep by
+            // absence).
+            if outcome.present_done {
                 for a in sub.on_event(Event::PresentDone {
-                    cookie: done_cookie,
+                    cookie: outcome.done_cookie,
                 }) {
+                    live |= execute_live(&a, cfg, sub);
+                }
+            }
+            if outcome.notify {
+                for a in sub.on_event(Event::SyncIdSet) {
                     live |= execute_live(&a, cfg, sub);
                 }
             }
@@ -412,7 +507,9 @@ fn main() {
     // cookie is loaded once here (reloaded from disk after every save
     // is unnecessary — this process is the sole writer).
     let stored = match cookie::load_cookie(&cfg.cookie_file) {
-        Ok(c) => c,
+        // An empty file is no resume point (the server would treat it
+        // as no cookie); only a non-empty cookie resumes.
+        Ok(c) => c.filter(|c| !c.is_empty()),
         Err(e) => {
             log(
                 "ERROR",
@@ -425,26 +522,38 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut sub = Subscriber::new(stored);
+    // The resume point this process holds: loaded once, then kept
+    // fresher than the file (this process is the sole writer — the
+    // file is re-read only by a fresh process after a restart). Every
+    // resubscribe builds a NEW state machine from it, so the phase
+    // always restarts at present and the resumed flag always reflects
+    // the cookie actually sent (never a stale earlier decision).
+    let mut stored = stored;
     loop {
         match connect_and_bind(&cfg, &tls) {
             Ok(mut conn) => {
+                let mut sub = Subscriber::new(stored.clone());
                 match run_subscription(&cfg, &mut conn, &mut sub) {
                     Ok(true) => {
                         // Liveness proved (a persist change woke the
                         // reconciler): resubscribe at once, no backoff —
                         // delaying here would stall real change flow.
                         consecutive_failures = 0;
+                        stored = sub.cookie().map(<[u8]>::to_vec);
                         log(
                             "WARN",
                             &cfg.scope_name,
-                            "subscription ended after delivering changes; resubscribing with stored cookie".to_string(),
+                            format!(
+                                "subscription ended after delivering changes; resubscribing {}",
+                                resume_wording(&stored)
+                            ),
                         );
                     }
                     Ok(false) => {
                         // Ended without delivering anything: a flapping
                         // directory must not spin the supervisor.
                         consecutive_failures = consecutive_failures.saturating_add(1);
+                        stored = sub.cookie().map(<[u8]>::to_vec);
                         backoff_sleep(
                             &cfg,
                             consecutive_failures,
@@ -457,10 +566,14 @@ fn main() {
                             std::process::exit(3);
                         }
                         consecutive_failures = consecutive_failures.saturating_add(1);
+                        stored = sub.cookie().map(<[u8]>::to_vec);
                         backoff_sleep(
                             &cfg,
                             consecutive_failures,
-                            &format!("subscription lost ({e}); reconnecting with stored cookie"),
+                            &format!(
+                                "subscription lost ({e}); reconnecting {}",
+                                resume_wording(&stored)
+                            ),
                         );
                     }
                 }

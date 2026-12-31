@@ -3,7 +3,7 @@ name = "dxp4800-ldap-sync"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "RFC 4533 syncrepl subscription client for the samba member: persistent per-scope change watch with cookie resume, reconnect recovery and present-complete tracking"
+description = "RFC 4533 syncrepl subscription client for the samba member: persistent ledger change watch with cookie resume, reconnect recovery and present-complete tracking"
 license = "Apache-2.0"
 
 [[bin]]
@@ -14,5 +14,9 @@ path = "src/main.rs"
 ldap3 = { version = "=0.12.1", default-features = false, features = ["sync", "tls-rustls-ring"] }
 rustls = "=0.23.49"
 rustls-pemfile = "=2.2.0"
+# Own TCP socket for kernel keepalive (half-open peer detection without
+# any application timer) plus a connect timeout. Same 0.6.7 the tree
+# already carries via tokio: no new code, just a direct edge.
+socket2 = "=0.6.7"
 
 [dev-dependencies]

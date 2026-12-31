@@ -68,6 +68,9 @@ pub enum Event {
     PresentDone { cookie: Option<Vec<u8>> },
     /// Sync Info newCookie: a newer resume point outside the present end.
     NewCookie(Vec<u8>),
+    /// Sync Info id set: UUIDs deleted during refresh. The pump sweeps
+    /// deletions by absence, so this is a wake in any phase.
+    SyncIdSet,
 }
 
 /// Side effects the caller must perform, in order.
@@ -77,8 +80,11 @@ pub enum Action {
     Notify,
     /// Persist the currently held cookie to the cookie file.
     SaveCookie,
-    /// The initial present completed (entries counted, no notify:
-    /// startup already reconciled this state).
+    /// The present completed (entries counted). Always wakes the
+    /// reconciler once: a change committed during the present, or a
+    /// resume whose cookie already covers everything, must still be
+    /// re-read — the sweep heals any present-phase skew, and the
+    /// reconcile is idempotent.
     PresentComplete { entries: u64 },
 }
 
@@ -112,6 +118,21 @@ impl Subscriber {
     }
 
     /// Newest cookie held (for persistence and logging).
+    /// Finish the present: count seen entries, persist the resume
+    /// cookie (when the server sent one), enter persist phase, and
+    /// always wake the reconciler once (the sweep heals any
+    /// present-phase skew; the reconcile is idempotent).
+    fn complete_present(&mut self, cookie: Option<Vec<u8>>, out: &mut Vec<Action>) {
+        let entries = match self.phase {
+            Phase::Present { seen } => seen,
+            Phase::Persisting { .. } => 0,
+        };
+        self.set_cookie(cookie, out);
+        self.phase = Phase::Persisting { changes: 0 };
+        out.push(Action::PresentComplete { entries });
+        out.push(Action::Notify);
+    }
+
     pub fn cookie(&self) -> Option<&[u8]> {
         self.cookie.as_deref()
     }
@@ -132,22 +153,15 @@ impl Subscriber {
                 out.push(Action::SaveCookie);
             }
             Event::SyncDone { cookie, .. } => {
-                let entries = match self.phase {
-                    Phase::Present { seen } => seen,
-                    Phase::Persisting { .. } => 0,
-                };
-                self.set_cookie(cookie, &mut out);
-                self.phase = Phase::Persisting { changes: 0 };
-                out.push(Action::PresentComplete { entries });
+                self.complete_present(cookie, &mut out);
             }
             Event::PresentDone { cookie } => {
-                let entries = match self.phase {
-                    Phase::Present { seen } => seen,
-                    Phase::Persisting { .. } => 0,
-                };
-                self.set_cookie(cookie, &mut out);
-                self.phase = Phase::Persisting { changes: 0 };
-                out.push(Action::PresentComplete { entries });
+                self.complete_present(cookie, &mut out);
+            }
+            Event::SyncIdSet => {
+                // A delete set is a wake in any phase: the pump sweeps
+                // deletions by absence on every reconcile.
+                out.push(Action::Notify);
             }
             Event::Entry { .. } => match self.phase {
                 Phase::Present { ref mut seen } => {
@@ -177,27 +191,57 @@ impl Subscriber {
     }
 }
 
+/// What one ldap3 intermediate SyncInfo message means for the
+/// subscriber. A refreshDone ends the present even when the server
+/// sends no cookie (cookie-less refresh still completes); an id set
+/// wakes the reconciler (deletions are swept by absence).
+pub struct SplitOutcome {
+    /// The refresh finished: transition to persist and reconcile once.
+    pub present_done: bool,
+    /// Resume cookie confirmed at the present end (persisted when set).
+    pub done_cookie: Option<Vec<u8>>,
+    /// Fresh resume cookie outside the present end (persisted when set).
+    pub new_cookie: Option<Vec<u8>>,
+    /// A delete id set arrived: wake the reconciler in any phase.
+    pub notify: bool,
+}
+
+fn resume_cookie(cookie: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    // An empty cookie is not a resume point (the server would treat it
+    // as no cookie); only persist something resumable.
+    cookie.filter(|c| !c.is_empty())
+}
+
 /// Translate one ldap3 intermediate SyncInfo message into events.
-/// Returns `(present_done_cookie, new_cookie)`; at most one is set.
-pub fn split_sync_info(info: SyncInfo) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+pub fn split_sync_info(info: SyncInfo) -> SplitOutcome {
     match info {
-        SyncInfo::NewCookie(cookie) => (None, Some(cookie)),
+        SyncInfo::NewCookie(cookie) => SplitOutcome {
+            present_done: false,
+            done_cookie: None,
+            new_cookie: resume_cookie(Some(cookie)),
+            notify: false,
+        },
         SyncInfo::RefreshDelete {
-            refresh_done: true,
+            refresh_done,
             cookie,
             ..
-        } => (cookie, None),
-        SyncInfo::RefreshPresent {
-            refresh_done: true,
+        }
+        | SyncInfo::RefreshPresent {
+            refresh_done,
             cookie,
             ..
-        } => (cookie, None),
-        // Mid-present refresh markers and id sets carry no resume
-        // point the subscriber must persist; content is ignored
-        // (every notify re-reads the authoritative ledger).
-        SyncInfo::RefreshDelete { .. }
-        | SyncInfo::RefreshPresent { .. }
-        | SyncInfo::SyncIdSet { .. } => (None, None),
+        } => SplitOutcome {
+            present_done: refresh_done,
+            done_cookie: refresh_done.then(|| resume_cookie(cookie)).flatten(),
+            new_cookie: None,
+            notify: false,
+        },
+        SyncInfo::SyncIdSet { cookie, .. } => SplitOutcome {
+            present_done: false,
+            done_cookie: None,
+            new_cookie: resume_cookie(cookie),
+            notify: true,
+        },
     }
 }
 
@@ -245,9 +289,15 @@ mod tests {
         let actions = sub.on_event(Event::PresentDone {
             cookie: Some(b"cookie-1".to_vec()),
         });
+        // Present completion always wakes the reconciler once (the
+        // sweep heals present-phase skew): save, log, notify.
         assert_eq!(
             actions,
-            vec![Action::SaveCookie, Action::PresentComplete { entries: 2 }]
+            vec![
+                Action::SaveCookie,
+                Action::PresentComplete { entries: 2 },
+                Action::Notify
+            ]
         );
         assert_eq!(sub.phase(), Phase::Persisting { changes: 0 });
         assert_eq!(sub.cookie(), Some(b"cookie-1".as_slice()));
@@ -263,7 +313,11 @@ mod tests {
         });
         assert_eq!(
             actions,
-            vec![Action::SaveCookie, Action::PresentComplete { entries: 0 }]
+            vec![
+                Action::SaveCookie,
+                Action::PresentComplete { entries: 0 },
+                Action::Notify
+            ]
         );
         assert_eq!(sub.phase(), Phase::Persisting { changes: 0 });
         assert_eq!(sub.cookie(), Some(b"new".as_slice()));
@@ -315,10 +369,25 @@ mod tests {
 
     #[test]
     fn present_done_without_cookie_still_completes() {
+        // Through the real path: a cookie-less refreshDone from the
+        // wire still ends the present (previously only reachable by
+        // constructing the event directly, while the splitter dropped
+        // it — the completion was unreachable in production).
+        let outcome = split_sync_info(SyncInfo::RefreshPresent {
+            refresh_done: true,
+            cookie: None,
+        });
+        assert!(outcome.present_done);
+        assert_eq!(outcome.done_cookie, None);
         let mut sub = Subscriber::new(None);
         sub.on_event(entry(EntryKind::Present));
-        let actions = sub.on_event(Event::PresentDone { cookie: None });
-        assert_eq!(actions, vec![Action::PresentComplete { entries: 1 }]);
+        let actions = sub.on_event(Event::PresentDone {
+            cookie: outcome.done_cookie,
+        });
+        assert_eq!(
+            actions,
+            vec![Action::PresentComplete { entries: 1 }, Action::Notify]
+        );
         assert_eq!(sub.phase(), Phase::Persisting { changes: 0 });
         assert_eq!(sub.cookie(), None);
     }
@@ -326,30 +395,63 @@ mod tests {
     #[test]
     fn mid_present_markers_are_ignored() {
         // refreshDone=false carries no resume point and changes nothing.
-        let (done, new) = split_sync_info(SyncInfo::RefreshPresent {
+        let outcome = split_sync_info(SyncInfo::RefreshPresent {
             refresh_done: false,
             cookie: Some(b"c".to_vec()),
         });
-        assert_eq!(done, None);
-        assert_eq!(new, None);
+        assert!(!outcome.present_done);
+        assert_eq!(outcome.done_cookie, None);
+        assert_eq!(outcome.new_cookie, None);
+        assert!(!outcome.notify);
     }
 
     #[test]
     fn split_sync_info_routes_cookies() {
-        let (done, new) = split_sync_info(SyncInfo::NewCookie(b"n".to_vec()));
-        assert_eq!(done, None);
-        assert_eq!(new, Some(b"n".to_vec()));
-        let (done, new) = split_sync_info(SyncInfo::RefreshPresent {
+        let outcome = split_sync_info(SyncInfo::NewCookie(b"n".to_vec()));
+        assert!(!outcome.present_done);
+        assert_eq!(outcome.done_cookie, None);
+        assert_eq!(outcome.new_cookie, Some(b"n".to_vec()));
+        assert!(!outcome.notify);
+        // An empty cookie is not a resume point: never saved, never sent.
+        let outcome = split_sync_info(SyncInfo::NewCookie(Vec::new()));
+        assert_eq!(outcome.new_cookie, None);
+        let outcome = split_sync_info(SyncInfo::RefreshPresent {
             refresh_done: true,
             cookie: Some(b"d".to_vec()),
         });
-        assert_eq!(done, Some(b"d".to_vec()));
-        assert_eq!(new, None);
-        let (done, new) = split_sync_info(SyncInfo::RefreshDelete {
+        assert!(outcome.present_done);
+        assert_eq!(outcome.done_cookie, Some(b"d".to_vec()));
+        assert_eq!(outcome.new_cookie, None);
+        assert!(!outcome.notify);
+        // Cookie-less refreshDone still ends the present.
+        let outcome = split_sync_info(SyncInfo::RefreshDelete {
             refresh_done: true,
             cookie: None,
         });
-        assert_eq!(done, None);
-        assert_eq!(new, None);
+        assert!(outcome.present_done);
+        assert_eq!(outcome.done_cookie, None);
+        assert_eq!(outcome.new_cookie, None);
+        assert!(!outcome.notify);
+    }
+
+    #[test]
+    fn sync_id_set_notifies_and_saves_cookie() {
+        // A delete id set wakes the reconciler in any phase (the pump
+        // sweeps deletions by absence) and its cookie is resumable.
+        let outcome = split_sync_info(SyncInfo::SyncIdSet {
+            cookie: Some(b"s".to_vec()),
+            refresh_deletes: true,
+            sync_uuids: Default::default(),
+        });
+        assert!(!outcome.present_done);
+        assert_eq!(outcome.done_cookie, None);
+        assert_eq!(outcome.new_cookie, Some(b"s".to_vec()));
+        assert!(outcome.notify);
+        let mut sub = Subscriber::new(None);
+        assert_eq!(sub.on_event(Event::SyncIdSet), vec![Action::Notify]);
+        assert_eq!(sub.phase(), Phase::Present { seen: 0 });
+        sub.on_event(Event::PresentDone { cookie: None });
+        assert_eq!(sub.on_event(Event::SyncIdSet), vec![Action::Notify]);
+        assert_eq!(sub.phase(), Phase::Persisting { changes: 0 });
     }
 }

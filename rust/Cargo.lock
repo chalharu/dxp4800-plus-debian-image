@@ -298,6 +298,7 @@ dependencies = [
  "ldap3",
  "rustls",
  "rustls-pemfile",
+ "socket2",
 ]
 
 [[package]]
