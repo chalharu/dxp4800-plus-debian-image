@@ -1060,7 +1060,7 @@ EOF" >/dev/null \
     -e "DXP4800_SAMBA_SHARES_CONF=/etc/samba/e2e-shares.conf" \
     localhost/dxp4800-samba:1 >/dev/null \
     || die "P3b: samba container failed to start"
-wait_log e2e-samba "LDAP sync ok (subscribed change event)" 90 \
+wait_log e2e-samba "LDAP sync ok (subscribed change event" 90 \
     || die "P3b: samba reader bind did not succeed against chain + system root"
 S_BUNDLE_PATH="$("${BUILDER}" exec e2e-samba sh -c \
     "awk '\$1 == \"TLS_CACERT\" {print \$2}' /var/lib/samba/ldap.conf")"

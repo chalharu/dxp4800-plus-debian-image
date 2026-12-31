@@ -897,8 +897,12 @@ supervise_ldap_sync() { # no args: the single ledger scope
         # its reconcile windows, but a poke landing in a respawn gap —
         # pump dead, replacement not yet reading — would otherwise be
         # discarded with no holder. Never silenced (no 2>/dev/null on
-        # exec lines: it would permanently redirect this shell).
-        exec {_sup_hold}>&- || true
+        # exec lines: it would permanently redirect this shell). The
+        # close is skipped on the first spawn: _sup_hold names no fd
+        # yet, and closing an empty fd errors loud (ambiguous redirect).
+        if [[ -n "${_sup_hold:-}" ]]; then
+            exec {_sup_hold}>&- || true
+        fi
         exec {_sup_hold}<>"${_fifo}" \
             || die "cannot hold LDAP notify FIFO ${_fifo} open"
         drain_notify_fifo "${_fifo}"
