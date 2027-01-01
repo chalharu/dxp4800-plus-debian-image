@@ -3387,7 +3387,7 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line\]' "app-images verify/publish builds the ten non-samba apps incl versitygw"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line, sni-divert\]' "app-images verify/publish builds the eleven non-samba apps incl versitygw and sni-divert"
 check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
 # Eighteenth-review item 1: dispatch validation is membership in the
 # actually-building set (verify/publish matrices + samba legs), executed

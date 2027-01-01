@@ -167,8 +167,8 @@ jobs:
       || needs.detect.result != 'success')
       && needs.validate-dispatch.result == 'success'
     runs-on: ubuntu-24.04
-    # Fifteenth-review item 4: this job covers the ten non-samba apps
-    # only. Samba (plus its ldap/heimdal handoff copies) lives in the
+    # Fifteenth-review item 4: this job covers the eleven non-samba
+    # apps only. Samba (plus its ldap/heimdal handoff copies) lives in the
     # verify-samba job below, so the samba E2E cells wait only on the leg
     # they actually need. Each leg finishes in ~1min.
     timeout-minutes: 30
