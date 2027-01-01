@@ -347,6 +347,11 @@ else
     echo "--- host policy routing state at failure time ---" >&2
     ip rule show >&2 || true
     ip route show table 100 >&2 || true
+    echo "--- backend gateway selection and ARP (L2 vs L3 path?) ---" >&2
+    ip netns exec snibackend ip route get 192.168.200.10 >&2 || true
+    ip netns exec snibackend ip neigh show >&2 || true
+    bridge fdb show br "${BR}" 2>/dev/null | head -n 20 >&2 || true
+    sysctl -n net.ipv4.conf."${BR}".proxy_arp >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
     ip route get "${PROXY1_IP}" >&2 || true
     nft list table ip dxp4800_sni >&2 | head -n 30 || true
