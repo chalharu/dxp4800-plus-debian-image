@@ -347,6 +347,8 @@ else
     echo "--- host policy routing state at failure time ---" >&2
     ip rule show >&2 || true
     ip route show table 100 >&2 || true
+    echo "--- does a marked lookup actually use table 100? ---" >&2
+    ip route get 192.168.200.10 mark 0x1 >&2 || true
     echo "--- backend gateway selection and ARP (L2 vs L3 path?) ---" >&2
     ip netns exec snibackend ip route get 192.168.200.10 >&2 || true
     ip netns exec snibackend ip neigh show >&2 || true
