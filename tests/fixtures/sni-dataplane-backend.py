@@ -88,20 +88,23 @@ def handle(raw, ctx, transparent_ip, portal_ip, emit):
             import select
 
             # Hold the session open (up to 60s) but notice peer departure:
-            # a raw-socket readability check each second sees the client
-            # FIN (peek, never consumed), so killing the client ends the
-            # backend leg promptly and the proxy session drains instead
-            # of lingering until the full hold expires. An unconditional
-            # sleep would model a backend that ignores peer close and
-            # would keep scur pinned for the whole hold.
+            # each second the TLS socket is polled for readability, and an
+            # empty read (client FIN) or a read error (RST) ends the hold
+            # quietly, so killing the client ends the backend leg promptly
+            # and the proxy session drains instead of lingering until the
+            # full hold expires. An unconditional sleep would model a
+            # backend that ignores peer close and would keep scur pinned
+            # for the whole hold. Select on the TLS socket, never the raw
+            # one: wrap_socket detaches it (fileno -1), and SSLSocket
+            # rejects MSG_PEEK, so a pending-guarded plain recv it is.
             for _ in range(60):
-                r, _, _ = select.select([raw], [], [], 1.0)
-                if not r:
+                r, _, _ = select.select([tls], [], [], 1.0)
+                if not r or tls.pending():
                     continue
                 try:
-                    if raw.recv(1, socket.MSG_PEEK) == b"":
+                    if tls.recv(1) == b"":
                         return
-                except OSError:
+                except (ssl.SSLError, OSError):
                     return
         try:
             body = f"ok {dst}".encode()
