@@ -265,6 +265,9 @@ nft add rule ip e2edbg fw meta mark 0x0 ip saddr "${GW1}" tcp sport 443 counter
 ip netns exec sniproxy nft add table ip e2edbg
 ip netns exec sniproxy nft add chain ip e2edbg pre '{ type filter hook prerouting priority -151; policy accept; }'
 ip netns exec sniproxy nft add rule ip e2edbg pre meta mark 0x1 counter
+# Total arrivals (any mark): distinguishes "pod gets the replies
+# unmarked (mark stripped in transit)" from "pod gets nothing".
+ip netns exec sniproxy nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 counter
 ip netns exec snibackend python3 "${BACKEND_PY}" --cert "${WORK}/cert.pem" \
     --key "${WORK}/key.pem" --transparent-ip "${GW1}" --portal-ip "${PORTAL}" \
     --log "${WORK}/backend.log" >/dev/null 2>&1 &
