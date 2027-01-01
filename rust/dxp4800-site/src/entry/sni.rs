@@ -39,8 +39,12 @@ pub const SNI_PROXY_IMAGE: &str = "docker.io/library/haproxy:3.2@sha256:8c2b4956
 /// channel the publish flow asserts.
 pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0@sha256:f9cff8455f3af427d054d82e21ef46c50892e2732bfd5b4e611193d832040804";
 
-/// Kernel table id for the transparent return path (sidecar installs the
-/// `ip rule fwmark -> table` entry; nft marks the packets).
+/// Kernel routing-table id for the transparent return path. Host-side
+/// duty (never the sidecar's): converge ensure and boot replay install
+/// `ip rule fwmark SNI_MARK lookup SNI_MARK_TABLE` plus a default route
+/// via the generation proxy IP in this table, and read both back. The
+/// nft table only marks the packets; the sidecar only claims them inside
+/// the pod.
 pub const SNI_MARK_TABLE: u32 = 100;
 
 /// nft fwmark for transparent backend traffic.
@@ -54,11 +58,10 @@ pub const SNI_RUN_DIR: &str = "/run/dxp4800/sni-proxy";
 pub const SNI_TABLE: &str = "dxp4800_sni";
 
 /// nft family of the proxy table. `ip`, not `inet`: every match and
-/// action in the table is IPv4-only, and the transparent return path's
-/// `fwd` statement is rejected in `inet` on the target kernels
-/// (`Error: unsupported family`), while `dnat to <v4>` there would need a
-/// `dnat ip` disambiguator. The entry table stays `inet`; only the SNI
-/// table (whose content is provably v4-only) uses `ip`.
+/// action in the table is IPv4-only, and bare `dnat to <v4>` is rejected
+/// in `inet` on the target kernels (it would need a `dnat ip`
+/// disambiguator). The entry table stays `inet`; only the SNI table
+/// (whose content is provably v4-only) uses `ip`.
 pub const SNI_FAMILY: &str = "ip";
 
 /// Pod-netns nft table owned by the divert sidecar (TPROXY divert for
@@ -508,12 +511,14 @@ pub fn render_haproxy_cfg(
 /// the client source (`usesrc`), so backend replies are addressed to a
 /// foreign client and must re-enter the proxy pod — never be forwarded
 /// out with a spoofed source. The mangle rule marks transparent backend
-/// egress and forwards it to the generation proxy IP (the mark survives
-/// the veth crossing); inside the pod, the sidecar's TPROXY rule claims
-/// marked packets for HAProxy's transparent listener. Host-side policy
-/// routing tables are deliberately not used: the whole return path is
-/// expressed in this one file, applied and read back atomically with
-/// the DNAT view.
+/// egress here (the mark survives the veth crossing); host policy routing
+/// (`fwmark -> table SNI_MARK_TABLE`, installed and read back by converge
+/// ensure and boot replay beside this table) steers marked packets to the
+/// generation proxy IP, where the sidecar's TPROXY rule claims them for
+/// HAProxy's transparent listener. An nft `fwd` statement cannot do this
+/// job: it is rejected outside the netdev family (`unsupported family`
+/// in both `inet` and `ip` on the target kernels), so delivery steering
+/// lives in the host routing table, not in this file.
 pub fn render_sni_nft(
     routes: &[SniRoute],
     lan_ips: &[String],
@@ -552,18 +557,24 @@ pub fn render_sni_nft(
         "    iifname != \"{bridge_ifname}\" tcp dport 443 dnat to {proxy_ip}:443\n"
     ));
     out.push_str("  }\n");
-    // Transparent return divert (mangle runs before dstnat): backend
-    // egress addressed to the foreign client is marked and forwarded to
-    // the generation proxy pod, where the sidecar TPROXY rule claims it
-    // for HAProxy's transparent listener. Forwarding without this rule
-    // would leak replies with a spoofed source straight to the client.
+    // Transparent return mark (mangle runs before dstnat): backend
+    // egress addressed to the foreign client is marked for the host
+    // fwmark policy route (see the render doc: `fwd` cannot steer this
+    // in `ip`/`inet`, so converge installs `fwmark -> table` + a default
+    // via the proxy IP and reads both back). Without the mark the replies
+    // would route out with a spoofed source straight to the client.
     if !transparent_ips.is_empty() {
         out.push_str(
             "  chain mangle_in {\n    type filter hook prerouting priority mangle; policy accept;\n",
         );
         for ip in &transparent_ips {
+            // No iifname gate: a routed packet's ingress interface is the
+            // bridge PORT (br-xxx), never the bridge device itself, so an
+            // `iifname "<bridge>"` match would never fire. The
+            // backend-IP + sport-443 match is the scoping (generation
+            // container IPs are unique per generation).
             out.push_str(&format!(
-                "    iifname \"{bridge_ifname}\" ip saddr {ip} tcp sport 443 meta mark set {SNI_MARK} fwd to {proxy_ip}\n"
+                "    ip saddr {ip} tcp sport 443 meta mark set {SNI_MARK}\n"
             ));
         }
         out.push_str("  }\n");
@@ -591,18 +602,25 @@ pub fn render_sni_nft(
     for r in routes {
         backends.insert((r.container_ip.as_str(), "tcp", r.port));
     }
+    // No iifname/oifname gates on these rules: routed packets carry
+    // the bridge PORT as ingress/egress interface, never the bridge
+    // device, so a `"<bridge>"` interface match would never fire. The
+    // generation's slot IPs scope the rules instead (unique per
+    // generation). The chain keeps `policy accept` regardless, so an
+    // unmatched packet still flows; these rules name the committed
+    // proxy flows explicitly.
     out.push_str(
         "  chain forward {\n    type filter hook forward priority filter - 10; policy accept;\n",
     );
     out.push_str(&format!(
-        "    oifname \"{bridge_ifname}\" ip daddr {proxy_ip} tcp dport 443 ct state established,related,new accept\n"
+        "    ip daddr {proxy_ip} tcp dport 443 ct state established,related,new accept\n"
     ));
     out.push_str(&format!(
-        "    iifname \"{bridge_ifname}\" ip saddr {proxy_ip} tcp sport 443 ct state established,related accept\n"
+        "    ip saddr {proxy_ip} tcp sport 443 ct state established,related accept\n"
     ));
     for (ip, proto, port) in &backends {
         out.push_str(&format!(
-            "    iifname \"{bridge_ifname}\" ip saddr {ip} {proto} sport {port} ct state established,related accept\n"
+            "    ip saddr {ip} {proto} sport {port} ct state established,related accept\n"
         ));
     }
     out.push_str("  }\n}\n");
@@ -962,8 +980,24 @@ mod tests {
             "transparent return divert lives in a mangle chain"
         );
         assert!(
-            nft.contains("ip saddr 10.89.1.42 tcp sport 443 meta mark set 0x1 fwd to 10.89.9.43"),
-            "backend egress is marked and forwarded to the proxy pod"
+            nft.contains("ip saddr 10.89.1.42 tcp sport 443 meta mark set 0x1"),
+            "backend egress is marked for the host fwmark policy route"
+        );
+        assert!(
+            !nft.contains("fwd to"),
+            "no nft fwd: unsupported outside netdev; delivery is policy routing: {nft}"
+        );
+        // Routed packets carry the bridge PORT as interface, never the
+        // bridge device: a positive `"<bridge>"` interface match would be
+        // dead text (the WAN rule's `!=` form is the only interface
+        // match, and it is correct: WAN NICs are never bridge ports).
+        assert!(
+            !nft.contains("iifname \"dxp4800br0\""),
+            "no dead positive iifname bridge match: {nft}"
+        );
+        assert!(
+            !nft.contains("oifname \"dxp4800br0\""),
+            "no dead positive oifname bridge match: {nft}"
         );
         for line in nft.lines().filter(|l| l.contains("mark set 0x1")) {
             assert!(

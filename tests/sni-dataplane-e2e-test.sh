@@ -6,7 +6,8 @@
 # nft table, runs REAL HAProxy (distro package; the rendered config is
 # byte-identical to production) plus a fixture TLS backend, and drives
 # traffic through the path a client would take:
-#   LAN client -> SNI 443 reachability with transparent real-IP read-back,
+#   LAN client -> SNI 443 reachability with transparent real-IP read-back
+#   (host fwmark policy route + pod TPROXY divert, both read back),
 #   bucket wildcard routing, WAN->lan-only deny, unknown-SNI deny,
 #   no-SNI deny, PROXY-backend direct-connection deny, VIP path, and a
 #   proxy/backend generation switch with proxy-side drain counting.
@@ -55,6 +56,7 @@ FAIL=0
 HAPROXY_PIDS=""
 BACKEND_PID=""
 HOLD_PID=""
+DIVERT_PIDS=""
 
 ok() { echo "ok   - $*"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL - $*" >&2; FAIL=$((FAIL + 1)); }
@@ -74,6 +76,9 @@ cleanup() {
     [[ -n "${HOLD_PID}" ]] && kill "${HOLD_PID}" 2>/dev/null || true
     [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
     for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
+    for p in ${DIVERT_PIDS}; do kill "${p}" 2>/dev/null || true; done
+    ip rule del fwmark 0x1 table 100 2>/dev/null || true
+    ip route del default table 100 2>/dev/null || true
     sleep 1
     nft delete table ip dxp4800_sni 2>/dev/null || true
     for ns in snilan sniwan sniproxy sniproxy2 snibackend; do
@@ -199,17 +204,45 @@ ok "generation 1 rendered (proxy ${PROXY1_IP}, instance ${PROXY1_INST}) and pars
 ip netns exec sniproxy ip addr add "${PROXY1_IP}/16" dev sniproxy0
 ip netns exec snibackend ip addr add "${GW1}/16" dev snibackend0
 ip netns exec snibackend ip addr add "${PORTAL}/16" dev snibackend0
+# The backend's own gateway: transparent replies (daddr = foreign
+# client) must leave the backend netns toward the bridge, mirroring a
+# container backend whose default route points at the host.
+ip netns exec snibackend ip route add default via 10.89.0.1 || {
+    echo "FAIL - cannot set the backend default route" >&2
+    exit 1
+}
 
 # ---- apply the REAL nft table + backend + proxy -----------------------
 nft -f "${WORK}/gen1/nftables/dxp4800-sni.nft" || {
     echo "FAIL - applying the rendered sni nft table failed" >&2
     exit 1
 }
-nft list table ip dxp4800_sni | grep -q "fwd to ${PROXY1_IP}" || {
-    echo "FAIL - applied table lost the transparent return rule" >&2
+nft list table ip dxp4800_sni | grep -q "meta mark set 0x1" || {
+    echo "FAIL - applied table lost the transparent return mark rule" >&2
     exit 1
 }
-ok "rendered sni nft table applied with the transparent return rule"
+ok "rendered sni nft table applied with the transparent mark rule"
+# Host return steering (what converge ensure installs beside the table):
+# marked backend egress routes into the proxy pod. nft `fwd` cannot do
+# this (netdev-only on the target kernels), so the delivery lives here.
+ip rule del fwmark 0x1 table 100 2>/dev/null || true
+ip rule add fwmark 0x1 table 100 || {
+    echo "FAIL - cannot install the host fwmark rule" >&2
+    exit 1
+}
+ip route replace default via "${PROXY1_IP}" dev "${BR}" table 100 || {
+    echo "FAIL - cannot install the host return route" >&2
+    exit 1
+}
+ip rule show | grep -q "fwmark 0x1.*lookup 100" || {
+    echo "FAIL - host fwmark rule did not read back" >&2
+    exit 1
+}
+ip route show table 100 | grep -q "default via ${PROXY1_IP} dev ${BR}" || {
+    echo "FAIL - host return route did not read back" >&2
+    exit 1
+}
+ok "host fwmark rule + return route installed and read back"
 ip netns exec snibackend python3 "${BACKEND_PY}" --cert "${WORK}/cert.pem" \
     --key "${WORK}/key.pem" --transparent-ip "${GW1}" --portal-ip "${PORTAL}" \
     --log "${WORK}/backend.log" >/dev/null 2>&1 &
@@ -220,6 +253,28 @@ ip netns exec sniproxy unshare -m bash -c \
     >/dev/null 2>&1 &
 HAPROXY_PIDS="$!"
 sleep 2
+# Pod divert via the SHIPPED sidecar script (same artifact production
+# runs, executed in the proxy netns): installs the pod TPROXY rule plus
+# the pod fwmark policy route, reads both back, then waits. This is the
+# pod half the host must never touch.
+DIVERT_SH="${REPO_ROOT}/tools/tool-images/dxp4800-sni-divert.sh"
+ip netns exec sniproxy bash "${DIVERT_SH}" --pod-ip "${PROXY1_IP}" \
+    --mark 0x1 --table dxp4800_sni_pod >/dev/null 2>&1 &
+DIVERT_PIDS="$!"
+sleep 2
+ip netns exec sniproxy nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy to" || {
+    echo "FAIL - pod TPROXY divert rule did not read back" >&2
+    exit 1
+}
+ip netns exec sniproxy ip rule show | grep -q "fwmark 0x1" || {
+    echo "FAIL - pod fwmark policy rule did not read back" >&2
+    exit 1
+}
+ip netns exec sniproxy ip route show table 100 2>/dev/null | grep -q "local" || {
+    echo "FAIL - pod local table route did not read back" >&2
+    exit 1
+}
+ok "pod divert installed and read back (shipped sidecar path)"
 kill -0 "${BACKEND_PID}" 2>/dev/null || {
     echo "FAIL - fixture backend died at startup" >&2
     exit 1
@@ -353,6 +408,27 @@ ip netns exec sniproxy2 unshare -m bash -c \
     >/dev/null 2>&1 &
 HAPROXY_PIDS="${HAPROXY_PIDS} $!"
 sleep 3
+# The return route converges to the new generation (what converge
+# ensure's `replace` does): stale default-via-old-proxy must be gone.
+ip route replace default via "${PROXY2_IP}" dev "${BR}" table 100 || {
+    echo "FAIL - cannot converge the return route to generation 2" >&2
+    exit 1
+}
+if ip route show table 100 | grep -q "default via ${PROXY2_IP} dev ${BR}"; then
+    ok "return route converged to generation 2 (stale proxy IP gone)"
+else
+    echo "FAIL - return route still points at the old proxy IP" >&2
+    exit 1
+fi
+ip netns exec sniproxy2 bash "${DIVERT_SH}" --pod-ip "${PROXY2_IP}" \
+    --mark 0x1 --table dxp4800_sni_pod >/dev/null 2>&1 &
+DIVERT_PIDS="${DIVERT_PIDS} $!"
+sleep 2
+ip netns exec sniproxy2 nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy to" || {
+    echo "FAIL - generation 2 pod divert did not read back" >&2
+    exit 1
+}
+ok "generation 2 pod divert installed and read back"
 # New connections land on generation 2's backend.
 if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
     --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then

@@ -645,6 +645,10 @@ fn apply_closed_sni_view_live(old_gen: Option<&Path>) -> Result<(), String> {
     }
     super::sni_proxy::verify_sni_nft_present()
         .map_err(|e| format!("{e}; live sni table could not be read back after close"))?;
+    // The rebuilt DNAT points at this generation's proxy IP: steer marked
+    // egress there too (no-op for proxy-only files).
+    super::sni_proxy::ensure_sni_return_for_file(crate::entry::BRIDGE_INTERFACE_NAME, &sni_path)
+        .map_err(|e| format!("{e}; live sni return path could not be ensured after close"))?;
     Ok(())
 }
 

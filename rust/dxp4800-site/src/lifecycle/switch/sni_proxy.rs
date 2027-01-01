@@ -155,6 +155,254 @@ fn ensure_sni_vip_on(ip_bin: &str, bridge: &str, vip: &str) -> Result<(), String
     ))
 }
 
+/// Ensure the host return path for transparent backends (host-side duty;
+/// the pod sidecar never touches host routing). Marked backend egress
+/// (nft `meta mark set SNI_MARK`) is steered by `ip rule fwmark <mark>
+/// lookup SNI_MARK_TABLE` plus a default route via the generation proxy
+/// IP in that table; the pod sidecar's TPROXY rule claims the packets
+/// from there. An nft `fwd` statement cannot do this job (rejected
+/// outside the netdev family on the target kernels), so delivery steering
+/// lives in host routing, installed and read back beside the nft table.
+/// Idempotent: a present rule+route is left alone; `replace` (never bare
+/// `add`) converges a stale generation's route to this generation's
+/// proxy IP. Loud on any mismatch (fail-closed: without the return route,
+/// transparent replies would leak out with a spoofed source). Skipped
+/// when live host mutation is disabled.
+pub fn ensure_sni_return(bridge: &str, proxy_ip: &str) -> Result<(), String> {
+    if !super::live_nft_enabled() {
+        return Ok(());
+    }
+    ensure_sni_return_on(
+        &ip_bin(),
+        bridge,
+        proxy_ip,
+        crate::entry::sni::SNI_MARK,
+        crate::entry::sni::SNI_MARK_TABLE,
+    )
+}
+
+/// Run `ip` and return stdout, loud on spawn failure or nonzero exit.
+fn run_ip(ip_bin: &str, args: &[&str], what: &str) -> Result<String, String> {
+    let out = std::process::Command::new(ip_bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("sni return path {what} spawn failed ({ip_bin}): {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "sni return path {what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Testable core of the return-path ensure: always acts (no environment
+/// gate), so fixtures drive it with a fake `ip` script and no global
+/// state.
+fn ensure_sni_return_on(
+    ip_bin: &str,
+    bridge: &str,
+    proxy_ip: &str,
+    mark: &str,
+    table: u32,
+) -> Result<(), String> {
+    if bridge.is_empty() || proxy_ip.is_empty() {
+        return Err(
+            "sni return path needs a bridge and a proxy IP; refusing a blind install".to_string(),
+        );
+    }
+    let table_s = table.to_string();
+    if !return_rule_present(
+        &run_ip(ip_bin, &["rule", "show"], "rule readback")?,
+        mark,
+        table,
+    ) {
+        run_ip(
+            ip_bin,
+            &["rule", "add", "fwmark", mark, "table", &table_s],
+            "fwmark rule install",
+        )?;
+    }
+    if !return_route_present(
+        &run_ip(
+            ip_bin,
+            &["route", "show", "table", &table_s],
+            "route readback",
+        )?,
+        proxy_ip,
+        bridge,
+    ) {
+        run_ip(
+            ip_bin,
+            &[
+                "route", "replace", "default", "via", proxy_ip, "dev", bridge, "table", &table_s,
+            ],
+            "return route install",
+        )?;
+    }
+    // Read both back: a silent no-op install must not pass.
+    if !return_rule_present(
+        &run_ip(ip_bin, &["rule", "show"], "rule re-readback")?,
+        mark,
+        table,
+    ) {
+        return Err(format!(
+            "sni fwmark rule (fwmark {mark} lookup {table}) did not read back (loud: transparent replies would leak)"
+        ));
+    }
+    if !return_route_present(
+        &run_ip(
+            ip_bin,
+            &["route", "show", "table", &table_s],
+            "route re-readback",
+        )?,
+        proxy_ip,
+        bridge,
+    ) {
+        return Err(format!(
+            "sni return route (default via {proxy_ip} dev {bridge} table {table}) did not read back (loud: transparent replies would leak)"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a fwmark token as u32, accepting the hex form `ip` prints
+/// (`0x1`) and plain decimal. `None` for anything else (never panics on
+/// unexpected rule output).
+fn parse_mark(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(h, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// True when `ip rule show` carries `fwmark <mark> ... lookup <table>`.
+fn return_rule_present(show: &str, mark: &str, table: u32) -> bool {
+    let want = parse_mark(mark);
+    show.lines().any(|l| {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        let got_mark = t
+            .iter()
+            .position(|w| *w == "fwmark")
+            .and_then(|i| t.get(i + 1))
+            .and_then(|s| parse_mark(s));
+        let got_table = t
+            .iter()
+            .position(|w| *w == "lookup")
+            .and_then(|i| t.get(i + 1))
+            .and_then(|s| s.parse::<u32>().ok());
+        want.is_some() && got_mark == want && got_table == Some(table)
+    })
+}
+
+/// True when `ip route show table <table>` carries
+/// `default via <proxy_ip> dev <bridge>` (extra flags tolerated).
+fn return_route_present(show: &str, proxy_ip: &str, bridge: &str) -> bool {
+    show.lines().any(|l| {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        t.first() == Some(&"default")
+            && t.windows(2).any(|w| w[0] == "via" && w[1] == proxy_ip)
+            && t.windows(2).any(|w| w[0] == "dev" && w[1] == bridge)
+    })
+}
+
+/// Clear the host return path (the fwmark rule and this table's default
+/// route only; other tables and other routes are untouched). Missing
+/// pieces are clean (already cleared / first boot); a piece that is
+/// still present after its delete is loud. Skipped when live host
+/// mutation is disabled.
+pub fn clear_sni_return() -> Result<(), String> {
+    if !super::live_nft_enabled() {
+        return Ok(());
+    }
+    clear_sni_return_on(
+        &ip_bin(),
+        crate::entry::sni::SNI_MARK,
+        crate::entry::sni::SNI_MARK_TABLE,
+    )
+}
+
+/// Testable core of the return-path clear: always acts (no environment
+/// gate) so fixtures drive it with a fake `ip` script.
+fn clear_sni_return_on(ip_bin: &str, mark: &str, table: u32) -> Result<(), String> {
+    let table_s = table.to_string();
+    // Delete, tolerating an already-absent piece; fail only when the
+    // piece is still verifiably present afterwards.
+    if run_ip(
+        ip_bin,
+        &["rule", "del", "fwmark", mark, "table", &table_s],
+        "fwmark rule delete",
+    )
+    .is_err()
+        && return_rule_present(
+            &run_ip(ip_bin, &["rule", "show"], "rule re-readback")?,
+            mark,
+            table,
+        )
+    {
+        return Err(format!(
+            "sni fwmark rule (fwmark {mark} lookup {table}) survived its delete (loud: stale steering would hijack marked egress)"
+        ));
+    }
+    if run_ip(
+        ip_bin,
+        &["route", "del", "default", "table", &table_s],
+        "return route delete",
+    )
+    .is_err()
+        && !run_ip(
+            ip_bin,
+            &["route", "show", "table", &table_s],
+            "route re-readback",
+        )?
+        .lines()
+        .all(|l| !l.split_whitespace().any(|w| w == "default"))
+    {
+        return Err(format!(
+            "sni return route (table {table} default) survived its delete (loud: stale steering would hijack marked egress)"
+        ));
+    }
+    Ok(())
+}
+
+/// First `dnat to <ip>:443` target in a rendered sni nft file: the
+/// generation proxy IP the ingress DNAT (and the return route) points at.
+/// One generation renders one proxy IP across all its DNAT lines. `None`
+/// when the file carries no DNAT target.
+fn sni_proxy_ip_from_nft(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some((_, rest)) = line.split_once("dnat to ") {
+            let ip = rest.split(':').next().unwrap_or("").trim();
+            if !ip.is_empty() && ip.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Ensure the return path for an applied sni nft file: no-op when the
+/// file carries no mark rules (proxy-only generation needs no steering);
+/// otherwise the route points at the file's own DNAT target. Used by
+/// rollback and close re-apply, which hold the file but not the spec.
+pub(crate) fn ensure_sni_return_for_file(bridge: &str, path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("sni return path: cannot read {}: {e}", path.display()))?;
+    if !text.contains("meta mark set") {
+        return Ok(());
+    }
+    match sni_proxy_ip_from_nft(&text) {
+        Some(ip) => ensure_sni_return(bridge, &ip),
+        None => Err(format!(
+            "sni nft {} marks transparent egress but carries no dnat target; cannot steer the return path",
+            path.display()
+        )),
+    }
+}
+
 /// Prove the DNAT target exists: TCP-connect to the generation proxy IP
 /// before the sni table flips traffic at it. Bounded startup probe
 /// (deadline, 1s cadence): this is a one-shot readiness gate, not a
@@ -237,6 +485,12 @@ pub fn ensure_sni_proxy(
     // Host-side address duty (never the sidecar's): the VIP must exist
     // on the bridge before traffic is steered at the proxy.
     ensure_sni_vip(crate::entry::BRIDGE_INTERFACE_NAME)?;
+    // Host-side return duty (never the sidecar's): transparent backend
+    // egress must route back into this generation's pod, or replies leak
+    // with a spoofed source. Proxy-only generations need no steering.
+    if state.has_transparent {
+        ensure_sni_return(crate::entry::BRIDGE_INTERFACE_NAME, &state.ip)?;
+    }
     // Prove the DNAT target exists: the committed sni table points 443
     // at this IP, so a silent dead listener would darken 443. Loud here
     // rolls the switch back with the old tables live instead.
@@ -295,6 +549,10 @@ pub fn rollback_sni_nft(
             verify_sni_nft_present().map_err(|e| {
                 format!("{e}; live sni table could not be read back after rollback")
             })?;
+            // The old DNAT points at the old proxy IP: steer marked
+            // egress back there too, or the rolled-back transparent path
+            // leaks. No-op for proxy-only files.
+            ensure_sni_return_for_file(crate::entry::BRIDGE_INTERFACE_NAME, path)?;
             Ok(())
         }
         // The old generation carried no sni view: clear live only when
@@ -304,7 +562,10 @@ pub fn rollback_sni_nft(
     }
 }
 
-/// Clear the live sni table (SNI removed or full close).
+/// Clear the live sni view (SNI removed or full close): the nft table
+/// plus the host return-path rule/route (a stale default-via-old-proxy
+/// would hijack marked egress after the DNAT is gone). Both halves clear
+/// together so no part of one generation's steering can linger.
 pub fn clear_sni_nft_table() -> Result<(), String> {
     if !super::live_nft_enabled() {
         return Ok(());
@@ -315,6 +576,9 @@ pub fn clear_sni_nft_table() -> Result<(), String> {
     )
     .map_err(|e| {
         format!("closed sni live clear failed ({e}); the file pair is gone but live still carries the pre-close sni view")
+    })?;
+    clear_sni_return().map_err(|e| {
+        format!("closed sni return-path clear failed ({e}); the nft table is gone but marked egress still steers at a dead proxy")
     })
 }
 
@@ -697,6 +961,186 @@ mod tests {
         .expect_err("spawn failure must be loud");
         assert!(err.contains("spawn failed"), "loud spawn failure: {err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fake `ip` for the return path: answers `rule show` and
+    /// `route show table <id>` from state files, applies `rule add/del`
+    /// and `route replace/del` to them, and logs every argv line.
+    fn write_fake_ip_return(dir: &Path, name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let bin = dir.join(name);
+        let log = dir.join(format!("{name}.log"));
+        let rules = dir.join(format!("{name}.rules"));
+        let routes = dir.join(format!("{name}.routes"));
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nLOG=\"{log}\"\nRULES=\"{rules}\"\nROUTES=\"{routes}\"\n\
+                echo \"ip $*\" >> \"$LOG\"\ntouch \"$RULES\" \"$ROUTES\"\n\
+                if [ \"$1\" = \"rule\" ] && [ \"$2\" = \"show\" ]; then cat \"$RULES\"; exit 0; fi\n\
+                if [ \"$1\" = \"rule\" ] && [ \"$2\" = \"add\" ]; then echo \"0: from all fwmark $4 lookup $6\" >> \"$RULES\"; exit 0; fi\n\
+                if [ \"$1\" = \"rule\" ] && [ \"$2\" = \"del\" ]; then grep -v \"fwmark $4 lookup $6\" \"$RULES\" > \"$RULES.tmp\" && mv \"$RULES.tmp\" \"$RULES\"; exit 0; fi\n\
+                if [ \"$1\" = \"route\" ] && [ \"$2\" = \"show\" ]; then cat \"$ROUTES\"; exit 0; fi\n\
+                if [ \"$1\" = \"route\" ] && [ \"$2\" = \"replace\" ]; then grep -v \"^default \" \"$ROUTES\" > \"$ROUTES.tmp\"; echo \"default via $5 dev $7\" >> \"$ROUTES.tmp\" && mv \"$ROUTES.tmp\" \"$ROUTES\"; exit 0; fi\n\
+                if [ \"$1\" = \"route\" ] && [ \"$2\" = \"del\" ]; then grep -v \"^default \" \"$ROUTES\" > \"$ROUTES.tmp\" && mv \"$ROUTES.tmp\" \"$ROUTES\"; exit 0; fi\n\
+                exit 0\n",
+                log = log.display(),
+                rules = rules.display(),
+                routes = routes.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        (bin, log, rules, routes)
+    }
+
+    #[test]
+    fn return_path_installs_rule_and_route_and_reads_them_back() {
+        let root = std::env::temp_dir().join(format!("dxp4800-sni-ret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (fake, log, rules, routes) = write_fake_ip_return(&root, "ip-ret");
+        let fake = fake.to_str().unwrap();
+        // Absent: both halves install.
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", "0x1", 100)
+            .expect("return ensure must install");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("rule add fwmark 0x1 table 100"),
+            "missing fwmark rule must be installed: {calls}"
+        );
+        assert!(
+            calls.contains("route replace default via 10.89.9.43 dev dxp4800br0 table 100"),
+            "missing return route must be installed: {calls}"
+        );
+        assert!(
+            std::fs::read_to_string(&rules)
+                .unwrap()
+                .contains("fwmark 0x1 lookup 100"),
+            "rule must read back"
+        );
+        assert!(
+            std::fs::read_to_string(&routes)
+                .unwrap()
+                .contains("default via 10.89.9.43 dev dxp4800br0"),
+            "route must read back"
+        );
+        // Present: idempotent, no second install.
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", "0x1", 100)
+            .expect("present return path is a no-op");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.matches("rule add").count(),
+            1,
+            "present rule must not be re-added: {calls}"
+        );
+        assert_eq!(
+            calls.matches("route replace").count(),
+            1,
+            "present route must not be re-installed: {calls}"
+        );
+        // Stale route (old generation's proxy IP) converges to this one.
+        std::fs::write(&routes, "default via 10.89.9.99 dev dxp4800br0\n").unwrap();
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", "0x1", 100)
+            .expect("stale route must converge");
+        let routes_text = std::fs::read_to_string(&routes).unwrap();
+        assert!(
+            routes_text.contains("default via 10.89.9.43 dev dxp4800br0"),
+            "route must converge to the new proxy IP: {routes_text}"
+        );
+        assert!(
+            !routes_text.contains("10.89.9.99"),
+            "stale proxy IP must be gone: {routes_text}"
+        );
+        // Blind installs and dead binaries are loud.
+        ensure_sni_return_on(fake, "", "10.89.9.43", "0x1", 100).expect_err("empty bridge is loud");
+        ensure_sni_return_on(fake, "dxp4800br0", "", "0x1", 100)
+            .expect_err("empty proxy IP is loud");
+        ensure_sni_return_on(
+            "/nonexistent-ip-binary",
+            "dxp4800br0",
+            "10.89.9.43",
+            "0x1",
+            100,
+        )
+        .expect_err("spawn failure is loud");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn return_path_clear_is_surgical_and_idempotent() {
+        let root = std::env::temp_dir().join(format!("dxp4800-sni-retclr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (fake, _log, rules, routes) = write_fake_ip_return(&root, "ip-retclr");
+        let fake = fake.to_str().unwrap();
+        // Seed the SNI pieces plus unrelated entries sharing table 100.
+        std::fs::write(
+            &rules,
+            "0: from all fwmark 0x1 lookup 100\n32766: from all lookup main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &routes,
+            "default via 10.89.9.43 dev dxp4800br0\n10.0.0.0/8 dev eth0\n",
+        )
+        .unwrap();
+        clear_sni_return_on(fake, "0x1", 100).expect("clear must succeed");
+        let rules_text = std::fs::read_to_string(&rules).unwrap();
+        let routes_text = std::fs::read_to_string(&routes).unwrap();
+        assert!(
+            !rules_text.contains("fwmark 0x1"),
+            "fwmark rule must be gone: {rules_text}"
+        );
+        assert!(
+            rules_text.contains("lookup main"),
+            "unrelated rules must survive: {rules_text}"
+        );
+        assert!(
+            !routes_text.lines().any(|l| l.starts_with("default ")),
+            "default route must be gone: {routes_text}"
+        );
+        assert!(
+            routes_text.contains("10.0.0.0/8 dev eth0"),
+            "unrelated routes must survive: {routes_text}"
+        );
+        // Already clear: clean no-op, never an error.
+        clear_sni_return_on(fake, "0x1", 100).expect("second clear is clean");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn return_path_parsers_match_real_ip_output() {
+        // Real `ip rule show` / `ip route show table` shapes.
+        let rules = "0:\tfrom all lookup local\n32765:\tfrom all fwmark 0x1 lookup 100\n32766:\tfrom all lookup main\n";
+        assert!(return_rule_present(rules, "0x1", 100));
+        assert!(!return_rule_present(rules, "0x1", 101));
+        assert!(!return_rule_present(rules, "0x2", 100));
+        assert!(!return_rule_present(
+            "32766:\tfrom all lookup main\n",
+            "0x1",
+            100
+        ));
+        let routes = "default via 10.89.9.43 dev dxp4800br0\n";
+        assert!(return_route_present(routes, "10.89.9.43", "dxp4800br0"));
+        assert!(!return_route_present(routes, "10.89.9.99", "dxp4800br0"));
+        assert!(!return_route_present(routes, "10.89.9.43", "eth0"));
+        assert!(!return_route_present("", "10.89.9.43", "dxp4800br0"));
+        // Decimal mark forms compare by value, never by string.
+        assert!(return_rule_present(
+            "0: from all fwmark 1 lookup 100\n",
+            "0x1",
+            100
+        ));
+        // DNAT target parsing takes the first generation proxy IP.
+        let nft = "    ip daddr 1.2.3.4 tcp dport 443 dnat to 10.89.9.43:443\n    ip daddr 5.6.7.8 tcp dport 443 dnat to 10.89.9.43:443\n";
+        assert_eq!(sni_proxy_ip_from_nft(nft).as_deref(), Some("10.89.9.43"));
+        assert!(sni_proxy_ip_from_nft("table ip t { }").is_none());
     }
 
     #[test]
