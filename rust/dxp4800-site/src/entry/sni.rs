@@ -56,6 +56,13 @@ pub const SNI_RUN_DIR: &str = "/run/dxp4800/sni-proxy";
 
 /// nft table owned by the proxy path (applied beside `dxp4800_entry`).
 pub const SNI_TABLE: &str = "dxp4800_sni";
+// NOTE: an earlier revision also owned a pod-netns nft table
+// (`dxp4800_sni_pod`) for a TPROXY divert. It is gone: TPROXY diverts
+// to a listening socket while a backend reply belongs to the already
+// open backend-leg socket (misdelivery), and the mark it matched on
+// does not survive into the pod. The pod now delivers locally by
+// source-scoped policy routing (`ip rule from`), which needs no nft
+// table at all.
 
 /// nft family of the proxy table. `ip`, not `inet`: every match and
 /// action in the table is IPv4-only, and bare `dnat to <v4>` is rejected
@@ -63,11 +70,6 @@ pub const SNI_TABLE: &str = "dxp4800_sni";
 /// disambiguator). The entry table stays `inet`; only the SNI table
 /// (whose content is provably v4-only) uses `ip`.
 pub const SNI_FAMILY: &str = "ip";
-
-/// Pod-netns nft table owned by the divert sidecar (TPROXY divert for
-/// marked backend returns). Installed and read back inside the pod only;
-/// the host never touches this table.
-pub const SNI_POD_TABLE: &str = "dxp4800_sni_pod";
 
 /// Slot IPs are dynamically allocated per generation: the proxy takes a
 /// per-instance bridge IP (never the VIP, never fixed). Mark next-hop,

@@ -7,7 +7,8 @@
 # byte-identical to production) plus a fixture TLS backend, and drives
 # traffic through the path a client would take:
 #   LAN client -> SNI 443 reachability with transparent real-IP read-back
-#   (host fwmark policy route + pod TPROXY divert, both read back),
+#   (host fwmark policy route + pod source-scoped return route, both
+#   read back),
 #   bucket wildcard routing, WAN->lan-only deny, unknown-SNI deny,
 #   no-SNI deny, PROXY-backend direct-connection deny, VIP path, and a
 #   proxy/backend generation switch with proxy-side drain counting.
@@ -286,20 +287,28 @@ ip netns exec sniproxy unshare -m bash -c \
 HAPROXY_PIDS="$!"
 sleep 2
 # Pod divert via the SHIPPED sidecar script (same artifact production
-# runs, executed in the proxy netns): installs the pod TPROXY rule plus
-# the pod fwmark policy route, reads both back, then waits. This is the
-# pod half the host must never touch.
+# runs, executed in the proxy netns): installs the pod return route
+# (from-scoped policy rule into a local table, so backend replies are
+# delivered to the proxy's open backend-leg socket), reads it back,
+# then waits. This is the pod half the host must never touch. No TPROXY
+# here by design: TPROXY diverts to a listening socket while a reply
+# belongs to an already-open socket.
 DIVERT_SH="${REPO_ROOT}/tools/tool-images/dxp4800-sni-divert.sh"
-ip netns exec sniproxy bash "${DIVERT_SH}" --pod-ip "${PROXY1_IP}" \
-    --backend-ip "${GW1}" --table dxp4800_sni_pod >"${WORK}/divert1.log" 2>&1 &
+ip netns exec sniproxy bash "${DIVERT_SH}" \
+    --backend-ip "${GW1}" >"${WORK}/divert1.log" 2>&1 &
 DIVERT_PIDS="$!"
 sleep 2
-if ! ip netns exec sniproxy nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy"; then
-    echo "FAIL - pod TPROXY divert rule did not read back" >&2
+if ! ip netns exec sniproxy ip rule show 2>/dev/null | grep -q "from ${GW1}.*lookup 100"; then
+    echo "FAIL - pod return rule did not read back" >&2
     echo "--- divert1.log ---" >&2
     cat "${WORK}/divert1.log" >&2 || true
-    echo "--- pod ruleset ---" >&2
-    ip netns exec sniproxy nft list ruleset 2>&1 | head -n 20 >&2 || true
+    echo "--- pod rules/routes ---" >&2
+    ip netns exec sniproxy ip rule show >&2 || true
+    ip netns exec sniproxy ip route show table 100 >&2 || true
+    exit 1
+fi
+if ! ip netns exec sniproxy ip route show table 100 2>/dev/null | grep -q "local"; then
+    echo "FAIL - pod local table route did not read back" >&2
     exit 1
 fi
 ok "pod divert installed and read back (shipped sidecar path)"
@@ -540,12 +549,16 @@ else
     echo "FAIL - return route still points at the old proxy IP" >&2
     exit 1
 fi
-ip netns exec sniproxy2 bash "${DIVERT_SH}" --pod-ip "${PROXY2_IP}" \
-    --backend-ip "${GW2}" --table dxp4800_sni_pod >/dev/null 2>&1 &
+ip netns exec sniproxy2 bash "${DIVERT_SH}" \
+    --backend-ip "${GW2}" >/dev/null 2>&1 &
 DIVERT_PIDS="${DIVERT_PIDS} $!"
 sleep 2
-ip netns exec sniproxy2 nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy" || {
+ip netns exec sniproxy2 ip rule show 2>/dev/null | grep -q "from ${GW2}.*lookup 100" || {
     echo "FAIL - generation 2 pod divert did not read back" >&2
+    exit 1
+}
+ip netns exec sniproxy2 ip route show table 100 2>/dev/null | grep -q "local" || {
+    echo "FAIL - generation 2 pod local route did not read back" >&2
     exit 1
 }
 ok "generation 2 pod divert installed and read back"

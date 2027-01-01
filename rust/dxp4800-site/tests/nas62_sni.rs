@@ -361,14 +361,12 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         "no host ARP from the pod: VIP/ARP are host-side duties"
     );
     assert!(
-        blob.contains(
-            "--pod-ip 10.89.9.43 --backend-ip 10.89.1.42 --backend-ip 10.89.1.43 --table dxp4800_sni_pod"
-        ),
-        "sidecar only receives pod-netns install targets (backend sources, never a mark: marks do not survive into the pod)"
+        blob.contains("--backend-ip 10.89.1.42 --backend-ip 10.89.1.43"),
+        "sidecar only receives pod-netns install targets (backend sources, never a mark or table: the pod matches source addresses with plain routing, and marks do not survive into the pod)"
     );
     assert!(
-        !blob.contains("--mark"),
-        "no mark reaches the sidecar: the pod matches backend source addresses"
+        !blob.contains("--pod-ip") && !blob.contains("--table") && !blob.contains("--mark"),
+        "no pod IP, nft table or mark reaches the sidecar"
     );
     assert!(
         !blob.contains("--proxy-vip") && !blob.contains("--bridge"),
