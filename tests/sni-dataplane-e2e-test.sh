@@ -578,6 +578,34 @@ fi
 # held session keeps draining through the old pod. This python splice is
 # the file-level mirror of rust merge_sni_marks (unit-tested there);
 # the applied artifact is validated before it goes live.
+STATDUMP_PY="${WORK}/statdump.py"
+cat >"${STATDUMP_PY}" <<'PYEOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sys.argv[1])
+def read_all():
+    d = b""
+    s.settimeout(2)
+    while True:
+        try:
+            c = s.recv(65536)
+        except socket.timeout:
+            break
+        if not c:
+            break
+        d += c
+    return d.decode("latin1", "replace")
+s.sendall(b"show stat\n")
+for ln in read_all().splitlines():
+    cols = ln.split(",")
+    if len(cols) > 4 and (cols[1] == "gw" or (cols[0] == "be_gw" and cols[1] == "FRONTEND")):
+        print("STAT " + ln)
+s.sendall(b"show sess\n")
+for ln in read_all().splitlines():
+    if "age=" in ln or ln.startswith("0x"):
+        print("SESS " + ln[:200])
+PYEOF
 MERGE_PY="${WORK}/merge.py"
 cat >"${MERGE_PY}" <<'PYEOF'
 import sys
@@ -753,6 +781,8 @@ else
     bad "old proxy did not drain (scur=${S1})"
     echo "--- drain forensics: hold-client processes still alive ---" >&2
     ps -ef | grep "[s]ni-dataplane-client" >&2 || echo "(none)" >&2
+    echo "--- drain forensics: be_gw stat rows + session ages ---" >&2
+    python3 "${STATDUMP_PY}" "${WORK}/sock-${PROXY1_INST}/admin.sock" >&2 || true
 fi
 # Prune the stopped generation (production: stop_sni_proxy then
 # prune_sni_return_to_current): the old pod goes down, its host
