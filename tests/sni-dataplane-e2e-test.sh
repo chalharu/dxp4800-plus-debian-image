@@ -714,7 +714,10 @@ else
 fi
 # Release the held session: the old proxy must drain to zero. One
 # zero is not proof (a sampling gap between close and reap also reads
-# zero once), so the drain needs TWO consecutive zeros.
+# zero once), so the drain needs TWO consecutive zeros. Kill the actual
+# python client: HOLD_PID is the `ip netns exec` wrapper, and killing
+# only the wrapper would orphan the client with the session still held.
+pkill -f "sni-dataplane-client.py.*--hold" 2>/dev/null || true
 kill "${HOLD_PID}" 2>/dev/null || true
 HOLD_PID=""
 DRAINED=0
