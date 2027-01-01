@@ -254,9 +254,9 @@ ok "host fwmark rule + return route installed and read back"
 nft add table ip e2edbg
 nft add chain ip e2edbg pre '{ type filter hook prerouting priority -152; policy accept; }'
 nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 counter
-nft add chain ip e2edbg fwd '{ type filter hook forward priority -11; policy accept; }'
-nft add rule ip e2edbg fwd ip daddr "${PROXY1_IP}" counter
-nft add rule ip e2edbg fwd ip saddr "${GW1}" tcp sport 443 counter
+nft add chain ip e2edbg fw '{ type filter hook forward priority -11; policy accept; }'
+nft add rule ip e2edbg fw ip daddr "${PROXY1_IP}" counter
+nft add rule ip e2edbg fw ip saddr "${GW1}" tcp sport 443 counter
 ip netns exec sniproxy nft add table ip e2edbg
 ip netns exec sniproxy nft add chain ip e2edbg pre '{ type filter hook prerouting priority -151; policy accept; }'
 ip netns exec sniproxy nft add rule ip e2edbg pre meta mark 0x1 counter
