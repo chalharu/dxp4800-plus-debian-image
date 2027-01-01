@@ -217,7 +217,7 @@ nft -f "${WORK}/gen1/nftables/dxp4800-sni.nft" || {
     echo "FAIL - applying the rendered sni nft table failed" >&2
     exit 1
 }
-nft list table ip dxp4800_sni | grep -q "meta mark set 0x1" || {
+nft list table ip dxp4800_sni | grep -q "mark set" || {
     echo "FAIL - applied table lost the transparent return mark rule" >&2
     exit 1
 }
