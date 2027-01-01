@@ -617,8 +617,13 @@ nft -f "${WORK}/gen2-merged.nft" || {
     exit 1
 }
 # Live truth after the flip: gen2 owns DNAT, both marks steer.
-# Every branch dumps the applied file and the live table: a mismatch
-# between them distinguishes a merge bug from an apply/read-back one.
+# Marks compare NUMERICALLY per backend (`$((0x..))`): the kernel
+# zero-pads `nft list` output (`0x01237b5b` for a rendered `0x1237b5b`),
+# so a literal string match would false-fail on padding. Every branch
+# dumps the applied file and the live table.
+sni_mark_for() {
+    grep "saddr $1 " <<<"$2" | sed -n 's/.*meta mark set \(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true
+}
 LIVE_SNI="$(nft list table ip dxp4800_sni 2>&1 || true)"
 if ! grep -q "dnat to ${PROXY2_IP}:443" <<<"${LIVE_SNI}"; then
     echo "FAIL - DNAT did not flip to generation 2" >&2
@@ -628,16 +633,18 @@ if ! grep -q "dnat to ${PROXY2_IP}:443" <<<"${LIVE_SNI}"; then
     echo "${LIVE_SNI}" >&2
     exit 1
 fi
-if ! grep -q "meta mark set ${MARK1_HEX}" <<<"${LIVE_SNI}"; then
-    echo "FAIL - old mark lost at the flip (held session would break)" >&2
+GOT_MARK1="$(sni_mark_for "${GW1}" "${LIVE_SNI}")"
+if [[ -z "${GOT_MARK1}" ]] || [[ "$(( GOT_MARK1 ))" -ne "${MARK1}" ]]; then
+    echo "FAIL - old mark lost at the flip (held session would break; got '${GOT_MARK1:-<none>}')" >&2
     echo "--- merged file applied ---" >&2
     cat "${WORK}/gen2-merged.nft" >&2 || true
     echo "--- live table ---" >&2
     echo "${LIVE_SNI}" >&2
     exit 1
 fi
-if ! grep -q "meta mark set ${MARK2_HEX}" <<<"${LIVE_SNI}"; then
-    echo "FAIL - new mark missing after the flip" >&2
+GOT_MARK2="$(sni_mark_for "${GW2}" "${LIVE_SNI}")"
+if [[ -z "${GOT_MARK2}" ]] || [[ "$(( GOT_MARK2 ))" -ne "${MARK2}" ]]; then
+    echo "FAIL - new mark missing after the flip (got '${GOT_MARK2:-<none>}')" >&2
     echo "--- merged file applied ---" >&2
     cat "${WORK}/gen2-merged.nft" >&2 || true
     echo "--- live table ---" >&2
@@ -751,15 +758,16 @@ nft -f "${WORK}/gen2/nftables/dxp4800-sni.nft" || {
 }
 LIVE_AFTER="$(nft list table ip dxp4800_sni 2>&1 || true)"
 RULES_AFTER="$(ip rule show 2>/dev/null || true)"
-if grep -q "meta mark set ${MARK1_HEX}" <<<"${LIVE_AFTER}"; then
+if [[ -n "$(sni_mark_for "${GW1}" "${LIVE_AFTER}")" ]]; then
     bad "old mark lines linger after prune (stale steering)"
 else
     ok "prune dropped the old mark lines from the live table"
 fi
-if grep -q "meta mark set ${MARK2_HEX}" <<<"${LIVE_AFTER}"; then
+GOT_AFTER="$(sni_mark_for "${GW2}" "${LIVE_AFTER}")"
+if [[ -n "${GOT_AFTER}" ]] && [[ "$(( GOT_AFTER ))" -eq "${MARK2}" ]]; then
     ok "current generation steering survives the prune"
 else
-    bad "prune removed the current generation's marks"
+    bad "prune removed the current generation's marks (got '${GOT_AFTER:-<none>}')"
 fi
 if grep -q "lookup ${MARK1}" <<<"${RULES_AFTER}"; then
     bad "old fwmark rule lingers after prune"

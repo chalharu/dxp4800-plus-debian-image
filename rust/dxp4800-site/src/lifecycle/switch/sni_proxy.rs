@@ -1387,6 +1387,16 @@ mod tests {
             sni_marks_in_text(&live),
             vec![("10.89.0.21".to_string(), new_mark)]
         );
+        // The kernel zero-pads `nft list` marks (`0x01237b5b` for a
+        // rendered `0x1237b5b`): live read-backs parse to the same value.
+        let padded = format!(
+            "\t\tip saddr 10.89.0.31 tcp sport 443 meta mark set 0x{:08x}\n",
+            old_mark
+        );
+        assert_eq!(
+            sni_marks_in_text(&padded),
+            vec![("10.89.0.31".to_string(), old_mark)]
+        );
         // Non-mark lines never parse.
         assert!(
             sni_marks_in_text("    ip daddr 1.2.3.4 tcp dport 443 dnat to 10.89.9.43:443\n")
