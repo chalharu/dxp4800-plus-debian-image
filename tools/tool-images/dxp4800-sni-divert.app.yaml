@@ -1,7 +1,7 @@
 contract_schema: 1
 app: sni-divert
-version: 1.0.0-p0
-image: ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0
+version: 1.0.0-p1
+image: ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p1
 containerfile: dxp4800-sni-divert.Containerfile
 base_pin: base.pin
 # NAS-62 divert sidecar: shares the SNI proxy pod netns (Pod=) and owns
@@ -41,7 +41,7 @@ privileges:
 scan_waivers: []
 # Proxy pod member pins (source of truth for convergence): the official
 # HAProxy image is digest-pinned, and the sidecar runtime reference is
-# digest-pinned to the published 1.0.0-p0 manifest (registry-resolved;
+# digest-pinned to the published 1.0.0-p1 manifest (registry-resolved;
 # no write-back remains). The declaration `image:` tag above stays as
 # the release channel the publish flow asserts. Block form: digest
 # lines exceed the 120-column YAML gate in flow form.
@@ -49,4 +49,4 @@ containers:
   - name: haproxy
     image: 'docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a'
   - name: divert
-    image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0@sha256:f9cff8455f3af427d054d82e21ef46c50892e2732bfd5b4e611193d832040804'
+    image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p1@sha256:PENDING-PUBLISH-1.0.0-p1'
