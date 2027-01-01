@@ -43,7 +43,10 @@ privileges:
 scan_waivers: []
 # Proxy pod member pins (source of truth for convergence): the official
 # HAProxy image is digest-pinned; the sidecar tag below becomes a digest
-# pin on first publish (see header note).
+# pin on first publish (see header note). Block form: the digest line
+# exceeds the 120-column YAML gate in flow form.
 containers:
-  - {name: haproxy, image: 'docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a'}
-  - {name: divert, image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0'}
+  - name: haproxy
+    image: 'docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a'
+  - name: divert
+    image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0'

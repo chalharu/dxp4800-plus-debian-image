@@ -23,6 +23,17 @@ pub(crate) use sni_proxy::{
     apply_sni_nft_live, ensure_sni_proxy, proxy_unit_names, read_sni_proxy, sni_drain_wait,
     stop_sni_proxy,
 };
+
+/// Whether live nft actions run in this environment: production always,
+/// fixtures only with an explicit nft hook so hermetic tests never touch
+/// the host table. Defined on the parent so both switch children share
+/// one hook without a module cycle.
+pub(crate) fn live_nft_enabled() -> bool {
+    !allow_env()
+        || std::env::var("DXP4800_NFT_BIN")
+            .ok()
+            .is_some_and(|v| !v.is_empty())
+}
 pub(crate) use watchdog::reset_wedged_ctdb_transport;
 
 /// Revalidate every Volume= host path in a generated quadlet immediately

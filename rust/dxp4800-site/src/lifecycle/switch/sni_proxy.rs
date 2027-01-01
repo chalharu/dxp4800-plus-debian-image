@@ -141,7 +141,7 @@ pub fn stop_sni_proxy(systemctl: &str, state: &SniProxyState) -> Result<(), Stri
 /// Apply the new generation's sni table live. `Ok(false)` when the
 /// generation carries no sni file (SNI-less site: nothing to apply).
 pub fn apply_sni_nft_live(new_gen: &Path) -> Result<bool, String> {
-    if !super::entries::live_nft_enabled() {
+    if !super::live_nft_enabled() {
         return Ok(false);
     }
     let path = new_gen.join("nftables/dxp4800-sni.nft");
@@ -163,7 +163,7 @@ pub fn rollback_sni_nft(
     old_sni_nft: Option<&Path>,
     new_sni_nft: Option<&Path>,
 ) -> Result<(), String> {
-    if !super::entries::live_nft_enabled() {
+    if !super::live_nft_enabled() {
         return Ok(());
     }
     match (old_sni_nft, new_sni_nft) {
@@ -183,7 +183,7 @@ pub fn rollback_sni_nft(
 
 /// Clear the live sni table (SNI removed or full close).
 pub fn clear_sni_nft_table() -> Result<(), String> {
-    if !super::entries::live_nft_enabled() {
+    if !super::live_nft_enabled() {
         return Ok(());
     }
     crate::entry::delete_nft_table(crate::entry::sni::SNI_TABLE).map_err(|e| {
@@ -193,7 +193,7 @@ pub fn clear_sni_nft_table() -> Result<(), String> {
 
 /// Read back the live sni table (fails loud when absent).
 pub fn verify_sni_nft_present() -> Result<(), String> {
-    if !super::entries::live_nft_enabled() {
+    if !super::live_nft_enabled() {
         return Ok(());
     }
     let out = std::process::Command::new(crate::entry::nft_bin())

@@ -549,16 +549,6 @@ pub(crate) fn close_sni_view(
     Ok(true)
 }
 
-/// Whether live nft actions run in this environment: production always,
-/// fixtures only with an explicit nft hook so hermetic tests never touch
-/// the host table.
-pub(crate) fn live_nft_enabled() -> bool {
-    !allow_env()
-        || std::env::var("DXP4800_NFT_BIN")
-            .ok()
-            .is_some_and(|v| !v.is_empty())
-}
-
 /// Apply the already-closed old-generation file view to the live table
 /// (or clear the table when no file remains — all closed), so file and
 /// live views agree. Returns `Ok` without touching the host when live
