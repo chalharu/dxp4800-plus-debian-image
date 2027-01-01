@@ -249,7 +249,7 @@ ip netns exec snibackend python3 "${BACKEND_PY}" --cert "${WORK}/cert.pem" \
 BACKEND_PID="$!"
 mkdir -p "${WORK}/sock-${PROXY1_INST}"
 ip netns exec sniproxy unshare -m bash -c \
-    "mount --bind '${WORK}/sock-${PROXY1_INST}' /sock && exec haproxy -db -f '${CFG1}'" \
+    "mkdir -p /sock && mount --bind '${WORK}/sock-${PROXY1_INST}' /sock && exec haproxy -db -f '${CFG1}'" \
     >/dev/null 2>&1 &
 HAPROXY_PIDS="$!"
 sleep 2
@@ -418,7 +418,7 @@ nft -f "${WORK}/gen2/nftables/dxp4800-sni.nft" || {
 }
 mkdir -p "${WORK}/sock-${PROXY2_INST}"
 ip netns exec sniproxy2 unshare -m bash -c \
-    "mount --bind '${WORK}/sock-${PROXY2_INST}' /sock && exec haproxy -db -f '${CFG2}'" \
+    "mkdir -p /sock && mount --bind '${WORK}/sock-${PROXY2_INST}' /sock && exec haproxy -db -f '${CFG2}'" \
     >/dev/null 2>&1 &
 HAPROXY_PIDS="${HAPROXY_PIDS} $!"
 sleep 3
