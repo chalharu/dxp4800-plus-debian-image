@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery/versitygw).
+# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery/versitygw/sni-divert plus the notify channels).
 #
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
@@ -129,7 +129,7 @@ esac
 # to 16384) could never run.
 LDAP_NOFILE_ARGS=(--ulimit nofile=1048576:1048576)
 
-JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
+JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line sni-divert"
 if [[ -n "${ONLY}" ]]; then
     # Comma-separated subset for the load-back tamper negatives (two tiny
     # apps so a tarball swap is possible in one invocation). Every element
@@ -139,8 +139,8 @@ if [[ -n "${ONLY}" ]]; then
     IFS=',' read -r -a ONLY_APPS <<< "${ONLY}"
     for only_app in "${ONLY_APPS[@]}"; do
         case "${only_app}" in
-            smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|versitygw|notify-gmail|notify-line) JOBS="${JOBS} ${only_app}" ;;
-            *) echo "error: --only must be a comma-separated subset of: smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line (got '${ONLY}')" >&2; exit 2 ;;
+            smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|versitygw|notify-gmail|notify-line|sni-divert) JOBS="${JOBS} ${only_app}" ;;
+            *) echo "error: --only must be a comma-separated subset of: smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line, sni-divert (got '${ONLY}')" >&2; exit 2 ;;
         esac
     done
     JOBS="${JOBS# }"
@@ -1298,6 +1298,9 @@ smoke_probe() {
     # lego: DNS-01 binds nothing (outbound HTTPS only).
     [[ "${job}" == "lego" ]] && cap_args=(--cap-drop ALL)
     [[ "${job}" == "discovery" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN)
+    # sni-divert: the --self-test smoke only execs the script's tool
+    # presence checks; no privilege is granted to the probe.
+    [[ "${job}" == "sni-divert" ]] && cap_args=(--cap-drop ALL)
     # versitygw: the only privileged port is :443 (same proof shape as ldap).
     [[ "${job}" == "versitygw" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     case "${job}" in notify-gmail|notify-line) cap_args=(--cap-drop ALL --network none --read-only --tmpfs /tmp) ;; esac
@@ -1342,6 +1345,11 @@ smoke_probe() {
         notify-gmail|notify-line)
             out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$?
             ;;
+        sni-divert)
+            # Offline self-test only (no netns changes): arg parsing plus
+            # the ip/nft/arping tool presence the hold loop needs.
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --self-test 2>&1)" || rc=$?
+            ;;
     esac
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -1360,6 +1368,7 @@ smoke_probe() {
         versitygw:*SMOKE-OK*) : ;;
         notify-gmail:*"SMOKE-OK notify-gmail"*) : ;;
         notify-line:*"SMOKE-OK notify-line"*) : ;;
+        sni-divert:*"SMOKE-OK sni-divert"*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
     esac
     echo "smoke OK: ${img}"
@@ -1420,7 +1429,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg|samba|ldap|heimdal|lego|discovery|versitygw|notify-gmail|notify-line)
+        smart|borg|samba|ldap|heimdal|lego|discovery|versitygw|notify-gmail|notify-line|sni-divert)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -1463,6 +1472,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             discovery) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN localhost/dxp4800-${job}:1 --smoke (offline contract smoke; expect SMOKE-OK)" ;;
             versitygw) echo "  [dry-run] host-side TLS + S3 round-trip for localhost/dxp4800-${job}:1 (offline --smoke in-image, serving proof + negatives from host; expect SMOKE-OK)" ;;
             notify-gmail|notify-line) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --network none --read-only --tmpfs /tmp localhost/dxp4800-${job}:1 --version (expect SMOKE-OK ${job})" ;;
+            sni-divert) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL localhost/dxp4800-${job}:1 --self-test (offline tool-presence proof; expect SMOKE-OK sni-divert)" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then

@@ -119,13 +119,15 @@ if compgen -G "${GEN_DIR}/services/*.boot-want" > /dev/null; then
     done
 fi
 
-# Prune stale app/network quadlet links that are not part of the active
-# generation (boot and post-commit reload). During a blue/green converge the
-# caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old generation's
-# quadlet stays loaded until the entry probe passes and old sessions drain.
+# Prune stale app/proxy/network quadlet links that are not part of the
+# active generation (boot and post-commit reload). During a blue/green
+# converge the caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old
+# generation's quadlet stays loaded until the entry probe passes and old
+# sessions drain. The SNI proxy pod (NAS-62) is staged like app units
+# (definition only, converge owns startup), so its links prune here too.
 if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" \
     && -z "${CANDIDATE_DIR}" && -z "${TRANSITION_DIR}" ]]; then
-    for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-net.network; do
+    for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-sni-proxy-*.container "${CONTAINERS_DIR}"/dxp4800-sni-proxy-*.pod "${CONTAINERS_DIR}"/dxp4800-net.network; do
         [[ -e "${link}" || -L "${link}" ]] || continue
         base="$(basename "${link}")"
         if [[ ! -e "${GEN_DIR}/quadlets/${base}" ]]; then
@@ -142,6 +144,42 @@ if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
         base="$(basename "${quad}")"
         ln -sf "${quad}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
     done
+fi
+if compgen -G "${GEN_DIR}/quadlets/*.pod" > /dev/null; then
+    # NAS-62: the SNI proxy pod definition stages like app units
+    # (definition only; converge still owns ordered startup, the wants
+    # link below only guarantees the pod is up after a bare reboot).
+    for pod in "${GEN_DIR}"/quadlets/*.pod; do
+        base="$(basename "${pod}")"
+        ln -sf "${pod}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
+    done
+fi
+# NAS-62: boot wants for the SNI proxy pod units (definition-driven like
+# the static .boot-want markers, but for generated pod members). The
+# podman quadlet generator turns each staged .pod/.container into a
+# same-stem .service; linking those names into default.target.wants
+# starts the proxy at boot with the current generation's config, while
+# converge owns every ordered start/restart during switches. Stale proxy
+# wants prune here (same guard as the quadlet prune: never during a
+# blue/green candidate staging).
+if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" \
+    && -z "${CANDIDATE_DIR}" && -z "${TRANSITION_DIR}" ]]; then
+    for link in "${NORMAL_DIR}"/default.target.wants/dxp4800-sni-proxy-*.service; do
+        [[ -e "${link}" || -L "${link}" ]] || continue
+        base="$(basename "${link}" .service)"
+        if [[ ! -e "${GEN_DIR}/quadlets/${base}.pod" && ! -e "${GEN_DIR}/quadlets/${base}.container" ]]; then
+            rm -f "${link}" 2>/dev/null || true
+        fi
+    done
+    if compgen -G "${GEN_DIR}/quadlets/dxp4800-sni-proxy-*.pod" > /dev/null \
+        || compgen -G "${GEN_DIR}/quadlets/dxp4800-sni-proxy-*.container" > /dev/null; then
+        for quad in "${GEN_DIR}"/quadlets/dxp4800-sni-proxy-*.pod "${GEN_DIR}"/quadlets/dxp4800-sni-proxy-*.container; do
+            [[ -e "${quad}" ]] || continue
+            base="$(basename "${quad}")"
+            ln -sf "${CONTAINERS_DIR}/${base}" \
+                "${NORMAL_DIR}/default.target.wants/${base%.*}.service" 2>/dev/null || true
+        done
+    fi
 fi
 if compgen -G "${GEN_DIR}/quadlets/*.network" > /dev/null; then
     for net in "${GEN_DIR}"/quadlets/*.network; do

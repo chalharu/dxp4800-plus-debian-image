@@ -107,9 +107,9 @@ pub fn resolve_drain_policy(
             .and_then(Value::as_str)
             .unwrap_or("conntrack-reply")
             .to_string();
-        if detect != "conntrack-reply" && detect != "app-layer" {
+        if detect != "conntrack-reply" && detect != "app-layer" && detect != "haproxy-stats" {
             return Err(format!(
-                "app {app_name}: contract entry.drain.detect {detect:?} is unknown (conntrack-reply|app-layer)"
+                "app {app_name}: contract entry.drain.detect {detect:?} is unknown (conntrack-reply|app-layer|haproxy-stats)"
             ));
         }
         let app_session_command = match object.get("app_session_command") {
@@ -132,6 +132,11 @@ pub fn resolve_drain_policy(
             ));
         }
         if detect == "conntrack-reply" && app_session_command.is_some() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.app_session_command is only valid with detect=app-layer"
+            ));
+        }
+        if detect == "haproxy-stats" && app_session_command.is_some() {
             return Err(format!(
                 "app {app_name}: contract entry.drain.app_session_command is only valid with detect=app-layer"
             ));

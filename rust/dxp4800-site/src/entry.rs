@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod drain;
+pub mod sni;
 pub(crate) use drain::{ctdb_active_node_count, default_drain_detect};
 pub use drain::{
     ctdb_lock_steps, ctdb_status_healthy, ctdb_status_lists_peer, ctdb_status_solo_healthy,
@@ -133,6 +134,11 @@ pub struct PortSpec {
     pub proto: String,
     pub port: u16,
     pub scope: String,
+    /// NAS-62 SNI passthrough: optional per-port SNI routing. Hostnames
+    /// resolve from site params (`hostnames_param`); `client_ip` is
+    /// contract self-declaration and the site cannot override it.
+    #[serde(default)]
+    pub sni: Option<sni::SniSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,10 +431,14 @@ pub fn resolve_entry_specs_report(
             .map(|l| {
                 l.iter()
                     .filter_map(|p| {
+                        let sni = p
+                            .get("sni")
+                            .and_then(|s| serde_json::from_value::<sni::SniSpec>(s.clone()).ok());
                         Some(PortSpec {
                             proto: p.get("proto")?.as_str()?.to_string(),
                             port: p.get("port")?.as_u64()? as u16,
                             scope: p.get("scope")?.as_str()?.to_string(),
+                            sni,
                         })
                     })
                     .collect()
@@ -557,10 +567,14 @@ pub fn render_nft_table(
     if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(format!("entry: invalid nft table name {table:?}"));
     }
+    // NAS-62: `wan` joins `lan` as a directly-DNATed reach scope.
+    // SNI-routed 443 ports are excluded here: the proxy owns 443, and
+    // the commit path applies the sni table beside the entry table.
+    let direct = |p: &PortSpec| p.sni.is_none() && (p.scope == "lan" || p.scope == "wan");
     let has_lan = specs
         .iter()
         .filter(|s| !s.host_network)
-        .any(|s| s.ports.iter().any(|p| p.scope == "lan"));
+        .any(|s| s.ports.iter().any(&direct));
     if has_lan && lan_ips.is_empty() {
         return Err(
             "entry: lan-scoped ports are declared but no system.network.interfaces address exists (refusing an empty DNAT rule set)"
@@ -584,12 +598,15 @@ pub fn render_nft_table(
     let any_dnat = specs
         .iter()
         .filter(|s| !s.host_network)
-        .any(|s| !s.ports.is_empty());
+        .any(|s| s.ports.iter().any(|p| direct(p) && !p.scope.is_empty()));
     if any_dnat
         && !lan6.is_empty()
-        && let Some(spec) = specs
-            .iter()
-            .find(|s| !s.host_network && s.ports.iter().any(|p| p.scope == "lan"))
+        && let Some(spec) = specs.iter().find(|s| {
+            !s.host_network
+                && s.ports
+                    .iter()
+                    .any(|p| direct(p) && (p.scope == "lan" || p.scope == "wan"))
+        })
     {
         return Err(format!(
             "entry {}: LAN IPv6 address(es) {:?} cannot DNAT to IPv4 container target {} (address-family mismatch; refusing an invalid ip6 rule)",
@@ -620,8 +637,13 @@ pub fn render_nft_table(
                     ));
                 }
             }
+            // NAS-62: SNI ports ride the sni table (applied beside
+            // this one); the proxy owns 443, never a direct DNAT.
+            if p.sni.is_some() {
+                continue;
+            }
             match p.scope.as_str() {
-                "lan" => {
+                "lan" | "wan" => {
                     for ip in &lan4 {
                         out.push_str(&format!(
                             "    ip daddr {ip} {} dport {} dnat to {}:{}\n",
@@ -640,7 +662,7 @@ pub fn render_nft_table(
                 "loopback" => {}
                 other => {
                     return Err(format!(
-                        "entry {}: unknown port scope {other:?} (lan|internal|loopback)",
+                        "entry {}: unknown port scope {other:?} (lan|wan|internal|loopback)",
                         spec.app
                     ));
                 }
@@ -663,7 +685,10 @@ pub fn render_nft_table(
             continue;
         }
         for p in &spec.ports {
-            if p.scope == "lan" {
+            if p.sni.is_some() {
+                continue;
+            }
+            if p.scope == "lan" || p.scope == "wan" {
                 for ip in &lan4 {
                     out.push_str(&format!(
                         "    ip daddr {ip} {} dport {} dnat to {}:{}\n",
@@ -707,7 +732,10 @@ pub fn render_nft_table(
             continue;
         }
         for p in &spec.ports {
-            if p.scope != "internal" && p.scope != "lan" {
+            if p.sni.is_some() {
+                continue;
+            }
+            if p.scope != "internal" && p.scope != "lan" && p.scope != "wan" {
                 continue;
             }
             out.push_str(&format!(
@@ -727,7 +755,11 @@ pub fn render_nft_table(
         for p in &spec.ports {
             // Proto/scope were validated while rendering the nat chains
             // above; only scopes with a DNAT rule need a forward accept.
-            if p.scope != "internal" && p.scope != "lan" {
+            // SNI ports ride the sni table (its own forward rules apply).
+            if p.sni.is_some() {
+                continue;
+            }
+            if p.scope != "internal" && p.scope != "lan" && p.scope != "wan" {
                 continue;
             }
             out.push_str(&format!(
@@ -864,10 +896,11 @@ pub fn apply_nft_file(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Delete a named nft table; absent table is not an error (first boot).
-pub fn delete_nft_table(table: &str) -> Result<(), String> {
+/// Delete a named nft table in the given family; absent table is not an
+/// error (first boot).
+pub fn delete_nft_table(family: &str, table: &str) -> Result<(), String> {
     let out = std::process::Command::new(nft_bin())
-        .args(["delete", "table", "inet", table])
+        .args(["delete", "table", family, table])
         .output()
         .map_err(|e| format!("nft delete {table}: cannot run {}: {e}", nft_bin()))?;
     if out.status.success() {
@@ -890,12 +923,13 @@ pub fn delete_nft_table(table: &str) -> Result<(), String> {
 /// Delete the generated table (used when rolling back to a generation with
 /// no entry apps and when probe-before-DNAT fails on a first deployment).
 pub fn clear_nft_table() -> Result<(), String> {
-    delete_nft_table("dxp4800_entry")
+    delete_nft_table("inet", "dxp4800_entry")
 }
 
-/// Backwards-compatible wrapper for callers/tests of the old signature.
-pub fn clear_named_table(table: &str) -> Result<(), String> {
-    delete_nft_table(table)
+/// Family-aware wrapper for named tables (the entry table is `inet`,
+/// the SNI table is `crate::entry::sni::SNI_FAMILY`).
+pub fn clear_named_table(family: &str, table: &str) -> Result<(), String> {
+    delete_nft_table(family, table)
 }
 
 /// Execute the probe-before-DNAT part of the switch: apply the new rules

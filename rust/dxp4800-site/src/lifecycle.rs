@@ -25,12 +25,14 @@ pub(crate) use state::{
 pub use state::{start_enabled_apps, verify_quiescent};
 mod switch;
 pub(crate) use switch::{
-    build_rollback_old_nft, clear_ctdb_switch_active, close_and_apply_old_entries,
-    close_generation_entries, commit_entry_specs, ctdb_post_switch_settled, effective_commit_specs,
-    entry_specs_from, mark_ctdb_switch_active, push_switch_trace, quadlet_ip,
-    reset_wedged_ctdb_transport, restore_ctdb_old_peers, revalidate_quadlet_volumes_before_start,
-    rollback_switch, stale_peer_holders, stop_blocked_app, verify_close_set_absent_from_files,
-    wait_new_ctdb_solo, wait_old_ctdb_settled, write_ctdb_peers_file,
+    apply_sni_nft_live, build_rollback_old_nft, clear_ctdb_switch_active,
+    close_and_apply_old_entries, close_generation_entries, commit_entry_specs,
+    ctdb_post_switch_settled, effective_commit_specs, ensure_sni_proxy, entry_specs_from,
+    mark_ctdb_switch_active, proxy_unit_names, prune_sni_return_to_current, push_switch_trace,
+    quadlet_ip, read_sni_proxy, reset_wedged_ctdb_transport, restore_ctdb_old_peers,
+    revalidate_quadlet_volumes_before_start, rollback_switch, sni_drain_wait, stale_peer_holders,
+    stop_blocked_app, stop_sni_proxy, verify_close_set_absent_from_files, wait_new_ctdb_solo,
+    wait_old_ctdb_settled, write_ctdb_peers_file,
 };
 pub use switch::{check_generation_ip_collisions, newcomer_missing_spec_cause};
 
@@ -455,8 +457,12 @@ fn entry_probe_target(data: &Value, plan: &AppPlan, host_param: Option<&str>) ->
             .and_then(Value::as_array);
         let needs_lan = ports
             .map(|l| {
-                l.iter()
-                    .any(|p| p.get("scope").and_then(Value::as_str) == Some("lan"))
+                l.iter().any(|p| {
+                    matches!(
+                        p.get("scope").and_then(Value::as_str),
+                        Some("lan") | Some("wan")
+                    )
+                })
             })
             .unwrap_or(true);
         if needs_lan && let Some(ip) = lan.first() {
@@ -1819,6 +1825,7 @@ mod tests {
             &[],
             false,
             false,
+            None,
             None,
             &[
                 StoppedOld {

@@ -5,6 +5,7 @@ use super::*;
 mod entries;
 mod peers;
 mod settle;
+mod sni_proxy;
 mod watchdog;
 
 pub(crate) use entries::{
@@ -18,6 +19,21 @@ pub(crate) use peers::{
     restore_ctdb_old_peers, stale_peer_holders, write_ctdb_peers_file,
 };
 pub(crate) use settle::{wait_new_ctdb_solo, wait_old_ctdb_settled};
+pub(crate) use sni_proxy::{
+    apply_sni_nft_live, ensure_sni_proxy, proxy_unit_names, prune_sni_return_to_current,
+    read_sni_proxy, sni_drain_wait, stop_sni_proxy,
+};
+
+/// Whether live nft actions run in this environment: production always,
+/// fixtures only with an explicit nft hook so hermetic tests never touch
+/// the host table. Defined on the parent so both switch children share
+/// one hook without a module cycle.
+pub(crate) fn live_nft_enabled() -> bool {
+    !allow_env()
+        || std::env::var("DXP4800_NFT_BIN")
+            .ok()
+            .is_some_and(|v| !v.is_empty())
+}
 pub(crate) use watchdog::reset_wedged_ctdb_transport;
 
 /// Revalidate every Volume= host path in a generated quadlet immediately
@@ -81,6 +97,7 @@ pub(crate) fn rollback_switch(
     dnat_committed: bool,
     entry_dirty: bool,
     old_nft: Option<&Path>,
+    new_sni_nft: Option<&Path>,
     old_restarts: &[StoppedOld],
     order: &[String],
     plans: &[AppPlan],
@@ -124,6 +141,41 @@ pub(crate) fn rollback_switch(
         // Committed production still serves the deliberately-running new
         // generation here: live stays held, only files were closed.
         return (dnat_committed, closed_apps.clone());
+    }
+    // NAS-62: restore the old sni table beside the entry table (or clear
+    // a committed new sni view when the old generation carried none).
+    // SNI-less generations on both sides make zero sni nft calls. The new
+    // proxy units ride `started` and stop below like any new unit; the old
+    // proxy pod is untouched (it keeps serving the restored old view).
+    if dnat_committed || entry_dirty {
+        let old_sni = old_gen
+            .map(|g| g.join("nftables/dxp4800-sni.nft"))
+            .filter(|p| p.is_file());
+        if (old_sni.is_some() || new_sni_nft.is_some())
+            && let Err(e) = sni_proxy::rollback_sni_nft(old_sni.as_deref(), new_sni_nft)
+        {
+            errors.push(format!(
+                "rollback restore old sni DNAT failed: {e}; aborting rollback before stopping new generation (no traffic-stranding stop/restart; candidate links retained)"
+            ));
+            if let Err(me) = mark_rollback_incomplete(
+                system_persist,
+                started,
+                old_restarts,
+                "old sni DNAT restore failed; new generation left running",
+            ) {
+                errors.push(me);
+            }
+            if dnat_committed {
+                if let Err(ce) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+                    errors.push(format!("close old generation entries failed: {ce}"));
+                }
+            } else if let Err(e) =
+                close_and_apply_old_entries(old_gen, old_specs, closed_apps, data)
+            {
+                errors.push(format!("close old generation entries failed: {e}"));
+            }
+            return (dnat_committed, closed_apps.clone());
+        }
     }
     let mut stop_failed = false;
     for (name, unit) in started {

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Boot-time sni nftables DNAT apply (NAS-62 SNI proxy path).
+# early-config copies the current generation's sni rules to
+# /run/dxp4800/sni.nft; this unit applies them beside the entry table
+# before generating any probe/degraded report. A failed apply is loud
+# (unit failed + console). SNI-less generations carry no file: nothing
+# to apply is a clean exit, never an error.
+#
+# Host-side address duty lives here too (never in the pod sidecar):
+# the proxy VIP is claimed on the bridge when the sni table exists, so
+# the DNAT target and the internal VIP both exist after a bare reboot.
+# Converge ensure performs the same claim at switch time.
+set -u
+NFT_BIN="${DXP4800_NFT_BIN:-nft}"
+IP_BIN="${DXP4800_IP_BIN:-ip}"
+BRIDGE="dxp4800br0"
+VIP="10.89.0.43"
+RULES="/run/dxp4800/sni.nft"
+log() { echo "dxp4800-sni: $*"; echo "dxp4800-sni: $*" > /dev/console 2>/dev/null || true; }
+if [[ "${DXP4800_ALLOW_ENV:-}" != "1" ]]; then
+    NFT_BIN="nft"
+    IP_BIN="ip"
+fi
+if [[ ! -s "${RULES}" ]]; then
+    log "no generated sni rules (SNI-less generation); nothing to apply"
+    exit 0
+fi
+grep -q '^table ip dxp4800_sni {' "${RULES}" \
+    || { log "ERROR: ${RULES} does not carry an ip dxp4800_sni table; refusing blind apply"; exit 1; }
+if "${NFT_BIN}" -f "${RULES}"; then
+    log "applied generated sni rules (${RULES}) at boot"
+else
+    log "ERROR: nft apply failed for ${RULES} at boot (SNI DNAT unavailable; loud)"
+    exit 1
+fi
+# Transparent return steering (host-side duty, never the pod sidecar's):
+# marked backend egress (nft `meta mark set`) routes into the proxy pod
+# via a fwmark rule plus a default route in that generation's own table.
+# The mark rides in the rendered file (rust proxy_mark(instance)); the
+# proxy IP is parsed from the generation's own DNAT lines (one boot
+# file, one generation, one proxy IP).
+if grep -q 'meta mark set' "${RULES}"; then
+    MARK="$(sed -n 's/.*meta mark set \(0x[0-9a-fA-F]*\).*/\1/p' "${RULES}" | head -n 1)"
+    [[ -n "${MARK}" ]] \
+        || { log "ERROR: sni rules mark transparent egress but carry no set value; refusing blind return install"; exit 1; }
+    # `ip` wants a decimal table id: 0x1abcdef -> 28036591.
+    TABLE="$(( MARK ))"
+    PROXY_IP="$(sed -n 's/.*dnat to \([0-9.]*\):443.*/\1/p' "${RULES}" | head -n 1)"
+    [[ -n "${PROXY_IP}" ]] \
+        || { log "ERROR: sni rules mark transparent egress but carry no dnat target; refusing blind return install"; exit 1; }
+    # Capture-then-grep (never `ip ... | grep -q`: SIGPIPE under pipefail).
+    RULE_SHOW="$("${IP_BIN}" rule show 2>/dev/null || true)"
+    if grep -q "fwmark ${MARK}.*lookup ${TABLE}" <<<"${RULE_SHOW}"; then
+        log "fwmark rule (fwmark ${MARK} lookup ${TABLE}) already present at boot"
+    else
+        "${IP_BIN}" rule add fwmark "${MARK}" table "${TABLE}" \
+            || { log "ERROR: cannot install sni fwmark rule at boot (loud)"; exit 1; }
+        log "installed sni fwmark rule (fwmark ${MARK} lookup ${TABLE}) at boot"
+    fi
+    ROUTE_SHOW="$("${IP_BIN}" route show table "${TABLE}" 2>/dev/null || true)"
+    if grep -q "default via ${PROXY_IP} dev ${BRIDGE}" <<<"${ROUTE_SHOW}"; then
+        log "sni return route (default via ${PROXY_IP} dev ${BRIDGE} table ${TABLE}) already present at boot"
+    else
+        "${IP_BIN}" route replace default via "${PROXY_IP}" dev "${BRIDGE}" table "${TABLE}" \
+            || { log "ERROR: cannot install sni return route at boot (loud)"; exit 1; }
+        log "installed sni return route (default via ${PROXY_IP} dev ${BRIDGE} table ${TABLE}) at boot"
+    fi
+    RULE_BACK="$("${IP_BIN}" rule show 2>/dev/null || true)"
+    grep -q "fwmark ${MARK}.*lookup ${TABLE}" <<<"${RULE_BACK}" \
+        || { log "ERROR: sni fwmark rule did not read back at boot (loud)"; exit 1; }
+    ROUTE_BACK="$("${IP_BIN}" route show table "${TABLE}" 2>/dev/null || true)"
+    grep -q "default via ${PROXY_IP} dev ${BRIDGE}" <<<"${ROUTE_BACK}" \
+        || { log "ERROR: sni return route did not read back at boot (loud)"; exit 1; }
+    log "sni return path verified at boot (fwmark rule + return route read back)"
+fi
+ADDR_SHOW="$("${IP_BIN}" -o addr show dev "${BRIDGE}" 2>/dev/null || true)"
+if grep -qw "${VIP}/32" <<<"${ADDR_SHOW}"; then
+    log "proxy VIP ${VIP}/32 already on ${BRIDGE}"
+else
+    "${IP_BIN}" addr add "${VIP}/32" dev "${BRIDGE}" \
+        || { log "ERROR: cannot claim proxy VIP ${VIP}/32 on ${BRIDGE} at boot (loud)"; exit 1; }
+    log "claimed proxy VIP ${VIP}/32 on ${BRIDGE} at boot"
+fi
+# Gratuitous ARP so the LAN learns the proxy MAC for the VIP promptly.
+# Best-effort only: a missing arping binary never fails the boot path.
+if command -v arping >/dev/null 2>&1; then
+    arping -q -c 2 -A -I "${BRIDGE}" "${VIP}" 2>/dev/null \
+        || log "gratuitous ARP send failed (non-fatal)"
+fi
+exit 0

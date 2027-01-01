@@ -287,6 +287,15 @@ if [[ -n "${STAGE_ROOT}" ]]; then
     if [[ -f "${GEN_DIR}/nftables/dxp4800-entry.nft" ]]; then
         cp_track -f "${GEN_DIR}/nftables/dxp4800-entry.nft" "${STAGE_ROOT}/dxp4800/entry.nft"
     fi
+    # NAS-62: replay the sni table and the per-instance proxy config beside
+    # the entry table (same boot-replay contract: files, never live).
+    if [[ -f "${GEN_DIR}/nftables/dxp4800-sni.nft" ]]; then
+        cp_track -f "${GEN_DIR}/nftables/dxp4800-sni.nft" "${STAGE_ROOT}/dxp4800/sni.nft"
+    fi
+    if compgen -G "${GEN_DIR}/haproxy/haproxy-*.cfg" > /dev/null; then
+        mkdir -p "${STAGE_ROOT}/dxp4800/sni-proxy" 2>/dev/null || true
+        cp_track -f "${GEN_DIR}"/haproxy/haproxy-*.cfg "${STAGE_ROOT}/dxp4800/sni-proxy/"
+    fi
     if [[ -f "${GEN_DIR}/deadman/healthchecks-url" ]]; then
         cp_track -f "${GEN_DIR}/deadman/healthchecks-url" "${STAGE_ROOT}/dxp4800/healthchecks-url"
     fi
@@ -993,6 +1002,16 @@ fi
 if [[ -f "${GEN_DIR}/nftables/dxp4800-entry.nft" ]]; then
     cp_track -f "${GEN_DIR}/nftables/dxp4800-entry.nft" "${RUN}/dxp4800/entry.nft"
     chmod 644 "${RUN}/dxp4800/entry.nft" 2>/dev/null || true
+fi
+# NAS-62: production copies of the staged sni view (boot + promotion).
+if [[ -f "${GEN_DIR}/nftables/dxp4800-sni.nft" ]]; then
+    cp_track -f "${GEN_DIR}/nftables/dxp4800-sni.nft" "${RUN}/dxp4800/sni.nft"
+    chmod 644 "${RUN}/dxp4800/sni.nft" 2>/dev/null || true
+fi
+if compgen -G "${GEN_DIR}/haproxy/haproxy-*.cfg" > /dev/null; then
+    mkdir -p "${RUN}/dxp4800/sni-proxy" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}"/haproxy/haproxy-*.cfg "${RUN}/dxp4800/sni-proxy/"
+    chmod 644 "${RUN}"/dxp4800/sni-proxy/haproxy-*.cfg 2>/dev/null || true
 fi
 if [[ -f "${GEN_DIR}/deadman/healthchecks-url" ]]; then
     cp_track -f "${GEN_DIR}/deadman/healthchecks-url" "${RUN}/dxp4800/healthchecks-url"

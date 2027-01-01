@@ -402,6 +402,134 @@ fn validate_host_guest_separation(
     Ok(())
 }
 
+/// NAS-62 SNI port validation: `scope` admits `wan`; an `sni` map needs
+/// `hostnames_param` + `client_ip` (transparent|proxy) and may only ride
+/// tcp/443 with a lan/wan scope. `client_ip` is contract-owned: a site
+/// param with the same name is rejected at merge time (the contract value
+/// wins and the site cannot override it).
+fn validate_entry_ports_sni(app: &str, decl: &Value) -> Result<(), String> {
+    let Some(ports) = decl.pointer("/entry/ports").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let param_names: std::collections::BTreeSet<&str> = decl
+        .get("params")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(|p| p.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    for p in ports {
+        let obj = p
+            .as_object()
+            .ok_or_else(|| format!("app {app:?}: entry.ports entry must be a map"))?;
+        let scope = obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("app {app:?}: entry.ports entry lacks scope"))?;
+        if !["lan", "wan", "internal", "loopback"].contains(&scope) {
+            return Err(format!(
+                "app {app:?}: entry.ports scope {scope:?} is unknown (lan|wan|internal|loopback)"
+            ));
+        }
+        let Some(sni) = obj.get("sni") else { continue };
+        let sni_map = sni
+            .as_object()
+            .ok_or_else(|| format!("app {app:?}: entry.ports sni must be a map"))?;
+        for k in sni_map.keys() {
+            if !["hostnames_param", "client_ip", "wildcard"].contains(&k.as_str()) {
+                return Err(format!("app {app:?}: entry.ports sni unknown key {k:?}"));
+            }
+        }
+        let param = sni_map
+            .get("hostnames_param")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if param.is_empty() {
+            return Err(format!(
+                "app {app:?}: entry.ports sni needs hostnames_param"
+            ));
+        }
+        if !param_names.contains(param) {
+            return Err(format!(
+                "app {app:?}: entry.ports sni hostnames_param {param:?} is not a declared params entry (hostnames come from site params)"
+            ));
+        }
+        match sni_map.get("client_ip").and_then(Value::as_str) {
+            Some("transparent") | Some("proxy") => {}
+            _ => {
+                return Err(format!(
+                    "app {app:?}: entry.ports sni client_ip must be transparent|proxy (contract self-declaration, site cannot override)"
+                ));
+            }
+        }
+        if let Some(w) = sni_map.get("wildcard")
+            && !w.is_boolean()
+        {
+            return Err(format!(
+                "app {app:?}: entry.ports sni wildcard must be a boolean"
+            ));
+        }
+        let port = obj.get("port").and_then(Value::as_u64).unwrap_or(0);
+        if port != 443 {
+            return Err(format!(
+                "app {app:?}: entry.ports sni is only supported on tcp/443 (got port {port})"
+            ));
+        }
+        if obj.get("proto").and_then(Value::as_str) != Some("tcp") {
+            return Err(format!("app {app:?}: entry.ports sni requires proto tcp"));
+        }
+        if scope != "lan" && scope != "wan" {
+            return Err(format!(
+                "app {app:?}: entry.ports sni scope {scope:?} must be lan or wan"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// NAS-62 proxy pod member enumeration (`containers: [{name, image}]`).
+/// Only the SNI proxy contract carries this; ordinary backends omit it.
+fn validate_entry_containers(app: &str, decl: &Value) -> Result<(), String> {
+    let Some(list) = decl.get("containers") else {
+        return Ok(());
+    };
+    let arr = list
+        .as_array()
+        .ok_or_else(|| format!("app {app:?}: containers must be a list"))?;
+    if arr.is_empty() {
+        return Err(format!("app {app:?}: containers must not be empty"));
+    }
+    for c in arr {
+        let obj = c
+            .as_object()
+            .ok_or_else(|| format!("app {app:?}: containers entry must be a map"))?;
+        for k in obj.keys() {
+            if !["name", "image"].contains(&k.as_str()) {
+                return Err(format!("app {app:?}: containers unknown key {k:?}"));
+            }
+        }
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        let image = obj.get("image").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(format!(
+                "app {app:?}: containers entry needs a lowercase name"
+            ));
+        }
+        if image.is_empty() {
+            return Err(format!(
+                "app {app:?}: containers entry {name:?} needs an image ref"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
     let map = decl
         .as_object()
@@ -550,6 +678,11 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
             }
         }
     }
+    // NAS-62: entry.ports SNI shape + scope allowlist + containers
+    // enumeration. Hostnames/reach values come from site params; the
+    // client_ip mode is contract self-declaration (site cannot override).
+    validate_entry_ports_sni(app, decl)?;
+    validate_entry_containers(app, decl)?;
     // Entry drain declaration schema (defaults are applied by resolver).
     if let Some(d) = decl.pointer("/entry/drain") {
         let obj = d

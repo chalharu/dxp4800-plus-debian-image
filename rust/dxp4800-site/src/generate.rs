@@ -528,7 +528,318 @@ pub fn gen_entry_with_store(
         "nftables/dxp4800-entry.nft".to_string(),
         (nft.into_bytes(), 0o644),
     );
+    // NAS-62: SNI proxy files (HAProxy config, proxy nft, coexistence
+    // table, pod quadlets). Loud failures travel as per-app errors.
+    let (sni_files, sni_errors) = gen_sni_with_store(data, store, &specs);
+    for (k, v) in sni_files {
+        if out.contains_key(&k) {
+            return Err(format!("renderer collision on {k}"));
+        }
+        out.insert(k, v);
+    }
+    let mut errors = errors;
+    errors.extend(sni_errors);
     Ok((out, errors))
+}
+
+/// NAS-62 SNI proxy render: aggregates the effective apps' SNI
+/// declarations and emits the proxy config + nft + coexistence table +
+/// pod quadlets. Returns files plus per-app loud errors (never silent).
+pub fn gen_sni_with_store(
+    data: &Value,
+    store: &super::app_contract::ContractStore,
+    specs: &[crate::entry::EntrySpec],
+) -> (GenFiles, Vec<String>) {
+    use crate::entry::sni;
+    let mut out = GenFiles::new();
+    let mut errors: Vec<String> = Vec::new();
+    // Only specs carrying an SNI port participate. SNI ports are excluded
+    // from the direct entry DNAT (rendered beside this file): the proxy
+    // owns 443, and the commit path applies both tables in one step.
+    let sni_specs: Vec<crate::entry::EntrySpec> = specs
+        .iter()
+        .filter(|s| s.ports.iter().any(|p| p.sni.is_some()))
+        .cloned()
+        .collect();
+    if sni_specs.is_empty() {
+        return (out, errors);
+    }
+    // Merged params per app (site values over contract defaults):
+    // hostnames and reach values come from here; client_ip never does.
+    let mut merged_by_app: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Value>,
+    > = std::collections::BTreeMap::new();
+    for spec in &sni_specs {
+        let app_val = data.get("apps").and_then(Value::as_array).and_then(|l| {
+            l.iter().find(|a| {
+                a.get("name").and_then(Value::as_str) == Some(spec.app.as_str())
+                    && a.get("enabled") == Some(&Value::Bool(true))
+            })
+        });
+        let decl = match store.resolve_diag(
+            &spec.app,
+            app_val
+                .and_then(|a| a.get("image"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ) {
+            Ok(c) => c.decl,
+            Err(e) => {
+                errors.push(format!(
+                    "app {}: sni spec withheld: {}",
+                    spec.app, e.message
+                ));
+                continue;
+            }
+        };
+        let empty = Value::Null;
+        let merged = match merged_params_with_contract(&decl, app_val.unwrap_or(&empty)) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("app {}: sni spec withheld: {e}", spec.app));
+                continue;
+            }
+        };
+        // Contract self-declaration guard: a site param literally named
+        // `client_ip`/`sni_client_ip` is refused (client_ip rides the
+        // contract only and the site cannot override it).
+        if merged.contains_key("client_ip") || merged.contains_key("sni_client_ip") {
+            errors.push(format!(
+                "app {}: sni spec withheld: client_ip is contract self-declaration (site must not set client_ip/sni_client_ip)",
+                spec.app
+            ));
+            continue;
+        }
+        merged_by_app.insert(spec.app.clone(), merged);
+    }
+    // Proxy is enabled exactly when at least one SNI spec resolved.
+    let proxy_enabled = !merged_by_app.is_empty();
+    let routes = match sni::collect_sni_routes(&sni_specs, &merged_by_app, proxy_enabled) {
+        Ok(r) => r,
+        Err(e) => {
+            errors.push(format!("sni aggregation failed: {e}"));
+            return (out, errors);
+        }
+    };
+    if routes.is_empty() {
+        return (out, errors);
+    }
+    // The proxy table is atomic: render every artifact first, publish
+    // files only when all succeed (a half table must never reach the
+    // commit path).
+    let (proxy_instance, proxy_ip) = sni::proxy_identity(&routes);
+    // Transparent backend generation IPs: the pod sidecar's TPROXY
+    // divert keys on these source addresses (marks do not survive into
+    // the pod). Sorted and deduped for a stable quadlet rendering.
+    let mut transparent_ips: Vec<String> = routes
+        .iter()
+        .filter(|r| r.client_ip == sni::SNI_CLIENT_TRANSPARENT)
+        .map(|r| r.container_ip.clone())
+        .collect();
+    transparent_ips.sort();
+    transparent_ips.dedup();
+    let lan_nets = lan_cidr_nets(data);
+    let lan_ips = crate::entry::lan_ipv4_ips(data);
+    let cfg = match sni::render_haproxy_cfg(&routes, &lan_nets, &proxy_ip) {
+        Ok(c) => c,
+        Err(e) => {
+            errors.push(format!("sni haproxy render failed: {e}"));
+            return (out, errors);
+        }
+    };
+    let nft = match sni::render_sni_nft(
+        &routes,
+        &lan_ips,
+        crate::entry::BRIDGE_INTERFACE_NAME,
+        &proxy_ip,
+        sni::proxy_mark(&proxy_instance),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            errors.push(format!("sni nft render failed: {e}"));
+            return (out, errors);
+        }
+    };
+    // Per-instance filenames: old and new proxy generations coexist
+    // during blue/green drain, so the config file and the /run copy it
+    // is replayed to must never collide across instances.
+    out.insert(
+        format!("haproxy/haproxy-{proxy_instance}.cfg"),
+        (cfg.into_bytes(), 0o644),
+    );
+    out.insert(
+        "nftables/dxp4800-sni.nft".to_string(),
+        (nft.into_bytes(), 0o644),
+    );
+    // 443 coexistence table + proxy identity + reach-relaxation notices
+    // for the receipt. The drain path reads `proxy_instance` back from
+    // the OLD generation to find its stats socket.
+    let mut notices: Vec<String> = Vec::new();
+    for r in &routes {
+        if r.scope == "wan" {
+            notices.push(format!(
+                "sni reach: app {} serves 443 via the proxy from WAN+LAN (scope wan)",
+                r.app
+            ));
+        }
+    }
+    let table = sni::coexistence_table(&routes);
+    let doc = dxp4800_core::json_sorted_string(&serde_json::json!({
+        "proxy_instance": proxy_instance,
+        "proxy_ip": proxy_ip,
+        "proxy_vip": sni::SNI_PROXY_VIP,
+        "table": table,
+        "notices": notices,
+    }));
+    out.insert("entry/sni-443.json".to_string(), (doc.into_bytes(), 0o644));
+    let has_transparent = routes
+        .iter()
+        .any(|r| r.client_ip == sni::SNI_CLIENT_TRANSPARENT);
+    for (rel, bytes) in render_proxy_quadlets(
+        &proxy_instance,
+        &proxy_ip,
+        has_transparent,
+        &transparent_ips,
+    ) {
+        out.insert(rel, (bytes, 0o644));
+    }
+    (out, errors)
+}
+
+/// NAS-62 proxy pod units (pure): the pod plus the HAProxy member always,
+/// the netns-shared divert sidecar only with a transparent backend.
+/// Filenames, unit names and IPs carry the proxy instance so old and new
+/// pods coexist during drain (the IP resolves like app slots, never the
+/// VIP). The proxy IP is assigned on the POD (the pod netns is shared:
+/// member-level network settings would not take effect, so the DNAT
+/// target must be the pod address). The haproxy config mounts from the
+/// per-instance /run copy early-config replays out of the generation;
+/// the stats socket lives on a per-instance shared volume the host drain
+/// detector reads directly. The sidecar only touches pod-netns state
+/// (from-scoped return-route install + read-back, then waits); host-side
+/// state (VIP claim, nft tables, host fwmark routes) belongs to converge
+/// and boot replay.
+pub fn render_proxy_quadlets(
+    proxy_instance: &str,
+    proxy_ip: &str,
+    has_transparent: bool,
+    transparent_ips: &[String],
+) -> Vec<(String, Vec<u8>)> {
+    use crate::entry::sni;
+    let pod = format!("dxp4800-sni-proxy-{proxy_instance}");
+    let cfg_path = format!("{}/haproxy-{proxy_instance}.cfg", sni::SNI_RUN_DIR);
+    let sock_dir = format!("{}/sock-{proxy_instance}", sni::SNI_RUN_DIR);
+    let mut out = vec![
+        (
+            format!("quadlets/{pod}.pod"),
+            format!(
+                "# Generated by site-converge (NAS-62 SNI proxy pod)\n[Unit]\nDescription=SNI proxy pod (HAProxy + divert sidecar)\nAfter=dxp4800-net-network.service\nRequires=dxp4800-net-network.service\n[Pod]\nNetwork=dxp4800-net.network:ip={proxy_ip}\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+        (
+            format!("quadlets/{pod}-haproxy.container"),
+            format!(
+                "# Generated by site-converge (NAS-62 SNI proxy)\n[Unit]\nDescription=SNI L4 proxy (HAProxy official image)\nAfter=dxp4800-net-network.service\n[Container]\nImage={}\nPod={pod}.pod\nAddCapability=NET_BIND_SERVICE\nAddCapability=NET_ADMIN\nVolume={cfg_path}:/usr/local/etc/haproxy/haproxy.cfg:ro\nVolume={sock_dir}:/sock\nExec=haproxy -f /usr/local/etc/haproxy/haproxy.cfg -db\n[Service]\nRestart=always\n",
+                sni_proxy_haproxy_image(),
+            )
+            .into_bytes(),
+        ),
+    ];
+    if has_transparent {
+        // One --backend-ip per transparent generation IP: the sidecar
+        // claims replies FROM these sources (marks do not survive into
+        // the pod, so the sidecar matches source addresses, never the
+        // mark — but the mark's VALUE is its pod-local routing-table id,
+        // so each generation's sidecar installs into its own table).
+        let table = sni::proxy_mark(proxy_instance);
+        let mut backend_args = format!(" --table {table}");
+        for ip in transparent_ips {
+            backend_args.push_str(&format!(" --backend-ip {ip}"));
+        }
+        out.push((
+            format!("quadlets/{pod}-divert.container"),
+            format!(
+                "# Generated by site-converge (NAS-62 divert sidecar)\n[Unit]\nDescription=SNI divert sidecar (pod-netns return-route install + read-back, then wait)\n[Container]\nImage={}\nPod={pod}.pod\nUser=99\nAddCapability=NET_ADMIN\nExec=/usr/local/bin/dxp4800-sni-divert{backend_args}\n[Service]\nRestart=always\n",
+                sni_proxy_sidecar_image(),
+            )
+            .into_bytes(),
+        ));
+    }
+    out
+}
+
+/// HAProxy official image, digest-pinned (mirrored in the sni-divert
+/// declaration `containers`).
+pub fn sni_proxy_haproxy_image() -> &'static str {
+    crate::entry::sni::SNI_PROXY_IMAGE
+}
+
+/// Divert sidecar image, digest-pinned (`SNI_DIVERT_IMAGE`, mirrored in
+/// the declaration `containers`).
+pub fn sni_proxy_sidecar_image() -> &'static str {
+    crate::entry::sni::SNI_DIVERT_IMAGE
+}
+
+/// LAN CIDR nets for the HAProxy `from_lan` source ACL, derived per
+/// generation from the site interfaces (never fixed).
+fn lan_cidr_nets(data: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(ifaces) = data
+        .pointer("/system/network/interfaces")
+        .and_then(Value::as_object)
+    {
+        let mut names: Vec<&String> = ifaces.keys().collect();
+        names.sort();
+        for name in names {
+            let cfg = &ifaces[name.as_str()];
+            if let Some(addr) = cfg.get("address").and_then(Value::as_str)
+                && let Some(net) = cidr_to_network(addr)
+                && !out.iter().any(|x| x == &net)
+            {
+                out.push(net);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `172.17.16.12/24` -> `172.17.16.0/24` (IPv4 only; IPv6 SNI entry is
+/// refused elsewhere, so non-IPv4 CIDRs contribute nothing here).
+fn cidr_to_network(cidr: &str) -> Option<String> {
+    let (ip, prefix) = cidr.split_once('/')?;
+    let mut octets: Vec<u8> = Vec::new();
+    for p in ip.split('.') {
+        octets.push(p.parse::<u8>().ok()?);
+    }
+    if octets.len() != 4 {
+        return None;
+    }
+    let prefix: u32 = prefix.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let ip_u32 = ((octets[0] as u32) << 24)
+        | ((octets[1] as u32) << 16)
+        | ((octets[2] as u32) << 8)
+        | (octets[3] as u32);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let net = ip_u32 & mask;
+    Some(format!(
+        "{}.{}.{}.{}/{prefix}",
+        (net >> 24) & 0xff,
+        (net >> 16) & 0xff,
+        (net >> 8) & 0xff,
+        net & 0xff
+    ))
 }
 
 pub use crate::advertisements::{gen_discovery, gen_discovery_report};

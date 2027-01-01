@@ -43,7 +43,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
             tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
             tests/qemu-gitops-9b-test.sh tests/qemu-forward-compat-test.sh \
-            tests/qemu-degraded-root-test.sh \
+            tests/qemu-degraded-root-test.sh tests/sni-dataplane-e2e-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/ldap-san-coverage-fixture.sh \
@@ -2832,6 +2832,7 @@ check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-forward-compat
+check_apt_file_in_sync .github/apt/ci-sni-dataplane.txt .github/workflows/ci.yml sni-dataplane-e2e
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs plus the verify-artifacts
 # job (it runs the tarball-content verifications); publish pulls both
@@ -3387,7 +3388,7 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line\]' "app-images verify/publish builds the ten non-samba apps incl versitygw"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line, sni-divert\]' "app-images verify/publish builds the eleven non-samba apps incl versitygw and sni-divert"
 check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
 # Eighteenth-review item 1: dispatch validation is membership in the
 # actually-building set (verify/publish matrices + samba legs), executed
@@ -3946,7 +3947,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line sni-divert"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -4016,13 +4017,13 @@ for tool_job in ${BUILT_JOBS}; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: eleven built images, no
+# Declaration <-> Containerfile relation: twelve built images, no
 # declared-only stubs (bijection).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 11 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
-    ok "eleven Containerfiles, eleven declarations (bijection, no stubs)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 12 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 12 ]]; then
+    ok "twelve Containerfiles, twelve declarations (bijection, no stubs)"
 else
-    bad "Containerfile/declaration count broke (want 11 Containerfiles + 11 declarations)"
+    bad "Containerfile/declaration count broke (want 12 Containerfiles + 12 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE

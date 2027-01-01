@@ -83,8 +83,20 @@ fn drain_has_sessions(
                 .map_err(|e| format!("drain probe cannot read {}: {e}", path.display()))?;
             Ok(conntrack_reply_sessions_for_ports(&text, old_ip, ports) > 0)
         }
+        "haproxy-stats" => {
+            // NAS-62: haproxy-stats drains count old-generation sessions
+            // on the OLD PROXY's host stats socket (per-backend server
+            // rows, never mixed with the new generation). The backend
+            // container has no such socket, so probing it there would
+            // read nothing and drain instantly (the regressed path this
+            // replaces). The switch routes haproxy-stats through
+            // `sni_drain_wait`, never through this arm.
+            Err(
+                "haproxy-stats must drain through the old proxy socket (sni_drain_wait); direct drain_wait has no proxy context".to_string(),
+            )
+        }
         other => Err(format!(
-            "unknown drain detector {other:?} (conntrack-reply|app-layer)"
+            "unknown drain detector {other:?} (conntrack-reply|app-layer|haproxy-stats)"
         )),
     }
 }

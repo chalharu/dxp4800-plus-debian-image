@@ -13,7 +13,7 @@
 #     --detect-os 0/1 --detect-failed 0/1
 #
 # Scopes (the gate step maps each job to one):
-#   app-images: static (always 1), mverify/mpublish (the 10-app matrix),
+#   app-images: static (always 1), mverify/mpublish (the 11-app matrix),
 #     sverify/spublish (the samba legs + samba cells), pebble (the Pebble
 #     ACME E2E). The m/s split exists because dispatch scopes the matrix
 #     and the samba legs differently: a named dispatch legitimately skips
@@ -98,9 +98,9 @@ pebble_admits() { # $1 = app -> 0/1: does this dispatch target need the E2E?
 
 # The matrix legs that the dispatch scope admits. Kept next to the
 # workflow matrices by the static gate (MATRIX_SYNC below).
-MATRIX_APPS="smart iscsi borg ldap heimdal lego discovery versitygw notify-gmail notify-line"
+MATRIX_APPS="smart iscsi borg ldap heimdal lego discovery versitygw notify-gmail notify-line sni-divert"
 
-matrix_admits() { # $1 = app -> 0/1: does the 10-app matrix run this app?
+matrix_admits() { # $1 = app -> 0/1: does the 11-app matrix run this app?
     local want="$1" a
     [[ "${want}" == "all" ]] && return 0
     for a in ${MATRIX_APPS}; do
