@@ -85,9 +85,24 @@ def handle(raw, ctx, transparent_ip, portal_ip, emit):
         print(f"CONN dst={dst} peer={peer} proxied={claimed}", flush=True)
         emit(f"CONN dst={dst} peer={peer} proxied={claimed}\n")
         if path == "/hold":
-            import time
+            import select
 
-            time.sleep(60)
+            # Hold the session open (up to 60s) but notice peer departure:
+            # a raw-socket readability check each second sees the client
+            # FIN (peek, never consumed), so killing the client ends the
+            # backend leg promptly and the proxy session drains instead
+            # of lingering until the full hold expires. An unconditional
+            # sleep would model a backend that ignores peer close and
+            # would keep scur pinned for the whole hold.
+            for _ in range(60):
+                r, _, _ = select.select([raw], [], [], 1.0)
+                if not r:
+                    continue
+                try:
+                    if raw.recv(1, socket.MSG_PEEK) == b"":
+                        return
+                except OSError:
+                    return
         try:
             body = f"ok {dst}".encode()
             tls.sendall(
