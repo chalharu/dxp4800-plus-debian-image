@@ -60,6 +60,17 @@ ok() { echo "ok   - $*"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL - $*" >&2; FAIL=$((FAIL + 1)); }
 
 cleanup() {
+    if [[ "${FWD_INSERTED:-0}" == "1" ]]; then
+        for rule in \
+            "-s 192.168.200.0/24 -d 10.89.0.0/16" \
+            "-s 10.89.0.0/16 -d 192.168.200.0/24" \
+            "-s 198.51.100.0/30 -d 10.89.0.0/16" \
+            "-s 10.89.0.0/16 -d 198.51.100.0/30" \
+            "-s 10.89.0.0/16 -d 10.89.0.0/16"; do
+            # shellcheck disable=SC2086
+            iptables -D FORWARD ${rule} -j ACCEPT 2>/dev/null || true
+        done
+    fi
     [[ -n "${HOLD_PID}" ]] && kill "${HOLD_PID}" 2>/dev/null || true
     [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
     for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
@@ -138,13 +149,25 @@ for ns in snilan sniproxy sniproxy2 snibackend; do
     ip netns exec "${ns}" sysctl -qw net.ipv4.conf.all.rp_filter=2
 done
 echo "topology up (bridge ${BR}, 5 netns)"
-# The runner must forward between the test links with default ACCEPT:
-# anything stricter would drop test traffic outside this table.
-if iptables -S FORWARD 2>/dev/null | grep -qE "DROP|REJECT" \
-    || [[ "$(iptables -S FORWARD 2>/dev/null | head -n 1)" == *DROP* ]]; then
-    echo "FAIL - runner FORWARD chain is not default-ACCEPT; refusing a misleading run" >&2
-    exit 1
-fi
+# Forwarding for the test subnets only (scoped ACCEPTs at the head of
+# FORWARD, removed on exit): the runner default is ACCEPT, but anything
+# stricter (policy DROP, strict host firewall) would otherwise drop test
+# traffic outside this table. Bridge-nf also pushes intra-bridge IPv4
+# through FORWARD, so the bridge-internal leg is covered too.
+for rule in \
+    "-s 192.168.200.0/24 -d 10.89.0.0/16" \
+    "-s 10.89.0.0/16 -d 192.168.200.0/24" \
+    "-s 198.51.100.0/30 -d 10.89.0.0/16" \
+    "-s 10.89.0.0/16 -d 198.51.100.0/30" \
+    "-s 10.89.0.0/16 -d 10.89.0.0/16"; do
+    # shellcheck disable=SC2086
+    iptables -I FORWARD 1 ${rule} -j ACCEPT \
+        || {
+            echo "FAIL - cannot insert scoped FORWARD accept (${rule})" >&2
+            exit 1
+        }
+done
+FWD_INSERTED=1
 
 # ---- certificates ----------------------------------------------------
 openssl req -x509 -newkey rsa:2048 -keyout "${WORK}/key.pem" \

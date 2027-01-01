@@ -31,9 +31,13 @@ pub const SNI_PROXY_VIP: &str = "10.89.0.43";
 /// `tools/tool-images/dxp4800-sni-divert.app.yaml` `containers`).
 pub const SNI_PROXY_IMAGE: &str = "docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a";
 
-/// Divert sidecar image (tag release; digest written back on first publish
-/// into this constant and the declaration above).
-pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0";
+/// Divert sidecar image, digest-pinned (published 1.0.0-p0; the pin is
+/// the registry-resolved manifest digest, verified against the
+/// published config: entrypoint dxp4800-sni-divert, user 99, amd64).
+/// Mirrored in `tools/tool-images/dxp4800-sni-divert.app.yaml`
+/// `containers`; the declaration `image:` tag stays as the release
+/// channel the publish flow asserts.
+pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0@sha256:f9cff8455f3af427d054d82e21ef46c50892e2732bfd5b4e611193d832040804";
 
 /// Kernel table id for the transparent return path (sidecar installs the
 /// `ip rule fwmark -> table` entry; nft marks the packets).

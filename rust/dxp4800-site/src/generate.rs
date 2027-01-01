@@ -751,8 +751,8 @@ pub fn sni_proxy_haproxy_image() -> &'static str {
     crate::entry::sni::SNI_PROXY_IMAGE
 }
 
-/// Divert sidecar image (release tag; digest written back on first
-/// publish into `SNI_DIVERT_IMAGE` and the declaration `containers`).
+/// Divert sidecar image, digest-pinned (`SNI_DIVERT_IMAGE`, mirrored in
+/// the declaration `containers`).
 pub fn sni_proxy_sidecar_image() -> &'static str {
     crate::entry::sni::SNI_DIVERT_IMAGE
 }
