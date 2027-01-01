@@ -262,7 +262,7 @@ ip netns exec sniproxy bash "${DIVERT_SH}" --pod-ip "${PROXY1_IP}" \
     --mark 0x1 --table dxp4800_sni_pod >"${WORK}/divert1.log" 2>&1 &
 DIVERT_PIDS="$!"
 sleep 2
-if ! ip netns exec sniproxy nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy to"; then
+if ! ip netns exec sniproxy nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy"; then
     echo "FAIL - pod TPROXY divert rule did not read back" >&2
     echo "--- divert1.log ---" >&2
     cat "${WORK}/divert1.log" >&2 || true
@@ -428,7 +428,7 @@ ip netns exec sniproxy2 bash "${DIVERT_SH}" --pod-ip "${PROXY2_IP}" \
     --mark 0x1 --table dxp4800_sni_pod >/dev/null 2>&1 &
 DIVERT_PIDS="${DIVERT_PIDS} $!"
 sleep 2
-ip netns exec sniproxy2 nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy to" || {
+ip netns exec sniproxy2 nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy" || {
     echo "FAIL - generation 2 pod divert did not read back" >&2
     exit 1
 }

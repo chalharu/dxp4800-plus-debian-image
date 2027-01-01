@@ -56,8 +56,9 @@ command -v nft >/dev/null || die "nft tool missing"
 # scoping: the kernel rejects TPROXY rules without a transport protocol
 # match (`Transparent proxy support requires transport protocol match`),
 # and sport 443 is exact here — the host only marks backend egress with
-# source port 443.
-RULE_PARTS=(meta mark "${MARK}" tcp sport 443 tproxy to "${POD_IP}:443")
+# source port 443. `tproxy ip` (not bare `tproxy`): inet tables require
+# the family disambiguator, the same lesson as `dnat ip` on the host.
+RULE_PARTS=(meta mark "${MARK}" tcp sport 443 tproxy ip to "${POD_IP}:443")
 
 install_divert() {
   # Pod-local TPROXY divert (this netns only): marked backend returns
@@ -77,8 +78,8 @@ install_divert() {
   rules="$(nft list chain inet "${TABLE}" mangle_in 2>/dev/null || true)"
   if ! rule_present "${rules}"; then
     nft add rule inet "${TABLE}" mangle_in "${RULE_PARTS[@]}" \
-      || die "cannot install pod TPROXY rule (mark ${MARK} tproxy to ${POD_IP}:443)"
-    log "installed pod TPROXY rule (mark ${MARK} tproxy to ${POD_IP}:443)"
+      || die "cannot install pod TPROXY rule (mark ${MARK} tproxy ip to ${POD_IP}:443)"
+    log "installed pod TPROXY rule (mark ${MARK} tproxy ip to ${POD_IP}:443)"
   fi
   # fwmark policy route into the local table (this netns only): marked
   # packets must be delivered locally even though their destination is
@@ -103,7 +104,7 @@ install_divert() {
 rule_present() {
   local text="$1"
   grep -q "meta mark ${MARK}" <<<"${text}" \
-    && grep -q "tproxy to" <<<"${text}" \
+    && grep -q "tproxy" <<<"${text}" \
     && grep -qF "${POD_IP}" <<<"${text}" \
     && grep -q "443" <<<"${text}"
 }
@@ -115,7 +116,7 @@ read_back() {
   rules="$(nft list chain inet "${TABLE}" mangle_in 2>/dev/null)" \
     || die "pod mangle chain missing on read-back (table ${TABLE})"
   rule_present "${rules}" \
-    || die "pod TPROXY rule missing on read-back (mark ${MARK} tproxy to ${POD_IP}:443)"
+    || die "pod TPROXY rule missing on read-back (mark ${MARK} tproxy ip to ${POD_IP}:443)"
   ip rule show | grep -qw "fwmark ${MARK}" \
     || die "pod fwmark policy rule missing on read-back"
   ip route show table 100 2>/dev/null | grep -qw "local" \
