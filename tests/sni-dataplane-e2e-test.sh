@@ -350,6 +350,9 @@ else
     echo "--- host policy routing state at failure time ---" >&2
     ip rule show >&2 || true
     ip route show table 100 >&2 || true
+    echo "--- who else touches marks (connmark restore would zero ours)? ---" >&2
+    nft list ruleset 2>/dev/null | grep -in "connmark\|restore-mark\|mark set" | head -n 30 >&2 || true
+    iptables -t mangle -S 2>/dev/null | head -n 20 >&2 || true
     echo "--- does a marked lookup actually use table 100? ---" >&2
     ip route get 192.168.200.10 mark 0x1 >&2 || true
     echo "--- backend gateway selection and ARP (L2 vs L3 path?) ---" >&2
