@@ -29,11 +29,10 @@ pub(crate) use switch::{
     close_and_apply_old_entries, close_generation_entries, commit_entry_specs,
     ctdb_post_switch_settled, effective_commit_specs, ensure_sni_proxy, entry_specs_from,
     mark_ctdb_switch_active, proxy_unit_names, prune_sni_return_to_current, push_switch_trace,
-    quadlet_ip, read_sni_proxy,
-    reset_wedged_ctdb_transport, restore_ctdb_old_peers, revalidate_quadlet_volumes_before_start,
-    rollback_switch, sni_drain_wait, stale_peer_holders, stop_blocked_app, stop_sni_proxy,
-    verify_close_set_absent_from_files, wait_new_ctdb_solo, wait_old_ctdb_settled,
-    write_ctdb_peers_file,
+    quadlet_ip, read_sni_proxy, reset_wedged_ctdb_transport, restore_ctdb_old_peers,
+    revalidate_quadlet_volumes_before_start, rollback_switch, sni_drain_wait, stale_peer_holders,
+    stop_blocked_app, stop_sni_proxy, verify_close_set_absent_from_files, wait_new_ctdb_solo,
+    wait_old_ctdb_settled, write_ctdb_peers_file,
 };
 pub use switch::{check_generation_ip_collisions, newcomer_missing_spec_cause};
 

@@ -48,27 +48,33 @@ if grep -q 'meta mark set' "${RULES}"; then
     PROXY_IP="$(sed -n 's/.*dnat to \([0-9.]*\):443.*/\1/p' "${RULES}" | head -n 1)"
     [[ -n "${PROXY_IP}" ]] \
         || { log "ERROR: sni rules mark transparent egress but carry no dnat target; refusing blind return install"; exit 1; }
-    if "${IP_BIN}" rule show 2>/dev/null | grep -q "fwmark ${MARK}.*lookup ${TABLE}"; then
+    # Capture-then-grep (never `ip ... | grep -q`: SIGPIPE under pipefail).
+    RULE_SHOW="$("${IP_BIN}" rule show 2>/dev/null || true)"
+    if grep -q "fwmark ${MARK}.*lookup ${TABLE}" <<<"${RULE_SHOW}"; then
         log "fwmark rule (fwmark ${MARK} lookup ${TABLE}) already present at boot"
     else
         "${IP_BIN}" rule add fwmark "${MARK}" table "${TABLE}" \
             || { log "ERROR: cannot install sni fwmark rule at boot (loud)"; exit 1; }
         log "installed sni fwmark rule (fwmark ${MARK} lookup ${TABLE}) at boot"
     fi
-    if "${IP_BIN}" route show table "${TABLE}" 2>/dev/null | grep -q "default via ${PROXY_IP} dev ${BRIDGE}"; then
+    ROUTE_SHOW="$("${IP_BIN}" route show table "${TABLE}" 2>/dev/null || true)"
+    if grep -q "default via ${PROXY_IP} dev ${BRIDGE}" <<<"${ROUTE_SHOW}"; then
         log "sni return route (default via ${PROXY_IP} dev ${BRIDGE} table ${TABLE}) already present at boot"
     else
         "${IP_BIN}" route replace default via "${PROXY_IP}" dev "${BRIDGE}" table "${TABLE}" \
             || { log "ERROR: cannot install sni return route at boot (loud)"; exit 1; }
         log "installed sni return route (default via ${PROXY_IP} dev ${BRIDGE} table ${TABLE}) at boot"
     fi
-    "${IP_BIN}" rule show 2>/dev/null | grep -q "fwmark ${MARK}.*lookup ${TABLE}" \
+    RULE_BACK="$("${IP_BIN}" rule show 2>/dev/null || true)"
+    grep -q "fwmark ${MARK}.*lookup ${TABLE}" <<<"${RULE_BACK}" \
         || { log "ERROR: sni fwmark rule did not read back at boot (loud)"; exit 1; }
-    "${IP_BIN}" route show table "${TABLE}" 2>/dev/null | grep -q "default via ${PROXY_IP} dev ${BRIDGE}" \
+    ROUTE_BACK="$("${IP_BIN}" route show table "${TABLE}" 2>/dev/null || true)"
+    grep -q "default via ${PROXY_IP} dev ${BRIDGE}" <<<"${ROUTE_BACK}" \
         || { log "ERROR: sni return route did not read back at boot (loud)"; exit 1; }
     log "sni return path verified at boot (fwmark rule + return route read back)"
 fi
-if "${IP_BIN}" -o addr show dev "${BRIDGE}" 2>/dev/null | grep -qw "${VIP}/32"; then
+ADDR_SHOW="$("${IP_BIN}" -o addr show dev "${BRIDGE}" 2>/dev/null || true)"
+if grep -qw "${VIP}/32" <<<"${ADDR_SHOW}"; then
     log "proxy VIP ${VIP}/32 already on ${BRIDGE}"
 else
     "${IP_BIN}" addr add "${VIP}/32" dev "${BRIDGE}" \

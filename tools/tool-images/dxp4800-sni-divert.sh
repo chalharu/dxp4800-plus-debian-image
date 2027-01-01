@@ -80,13 +80,14 @@ install_divert() {
   local ip
   # shellcheck disable=SC2086
   for ip in ${BACKEND_IPS}; do
-    if ! ip rule show | grep -qw "from ${ip} lookup ${TABLE}"; then
+    # Capture-then-grep (never `ip ... | grep -q`: SIGPIPE under pipefail).
+    if ! grep -qw "from ${ip} lookup ${TABLE}" <<<"$(ip rule show 2>/dev/null || true)"; then
       ip rule add from "${ip}" table "${TABLE}" \
         || die "cannot install pod return rule for backend ${ip}"
       log "installed pod return rule (from ${ip} lookup ${TABLE})"
     fi
   done
-  if ! ip route show table "${TABLE}" 2>/dev/null | grep -qw "local"; then
+  if ! grep -qw "local" <<<"$(ip route show table "${TABLE}" 2>/dev/null || true)"; then
     ip route replace local 0.0.0.0/0 dev lo table "${TABLE}" \
       || die "cannot install pod local table route"
     log "installed pod local table route"
@@ -112,7 +113,7 @@ read_back() {
     || die "pod ip rules missing on read-back"
   rule_present "${rules}" \
     || die "pod return rule missing on read-back (backends:${BACKEND_IPS} table ${TABLE})"
-  ip route show table "${TABLE}" 2>/dev/null | grep -qw "local" \
+  grep -qw "local" <<<"$(ip route show table "${TABLE}" 2>/dev/null || true)" \
     || die "pod local table route missing on read-back (table ${TABLE})"
   log "pod divert read-back OK (from-scoped local delivery)"
 }

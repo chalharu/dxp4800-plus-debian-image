@@ -247,10 +247,12 @@ nft -f "${WORK}/gen1/nftables/dxp4800-sni.nft" || {
     echo "FAIL - applying the rendered sni nft table failed" >&2
     exit 1
 }
-nft list table ip dxp4800_sni | grep -q "mark set" || {
+# Capture-then-grep (never `producer | grep -q`: SIGPIPE under pipefail).
+SNI_LIVE="$(nft list table ip dxp4800_sni 2>&1 || true)"
+if ! grep -q "mark set" <<<"${SNI_LIVE}"; then
     echo "FAIL - applied table lost the transparent return mark rule" >&2
     exit 1
-}
+fi
 ok "rendered sni nft table applied with the transparent mark rule"
 # Host return steering for generation 1 (what converge ensure installs
 # beside the table): marked backend egress routes into the proxy pod.
@@ -266,14 +268,16 @@ ip route replace default via "${PROXY1_IP}" dev "${BR}" table "${MARK1}" || {
     echo "FAIL - cannot install the host return route" >&2
     exit 1
 }
-ip rule show | grep -q "fwmark ${MARK1_HEX}.*lookup ${MARK1}" || {
+RULES1="$(ip rule show 2>/dev/null || true)"
+if ! grep -q "fwmark ${MARK1_HEX}.*lookup ${MARK1}" <<<"${RULES1}"; then
     echo "FAIL - host fwmark rule did not read back" >&2
     exit 1
-}
-ip route show table "${MARK1}" | grep -q "default via ${PROXY1_IP} dev ${BR}" || {
+fi
+ROUTES1="$(ip route show table "${MARK1}" 2>/dev/null || true)"
+if ! grep -q "default via ${PROXY1_IP} dev ${BR}" <<<"${ROUTES1}"; then
     echo "FAIL - host return route did not read back" >&2
     exit 1
-}
+fi
 ok "host fwmark rule + return route installed and read back (table ${MARK1})"
 # Debug triangulation (throwaway tables, never the artifact): count
 # backend replies reaching host prerouting, the host->pod forward leg,
@@ -322,7 +326,8 @@ ip netns exec sniproxy bash "${DIVERT_SH}" \
     --table "${MARK1}" --backend-ip "${GW1}" >"${WORK}/divert1.log" 2>&1 &
 DIVERT_PIDS="$!"
 sleep 2
-if ! ip netns exec sniproxy ip rule show 2>/dev/null | grep -q "from ${GW1}.*lookup ${MARK1}"; then
+POD_RULES="$(ip netns exec sniproxy ip rule show 2>/dev/null || true)"
+if ! grep -q "from ${GW1}.*lookup ${MARK1}" <<<"${POD_RULES}"; then
     echo "FAIL - pod return rule did not read back" >&2
     echo "--- divert1.log ---" >&2
     cat "${WORK}/divert1.log" >&2 || true
@@ -331,7 +336,8 @@ if ! ip netns exec sniproxy ip rule show 2>/dev/null | grep -q "from ${GW1}.*loo
     ip netns exec sniproxy ip route show table "${MARK1}" >&2 || true
     exit 1
 fi
-if ! ip netns exec sniproxy ip route show table "${MARK1}" 2>/dev/null | grep -q "local"; then
+POD_ROUTES="$(ip netns exec sniproxy ip route show table "${MARK1}" 2>/dev/null || true)"
+if ! grep -q "local" <<<"${POD_ROUTES}"; then
     echo "FAIL - pod local table route did not read back" >&2
     exit 1
 fi
@@ -611,18 +617,33 @@ nft -f "${WORK}/gen2-merged.nft" || {
     exit 1
 }
 # Live truth after the flip: gen2 owns DNAT, both marks steer.
-nft list table ip dxp4800_sni | grep -q "dnat to ${PROXY2_IP}:443" || {
+# Every branch dumps the applied file and the live table: a mismatch
+# between them distinguishes a merge bug from an apply/read-back one.
+LIVE_SNI="$(nft list table ip dxp4800_sni 2>&1 || true)"
+if ! grep -q "dnat to ${PROXY2_IP}:443" <<<"${LIVE_SNI}"; then
     echo "FAIL - DNAT did not flip to generation 2" >&2
+    echo "--- merged file applied ---" >&2
+    cat "${WORK}/gen2-merged.nft" >&2 || true
+    echo "--- live table ---" >&2
+    echo "${LIVE_SNI}" >&2
     exit 1
-}
-nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK1_HEX}" || {
+fi
+if ! grep -q "meta mark set ${MARK1_HEX}" <<<"${LIVE_SNI}"; then
     echo "FAIL - old mark lost at the flip (held session would break)" >&2
+    echo "--- merged file applied ---" >&2
+    cat "${WORK}/gen2-merged.nft" >&2 || true
+    echo "--- live table ---" >&2
+    echo "${LIVE_SNI}" >&2
     exit 1
-}
-nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK2_HEX}" || {
+fi
+if ! grep -q "meta mark set ${MARK2_HEX}" <<<"${LIVE_SNI}"; then
     echo "FAIL - new mark missing after the flip" >&2
+    echo "--- merged file applied ---" >&2
+    cat "${WORK}/gen2-merged.nft" >&2 || true
+    echo "--- live table ---" >&2
+    echo "${LIVE_SNI}" >&2
     exit 1
-}
+fi
 ok "live table merged: gen2 DNAT with both generations' marks"
 mkdir -p "${WORK}/sock-${PROXY2_INST}"
 ip netns exec sniproxy2 unshare -m bash -c \
@@ -641,14 +662,17 @@ ip route replace default via "${PROXY2_IP}" dev "${BR}" table "${MARK2}" || {
     echo "FAIL - cannot install the generation 2 return route" >&2
     exit 1
 }
-if ip rule show | grep -q "fwmark ${MARK2_HEX}.*lookup ${MARK2}" \
-    && ip route show table "${MARK2}" | grep -q "default via ${PROXY2_IP} dev ${BR}"; then
+RULES2="$(ip rule show 2>/dev/null || true)"
+ROUTES2="$(ip route show table "${MARK2}" 2>/dev/null || true)"
+if grep -q "fwmark ${MARK2_HEX}.*lookup ${MARK2}" <<<"${RULES2}" \
+    && grep -q "default via ${PROXY2_IP} dev ${BR}" <<<"${ROUTES2}"; then
     ok "generation 2 host steering installed and read back (table ${MARK2})"
 else
     echo "FAIL - generation 2 host steering did not read back" >&2
     exit 1
 fi
-if ip rule show | grep -q "fwmark ${MARK1_HEX}.*lookup ${MARK1}"; then
+RULES_NOW="$(ip rule show 2>/dev/null || true)"
+if grep -q "fwmark ${MARK1_HEX}.*lookup ${MARK1}" <<<"${RULES_NOW}"; then
     ok "old steering survives the flip (both generations steer the drain)"
 else
     echo "FAIL - old steering lost at the flip (held session would break)" >&2
@@ -658,14 +682,16 @@ ip netns exec sniproxy2 bash "${DIVERT_SH}" \
     --table "${MARK2}" --backend-ip "${GW2}" >/dev/null 2>&1 &
 DIVERT_PIDS="${DIVERT_PIDS} $!"
 sleep 2
-ip netns exec sniproxy2 ip rule show 2>/dev/null | grep -q "from ${GW2}.*lookup ${MARK2}" || {
+POD2_RULES="$(ip netns exec sniproxy2 ip rule show 2>/dev/null || true)"
+if ! grep -q "from ${GW2}.*lookup ${MARK2}" <<<"${POD2_RULES}"; then
     echo "FAIL - generation 2 pod divert did not read back" >&2
     exit 1
-}
-ip netns exec sniproxy2 ip route show table "${MARK2}" 2>/dev/null | grep -q "local" || {
+fi
+POD2_ROUTES="$(ip netns exec sniproxy2 ip route show table "${MARK2}" 2>/dev/null || true)"
+if ! grep -q "local" <<<"${POD2_ROUTES}"; then
     echo "FAIL - generation 2 pod local route did not read back" >&2
     exit 1
-}
+fi
 ok "generation 2 pod divert installed and read back"
 # New connections land on generation 2's backend.
 if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
@@ -711,7 +737,8 @@ fi
 pkill -f "haproxy.*${PROXY1_INST}" 2>/dev/null || true
 pkill -f "dxp4800-sni-divert.sh.*${MARK1} " 2>/dev/null || true
 sleep 2
-if ip netns exec sniproxy ss -tln 2>/dev/null | grep -q ":443 "; then
+SS_OUT="$(ip netns exec sniproxy ss -tln 2>/dev/null || true)"
+if grep -q ":443 " <<<"${SS_OUT}"; then
     bad "old proxy pod still listens after stop (prune would strand steering)"
 else
     ok "old proxy pod stopped (nothing listens in its netns)"
@@ -722,17 +749,19 @@ nft -f "${WORK}/gen2/nftables/dxp4800-sni.nft" || {
     echo "FAIL - plain generation 2 re-apply (prune) failed" >&2
     exit 1
 }
-if nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK1_HEX}"; then
+LIVE_AFTER="$(nft list table ip dxp4800_sni 2>&1 || true)"
+RULES_AFTER="$(ip rule show 2>/dev/null || true)"
+if grep -q "meta mark set ${MARK1_HEX}" <<<"${LIVE_AFTER}"; then
     bad "old mark lines linger after prune (stale steering)"
 else
     ok "prune dropped the old mark lines from the live table"
 fi
-if nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK2_HEX}"; then
+if grep -q "meta mark set ${MARK2_HEX}" <<<"${LIVE_AFTER}"; then
     ok "current generation steering survives the prune"
 else
     bad "prune removed the current generation's marks"
 fi
-if ip rule show | grep -q "lookup ${MARK1}"; then
+if grep -q "lookup ${MARK1}" <<<"${RULES_AFTER}"; then
     bad "old fwmark rule lingers after prune"
 else
     ok "old host steering deleted (no rule references table ${MARK1})"

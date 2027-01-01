@@ -518,10 +518,8 @@ fn live_sni_marks() -> Vec<(String, u32)> {
 /// merged table never touches the generation dir, so on-disk files stay
 /// the plain per-generation render while live carries the drain merge.
 fn apply_nft_text(text: &str, what: &str) -> Result<(), String> {
-    let path =
-        std::env::temp_dir().join(format!("dxp4800-sni-apply-{}.nft", std::process::id()));
-    std::fs::write(&path, text)
-        .map_err(|e| format!("sni {what}: cannot stage nft text: {e}"))?;
+    let path = std::env::temp_dir().join(format!("dxp4800-sni-apply-{}.nft", std::process::id()));
+    std::fs::write(&path, text).map_err(|e| format!("sni {what}: cannot stage nft text: {e}"))?;
     let r = crate::entry::apply_nft_file(&path);
     let _ = std::fs::remove_file(&path);
     r.map_err(|e| format!("sni {what} failed: {e}"))
@@ -563,7 +561,9 @@ pub fn prune_sni_return_to_current(new_gen: &Path, old_mark: u32) -> Result<(), 
         return Ok(());
     }
     clear_sni_return_for_mark(old_mark).map_err(|e| {
-        format!("old sni return-path prune failed ({e}); stale steering lingers past the stopped pod")
+        format!(
+            "old sni return-path prune failed ({e}); stale steering lingers past the stopped pod"
+        )
     })?;
     let path = new_gen.join("nftables/dxp4800-sni.nft");
     if !path.is_file() {
@@ -732,9 +732,8 @@ pub fn rollback_sni_nft(
     }
     match (old_sni_nft, new_sni_nft) {
         (Some(path), _) => {
-            let old_text = std::fs::read_to_string(path).map_err(|e| {
-                format!("sni nft rollback: cannot read {}: {e}", path.display())
-            })?;
+            let old_text = std::fs::read_to_string(path)
+                .map_err(|e| format!("sni nft rollback: cannot read {}: {e}", path.display()))?;
             // Keep any newer marks already live (a new generation that
             // briefly served keeps draining), the same merge as apply.
             let merged = match live_sni_nft_text() {
@@ -1280,10 +1279,8 @@ mod tests {
         );
         // Blind installs and dead binaries are loud.
         ensure_sni_return_on(fake, "", "10.89.9.43", mark).expect_err("empty bridge is loud");
-        ensure_sni_return_on(fake, "dxp4800br0", "", mark)
-            .expect_err("empty proxy IP is loud");
-        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", 0)
-            .expect_err("zero mark is loud");
+        ensure_sni_return_on(fake, "dxp4800br0", "", mark).expect_err("empty proxy IP is loud");
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", 0).expect_err("zero mark is loud");
         ensure_sni_return_on("/nonexistent-ip-binary", "dxp4800br0", "10.89.9.43", mark)
             .expect_err("spawn failure is loud");
         let _ = std::fs::remove_dir_all(&root);
@@ -1341,7 +1338,11 @@ mod tests {
         assert!(return_rule_present(rules, mark, mark));
         assert!(!return_rule_present(rules, mark, mark + 1));
         assert!(!return_rule_present(rules, mark + 1, mark));
-        assert!(!return_rule_present("32766:\tfrom all lookup main\n", mark, mark));
+        assert!(!return_rule_present(
+            "32766:\tfrom all lookup main\n",
+            mark,
+            mark
+        ));
         let routes = "default via 10.89.9.43 dev dxp4800br0\n";
         assert!(return_route_present(routes, "10.89.9.43", "dxp4800br0"));
         assert!(!return_route_present(routes, "10.89.9.99", "dxp4800br0"));
@@ -1377,9 +1378,7 @@ mod tests {
             "every mark line parses to (backend, mark)"
         );
         // A proxy-only file carries no marks.
-        assert!(
-            sni_marks_in_text("table ip dxp4800_sni {\n  chain in {\n  }\n}\n").is_empty()
-        );
+        assert!(sni_marks_in_text("table ip dxp4800_sni {\n  chain in {\n  }\n}\n").is_empty());
         // Decimal set values (never rendered, but tolerated) parse too.
         let live = format!(
             "table ip dxp4800_sni {{\n    ip saddr 10.89.0.21 tcp dport 443 meta mark set {new_mark} accept\n}}\n"
@@ -1389,7 +1388,10 @@ mod tests {
             vec![("10.89.0.21".to_string(), new_mark)]
         );
         // Non-mark lines never parse.
-        assert!(sni_marks_in_text("    ip daddr 1.2.3.4 tcp dport 443 dnat to 10.89.9.43:443\n").is_empty());
+        assert!(
+            sni_marks_in_text("    ip daddr 1.2.3.4 tcp dport 443 dnat to 10.89.9.43:443\n")
+                .is_empty()
+        );
     }
 
     #[test]
