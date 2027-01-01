@@ -57,7 +57,6 @@ HAPROXY_PIDS=""
 BACKEND_PID=""
 HOLD_PID=""
 DIVERT_PIDS=""
-TRACE_PID=""
 
 ok() { echo "ok   - $*"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL - $*" >&2; FAIL=$((FAIL + 1)); }
@@ -75,7 +74,6 @@ cleanup() {
         done
     fi
     [[ -n "${HOLD_PID}" ]] && kill "${HOLD_PID}" 2>/dev/null || true
-    [[ -n "${TRACE_PID}" ]] && kill "${TRACE_PID}" 2>/dev/null || true
     [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
     for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
     for p in ${DIVERT_PIDS}; do kill "${p}" 2>/dev/null || true; done
@@ -259,6 +257,11 @@ nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 counter
 nft add chain ip e2edbg fw '{ type filter hook forward priority -11; policy accept; }'
 nft add rule ip e2edbg fw ip daddr "${PROXY1_IP}" counter
 nft add rule ip e2edbg fw ip saddr "${GW1}" tcp sport 443 counter
+# The decisive split: do the backend replies reach FORWARD already
+# marked (FIB ignored the mark) or unmarked (the sni mark rule never
+# set it despite matching the same selector)?
+nft add rule ip e2edbg fw meta mark 0x1 ip saddr "${GW1}" tcp sport 443 counter
+nft add rule ip e2edbg fw meta mark 0x0 ip saddr "${GW1}" tcp sport 443 counter
 ip netns exec sniproxy nft add table ip e2edbg
 ip netns exec sniproxy nft add chain ip e2edbg pre '{ type filter hook prerouting priority -151; policy accept; }'
 ip netns exec sniproxy nft add rule ip e2edbg pre meta mark 0x1 counter
@@ -298,11 +301,8 @@ ip netns exec sniproxy ip route show table 100 2>/dev/null | grep -q "local" || 
     exit 1
 }
 ok "pod divert installed and read back (shipped sidecar path)"
-# Trace verdicts during the readiness window (throwaway debugging):
-# shows whether the sni mark rule fires and what mark each backend
-# reply carries into the routing decision.
-nft monitor trace >"${WORK}/trace.log" 2>&1 &
-TRACE_PID="$!"
+# (Trace verdicts were tried here; the runner produced no trace
+# events, so the mark split above carries the diagnosis instead.)
 kill -0 "${BACKEND_PID}" 2>/dev/null || {
     echo "FAIL - fixture backend died at startup" >&2
     exit 1
@@ -311,8 +311,6 @@ kill -0 "${BACKEND_PID}" 2>/dev/null || {
 if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
     --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then
     ok "proxy answers 443 via SNI (DNAT target exists)"
-    kill "${TRACE_PID}" 2>/dev/null || true
-    TRACE_PID=""
 else
     echo "FAIL - proxy unreachable through the rendered path" >&2
     echo "---haproxy alive: ${HAPROXY_PIDS} / backend alive: ${BACKEND_PID}---" >&2
@@ -349,10 +347,6 @@ else
     echo "--- host policy routing state at failure time ---" >&2
     ip rule show >&2 || true
     ip route show table 100 >&2 || true
-    echo "--- trace: sni mark rule verdicts on backend replies ---" >&2
-    kill "${TRACE_PID}" 2>/dev/null || true
-    sleep 1
-    grep -a "10.89.1.42" "${WORK}/trace.log" 2>/dev/null | grep -a -B2 -A2 "mark" | head -n 40 >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
     ip route get "${PROXY1_IP}" >&2 || true
     nft list table ip dxp4800_sni >&2 | head -n 30 || true
