@@ -81,6 +81,7 @@ cleanup() {
     ip route del default table 100 2>/dev/null || true
     sleep 1
     nft delete table ip dxp4800_sni 2>/dev/null || true
+    nft delete table ip e2edbg 2>/dev/null || true
     for ns in snilan sniwan sniproxy sniproxy2 snibackend; do
         ip netns del "${ns}" 2>/dev/null || true
     done
@@ -247,6 +248,18 @@ ip route show table 100 | grep -q "default via ${PROXY1_IP} dev ${BR}" || {
     exit 1
 }
 ok "host fwmark rule + return route installed and read back"
+# Debug triangulation (throwaway tables, never the artifact): count
+# backend replies reaching host prerouting, the host->pod forward leg,
+# and marked packets arriving in the pod. The sidecar chain is untouched.
+nft add table ip e2edbg
+nft add chain ip e2edbg pre '{ type filter hook prerouting priority -152; policy accept; }'
+nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 counter
+nft add chain ip e2edbg fwd '{ type filter hook forward priority -11; policy accept; }'
+nft add rule ip e2edbg fwd ip daddr "${PROXY1_IP}" counter
+nft add rule ip e2edbg fwd ip saddr "${GW1}" tcp sport 443 counter
+ip netns exec sniproxy nft add table ip e2edbg
+ip netns exec sniproxy nft add chain ip e2edbg pre '{ type filter hook prerouting priority -151; policy accept; }'
+ip netns exec sniproxy nft add rule ip e2edbg pre meta mark 0x1 counter
 ip netns exec snibackend python3 "${BACKEND_PY}" --cert "${WORK}/cert.pem" \
     --key "${WORK}/key.pem" --transparent-ip "${GW1}" --portal-ip "${PORTAL}" \
     --log "${WORK}/backend.log" >/dev/null 2>&1 &
@@ -317,6 +330,9 @@ else
         echo "== ${ns} ==" >&2
         ip netns exec "${ns}" ss -tan >&2 || true
     done
+    echo "--- debug counters: host replies seen / host->pod / backend-egress fwd / pod marked arrivals ---" >&2
+    nft list table ip e2edbg >&2 || true
+    ip netns exec sniproxy nft list table ip e2edbg >&2 || true
     echo "--- nft filter FORWARD (non-sni tables) ---" >&2
     nft list ruleset 2>/dev/null | grep -B2 -A6 "chain FORWARD" | head -n 60 >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
