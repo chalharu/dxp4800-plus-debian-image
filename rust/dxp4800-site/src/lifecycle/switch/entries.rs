@@ -1106,7 +1106,7 @@ STATE="{state}"
 SNISTATE="{sni_state}"
 if [ "$1" = "-f" ]; then
   if [ "{fail_apply}" = "true" ]; then echo "fake nft: apply failed" >&2; exit 1; fi
-  if grep -q "table inet dxp4800_sni" "$2" 2>/dev/null; then cp "$2" "$SNISTATE"; else cp "$2" "$STATE"; fi
+  if grep -q "table ip dxp4800_sni" "$2" 2>/dev/null; then cp "$2" "$SNISTATE"; else cp "$2" "$STATE"; fi
   exit 0
 fi
 if [ "$1" = "delete" ]; then
@@ -1117,7 +1117,7 @@ fi
 if [ "$1" = "list" ]; then
   if [ "$4" = "dxp4800_sni" ]; then
     if [ -f "$SNISTATE" ]; then cat "$SNISTATE"; exit 0; fi
-    echo "table inet dxp4800_sni not found" >&2
+    echo "table ip dxp4800_sni not found" >&2
     exit 1
   fi
   if [ -f "$STATE" ]; then cat "$STATE"; exit 0; fi

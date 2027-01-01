@@ -309,7 +309,11 @@ pub fn clear_sni_nft_table() -> Result<(), String> {
     if !super::live_nft_enabled() {
         return Ok(());
     }
-    crate::entry::delete_nft_table(crate::entry::sni::SNI_TABLE).map_err(|e| {
+    crate::entry::delete_nft_table(
+        crate::entry::sni::SNI_FAMILY,
+        crate::entry::sni::SNI_TABLE,
+    )
+    .map_err(|e| {
         format!("closed sni live clear failed ({e}); the file pair is gone but live still carries the pre-close sni view")
     })
 }
@@ -320,7 +324,12 @@ pub fn verify_sni_nft_present() -> Result<(), String> {
         return Ok(());
     }
     let out = std::process::Command::new(crate::entry::nft_bin())
-        .args(["list", "table", "inet", crate::entry::sni::SNI_TABLE])
+        .args([
+            "list",
+            "table",
+            crate::entry::sni::SNI_FAMILY,
+            crate::entry::sni::SNI_TABLE,
+        ])
         .output()
         .map_err(|e| format!("nft readback spawn failed: {e}"))?;
     if out.status.success() {
@@ -332,7 +341,8 @@ pub fn verify_sni_nft_present() -> Result<(), String> {
             .take(2000)
             .collect::<String>();
         Err(format!(
-            "nft list table inet {} readback failed: {detail}",
+            "nft list table {} {} readback failed: {detail}",
+            crate::entry::sni::SNI_FAMILY,
             crate::entry::sni::SNI_TABLE
         ))
     }

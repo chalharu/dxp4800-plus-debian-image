@@ -75,7 +75,7 @@ cleanup() {
     [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
     for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
     sleep 1
-    nft delete table inet dxp4800_sni 2>/dev/null || true
+    nft delete table ip dxp4800_sni 2>/dev/null || true
     for ns in snilan sniwan sniproxy sniproxy2 snibackend; do
         ip netns del "${ns}" 2>/dev/null || true
     done
@@ -205,7 +205,7 @@ nft -f "${WORK}/gen1/nftables/dxp4800-sni.nft" || {
     echo "FAIL - applying the rendered sni nft table failed" >&2
     exit 1
 }
-nft list table inet dxp4800_sni | grep -q "fwd to ${PROXY1_IP}" || {
+nft list table ip dxp4800_sni | grep -q "fwd to ${PROXY1_IP}" || {
     echo "FAIL - applied table lost the transparent return rule" >&2
     exit 1
 }

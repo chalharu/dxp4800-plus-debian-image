@@ -896,10 +896,11 @@ pub fn apply_nft_file(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Delete a named nft table; absent table is not an error (first boot).
-pub fn delete_nft_table(table: &str) -> Result<(), String> {
+/// Delete a named nft table in the given family; absent table is not an
+/// error (first boot).
+pub fn delete_nft_table(family: &str, table: &str) -> Result<(), String> {
     let out = std::process::Command::new(nft_bin())
-        .args(["delete", "table", "inet", table])
+        .args(["delete", "table", family, table])
         .output()
         .map_err(|e| format!("nft delete {table}: cannot run {}: {e}", nft_bin()))?;
     if out.status.success() {
@@ -922,12 +923,13 @@ pub fn delete_nft_table(table: &str) -> Result<(), String> {
 /// Delete the generated table (used when rolling back to a generation with
 /// no entry apps and when probe-before-DNAT fails on a first deployment).
 pub fn clear_nft_table() -> Result<(), String> {
-    delete_nft_table("dxp4800_entry")
+    delete_nft_table("inet", "dxp4800_entry")
 }
 
-/// Backwards-compatible wrapper for callers/tests of the old signature.
-pub fn clear_named_table(table: &str) -> Result<(), String> {
-    delete_nft_table(table)
+/// Family-aware wrapper for named tables (the entry table is `inet`,
+/// the SNI table is `crate::entry::sni::SNI_FAMILY`).
+pub fn clear_named_table(family: &str, table: &str) -> Result<(), String> {
+    delete_nft_table(family, table)
 }
 
 /// Execute the probe-before-DNAT part of the switch: apply the new rules

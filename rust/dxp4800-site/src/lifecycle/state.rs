@@ -1996,7 +1996,7 @@ pub fn start_enabled_apps(
                             "sni-proxy",
                             "CommitSniDnat",
                             Some(serde_json::json!({
-                                "readback": "nft list table inet dxp4800_sni",
+                                "readback": "nft list table ip dxp4800_sni",
                             })),
                         );
                         note_receipt(
