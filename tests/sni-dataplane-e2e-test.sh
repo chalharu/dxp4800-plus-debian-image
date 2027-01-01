@@ -291,7 +291,7 @@ sleep 2
 # pod half the host must never touch.
 DIVERT_SH="${REPO_ROOT}/tools/tool-images/dxp4800-sni-divert.sh"
 ip netns exec sniproxy bash "${DIVERT_SH}" --pod-ip "${PROXY1_IP}" \
-    --mark 0x1 --table dxp4800_sni_pod >"${WORK}/divert1.log" 2>&1 &
+    --backend-ip "${GW1}" --table dxp4800_sni_pod >"${WORK}/divert1.log" 2>&1 &
 DIVERT_PIDS="$!"
 sleep 2
 if ! ip netns exec sniproxy nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy"; then
@@ -302,14 +302,6 @@ if ! ip netns exec sniproxy nft list chain inet dxp4800_sni_pod mangle_in 2>/dev
     ip netns exec sniproxy nft list ruleset 2>&1 | head -n 20 >&2 || true
     exit 1
 fi
-ip netns exec sniproxy ip rule show | grep -q "fwmark 0x1" || {
-    echo "FAIL - pod fwmark policy rule did not read back" >&2
-    exit 1
-}
-ip netns exec sniproxy ip route show table 100 2>/dev/null | grep -q "local" || {
-    echo "FAIL - pod local table route did not read back" >&2
-    exit 1
-}
 ok "pod divert installed and read back (shipped sidecar path)"
 # A raw AF_PACKET sniffer (no extra packages: stdlib python only) watches
 # the backend's wire for 15s during readiness and logs MAC/IP/ports/flags:
@@ -549,7 +541,7 @@ else
     exit 1
 fi
 ip netns exec sniproxy2 bash "${DIVERT_SH}" --pod-ip "${PROXY2_IP}" \
-    --mark 0x1 --table dxp4800_sni_pod >/dev/null 2>&1 &
+    --backend-ip "${GW2}" --table dxp4800_sni_pod >/dev/null 2>&1 &
 DIVERT_PIDS="${DIVERT_PIDS} $!"
 sleep 2
 ip netns exec sniproxy2 nft list chain inet dxp4800_sni_pod mangle_in 2>/dev/null | grep -q "tproxy" || {

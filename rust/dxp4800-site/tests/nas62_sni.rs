@@ -309,7 +309,12 @@ fn versitygw_443_rides_sni_with_wildcard() {
 // from per-instance host paths.
 #[test]
 fn proxy_pod_sidecar_is_conditional_and_dynamic() {
-    let with = dxp4800_site::generate::render_proxy_quadlets("abcd1234", "10.89.9.43", true);
+    let with = dxp4800_site::generate::render_proxy_quadlets(
+        "abcd1234",
+        "10.89.9.43",
+        true,
+        &["10.89.1.42".to_string(), "10.89.1.43".to_string()],
+    );
     let names: Vec<&str> = with.iter().map(|(r, _)| r.as_str()).collect();
     assert!(names.contains(&"quadlets/dxp4800-sni-proxy-abcd1234.pod"));
     assert!(names.contains(&"quadlets/dxp4800-sni-proxy-abcd1234-haproxy.container"));
@@ -356,8 +361,14 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         "no host ARP from the pod: VIP/ARP are host-side duties"
     );
     assert!(
-        blob.contains("--pod-ip 10.89.9.43 --mark 0x1 --table dxp4800_sni_pod"),
-        "sidecar only receives pod-netns install targets"
+        blob.contains(
+            "--pod-ip 10.89.9.43 --backend-ip 10.89.1.42 --backend-ip 10.89.1.43 --table dxp4800_sni_pod"
+        ),
+        "sidecar only receives pod-netns install targets (backend sources, never a mark: marks do not survive into the pod)"
+    );
+    assert!(
+        !blob.contains("--mark"),
+        "no mark reaches the sidecar: the pod matches backend source addresses"
     );
     assert!(
         !blob.contains("--proxy-vip") && !blob.contains("--bridge"),
@@ -367,7 +378,8 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         blob.contains("Restart=always"),
         "read-back failure restarts the pod"
     );
-    let without = dxp4800_site::generate::render_proxy_quadlets("abcd1234", "10.89.9.43", false);
+    let without =
+        dxp4800_site::generate::render_proxy_quadlets("abcd1234", "10.89.9.43", false, &[]);
     let names: Vec<&str> = without.iter().map(|(r, _)| r.as_str()).collect();
     assert_eq!(names.len(), 2);
     assert!(!names.iter().any(|n| n.contains("divert")));

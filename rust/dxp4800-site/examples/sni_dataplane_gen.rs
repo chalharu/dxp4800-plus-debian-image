@@ -89,9 +89,19 @@ fn main() -> Result<(), String> {
     let has_transparent = routes
         .iter()
         .any(|r| r.client_ip == sni::SNI_CLIENT_TRANSPARENT);
-    for (rel, bytes) in
-        dxp4800_site::generate::render_proxy_quadlets(&proxy_instance, &proxy_ip, has_transparent)
-    {
+    let mut transparent_ips: Vec<String> = routes
+        .iter()
+        .filter(|r| r.client_ip == sni::SNI_CLIENT_TRANSPARENT)
+        .map(|r| r.container_ip.clone())
+        .collect();
+    transparent_ips.sort();
+    transparent_ips.dedup();
+    for (rel, bytes) in dxp4800_site::generate::render_proxy_quadlets(
+        &proxy_instance,
+        &proxy_ip,
+        has_transparent,
+        &transparent_ips,
+    ) {
         files.insert(rel, bytes);
     }
     for (rel, bytes) in &files {
