@@ -52,7 +52,7 @@ fn wan_to_lan_only_hostname_is_denied() {
     }];
     let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
     assert!(cfg.contains("use_backend be_vault if") && cfg.contains("from_lan"));
-    assert!(cfg.contains("tcp-request connection reject"));
+    assert!(cfg.contains("tcp-request content reject"));
 }
 
 // Unknown SNI and missing SNI hit the default deny (no default_backend).
@@ -72,7 +72,7 @@ fn unknown_and_missing_sni_default_deny() {
         "unknown SNI must not route anywhere"
     );
     assert!(
-        cfg.contains("tcp-request connection reject"),
+        cfg.contains("tcp-request content reject"),
         "missing SNI must be rejected"
     );
     assert!(
