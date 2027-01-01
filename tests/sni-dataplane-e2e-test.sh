@@ -289,6 +289,16 @@ if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
     ok "proxy answers 443 via SNI (DNAT target exists)"
 else
     echo "FAIL - proxy unreachable through the rendered path" >&2
+    echo "---haproxy alive: ${HAPROXY_PIDS} / backend alive: ${BACKEND_PID}---" >&2
+    kill -0 ${HAPROXY_PIDS} 2>/dev/null && echo "haproxy process alive" >&2 || echo "haproxy process DEAD" >&2
+    kill -0 "${BACKEND_PID}" 2>/dev/null && echo "backend process alive" >&2 || echo "backend process DEAD" >&2
+    echo "--- direct to proxy IP (bypasses DNAT) ---" >&2
+    python3 "${CLIENT_PY}" connect --ip "${PROXY1_IP}" \
+        --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null 2>&1 \
+        && echo "direct proxyIP:443 reachable from host" >&2 || echo "direct proxyIP:443 UNREACHABLE from host" >&2
+    echo "--- host route to proxy / ruleset head ---" >&2
+    ip route get "${PROXY1_IP}" >&2 || true
+    nft list table ip dxp4800_sni >&2 | head -n 30 || true
     exit 1
 fi
 
