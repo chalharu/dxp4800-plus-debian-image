@@ -335,6 +335,11 @@ else
     ip netns exec sniproxy nft list table ip e2edbg >&2 || true
     echo "--- nft filter FORWARD (non-sni tables) ---" >&2
     nft list ruleset 2>/dev/null | grep -B2 -A6 "chain FORWARD" | head -n 60 >&2 || true
+    echo "--- full sni table at failure time ---" >&2
+    nft list table ip dxp4800_sni >&2 || true
+    echo "--- host policy routing state at failure time ---" >&2
+    ip rule show >&2 || true
+    ip route show table 100 >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
     ip route get "${PROXY1_IP}" >&2 || true
     nft list table ip dxp4800_sni >&2 | head -n 30 || true
