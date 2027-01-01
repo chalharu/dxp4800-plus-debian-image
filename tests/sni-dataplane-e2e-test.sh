@@ -308,6 +308,10 @@ else
     iptables -S FORWARD 2>/dev/null | head -n 12 >&2 || true
     echo "--- conntrack entries for 443 ---" >&2
     grep "dport=443\|sport=443" /proc/net/nf_conntrack 2>/dev/null | head -n 10 >&2 || true
+    echo "--- backend log (did the SYN reach the backend?) ---" >&2
+    cat "${WORK}/backend.log" >&2 || true
+    echo "--- haproxy scur on gw (does the proxy hold sessions?) ---" >&2
+    python3 "${CLIENT_PY}" stats --socket "${WORK}/sock-${PROXY1_INST}/admin.sock" --server gw >&2 || true
     echo "--- nft filter FORWARD (non-sni tables) ---" >&2
     nft list ruleset 2>/dev/null | grep -B2 -A6 "chain FORWARD" | head -n 60 >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
