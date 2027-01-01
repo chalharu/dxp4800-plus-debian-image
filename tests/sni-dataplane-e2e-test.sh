@@ -26,7 +26,7 @@ if [[ "${EUID}" -ne 0 ]]; then
     echo "FAIL - sni-dataplane e2e needs root (netns/nft); rerun with sudo" >&2
     exit 1
 fi
-for tool in ip nft haproxy python3 openssl pkill pgrep ss ps; do
+for tool in ip nft haproxy python3 openssl pkill pgrep ss; do
     command -v "${tool}" >/dev/null 2>&1 || {
         echo "FAIL - missing tool: ${tool}" >&2
         exit 1
@@ -780,7 +780,7 @@ if [[ "${DRAINED}" == "1" ]]; then
 else
     bad "old proxy did not drain (scur=${S1})"
     echo "--- drain forensics: hold-client processes still alive ---" >&2
-    ps -ef | grep "[s]ni-dataplane-client" >&2 || echo "(none)" >&2
+    pgrep -af "sni-dataplane-client" >&2 || echo "(none)" >&2
     echo "--- drain forensics: be_gw stat rows + session ages ---" >&2
     python3 "${STATDUMP_PY}" "${WORK}/sock-${PROXY1_INST}/admin.sock" >&2 || true
     echo "--- drain forensics: old proxy socket states (ESTABLISHED = client FIN never arrived; CLOSE_WAIT/LAST_ACK = close stuck server-side) ---" >&2

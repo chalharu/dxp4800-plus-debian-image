@@ -1,5 +1,5 @@
-#!/usr/bin/env python3
 """NAS-62 data-plane e2e client and stats helper.
+Always invoked as `python3 <this file>` (never exec'd: no shebang).
 
 Modes:
   connect  --ip IP --sni NAME --ca CERT [--hold PATH] : full TLS verify
@@ -53,7 +53,7 @@ def mode_raw(args):
         if data:
             print(f"peer stayed open: {data[:80]!r}")
             return 1
-    except (ConnectionResetError, BrokenPipeError, socket.timeout, OSError) as exc:
+    except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError) as exc:
         print(f"closed as expected ({exc})")
         return 0
     print("closed as expected (empty read)")
@@ -69,7 +69,7 @@ def mode_stats(args):
     while True:
         try:
             chunk = s.recv(65536)
-        except (socket.timeout, OSError):
+        except (TimeoutError, OSError):
             break
         if not chunk:
             break

@@ -1,5 +1,5 @@
-#!/usr/bin/env python3
 """NAS-62 data-plane e2e fixture backend (transparent + PROXY dual mode).
+Always invoked as `python3 <this file>` (never exec'd: no shebang).
 
 Listens on 0.0.0.0:443 with a test certificate. The destination address
 decides the mode (same split the proxy renders):
@@ -138,14 +138,13 @@ def main():
     lock = threading.Lock()
 
     def emit(line):
-        with lock:
-            with open(args.log, "a") as log:
-                log.write(line)
+        with lock, open(args.log, "a") as log:
+            log.write(line)
 
     def serve(raw):
         try:
             handle(raw, ctx, args.transparent_ip, args.portal_ip, emit)
-        except Exception as exc:  # never let one connection kill the fixture
+        except (ssl.SSLError, OSError) as exc:  # never let one connection kill the fixture
             print(f"ERROR {exc}", flush=True)
 
     while True:
