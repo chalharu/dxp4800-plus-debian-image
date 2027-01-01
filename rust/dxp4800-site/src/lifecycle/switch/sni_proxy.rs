@@ -77,6 +77,120 @@ pub fn proxy_sock_path(run_root: &Path, instance: &str) -> PathBuf {
         .join("admin.sock")
 }
 
+/// `ip` binary honoring the fixture hook (same discipline as
+/// `nft_bin`: fixtures point `DXP4800_IP_BIN` at a fake script; without
+/// `DXP4800_ALLOW_ENV=1` the real binary is used).
+fn ip_bin() -> String {
+    if crate::lifecycle::allow_env() {
+        std::env::var("DXP4800_IP_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ip".to_string())
+    } else {
+        "ip".to_string()
+    }
+}
+
+/// Ensure the proxy VIP exists on the host bridge (host-side address
+/// duty; the pod sidecar never touches host addresses). Idempotent:
+/// missing VIPs are claimed, present ones are left alone, and the claim
+/// is read back. Boot replay performs the same claim in `sni-apply`.
+/// Skipped entirely when live host mutation is disabled (SNI-less or
+/// fixture environments make zero host calls).
+pub fn ensure_sni_vip(bridge: &str) -> Result<(), String> {
+    if !super::live_nft_enabled() {
+        return Ok(());
+    }
+    ensure_sni_vip_on(&ip_bin(), bridge, crate::entry::sni::SNI_PROXY_VIP)
+}
+
+/// Testable core of the VIP ensure: always acts (no environment gate),
+/// so fixtures drive it with a fake `ip` script and no global state.
+fn ensure_sni_vip_on(ip_bin: &str, bridge: &str, vip: &str) -> Result<(), String> {
+    let want = format!("{vip}/32");
+    let show = std::process::Command::new(ip_bin)
+        .args(["-o", "addr", "show", "dev", bridge])
+        .output()
+        .map_err(|e| format!("sni VIP readback spawn failed ({ip_bin}): {e}"))?;
+    if !show.status.success() {
+        return Err(format!(
+            "sni VIP readback failed on {bridge}: {}",
+            String::from_utf8_lossy(&show.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&show.stdout);
+    if text.split_whitespace().any(|w| w == want) {
+        return Ok(());
+    }
+    let add = std::process::Command::new(ip_bin)
+        .args(["addr", "add", &want, "dev", bridge])
+        .output()
+        .map_err(|e| format!("sni VIP claim spawn failed ({ip_bin}): {e}"))?;
+    if !add.status.success() {
+        return Err(format!(
+            "sni VIP claim failed ({want} on {bridge}): {}; proxy DNAT target would not exist",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    // Read the claim back: a silent no-op add must not pass.
+    let re = std::process::Command::new(ip_bin)
+        .args(["-o", "addr", "show", "dev", bridge])
+        .output()
+        .map_err(|e| format!("sni VIP re-readback spawn failed ({ip_bin}): {e}"))?;
+    let re_text = String::from_utf8_lossy(&re.stdout);
+    if re.status.success() && re_text.split_whitespace().any(|w| w == want) {
+        // Best-effort gratuitous ARP so the LAN learns the proxy MAC
+        // promptly; a missing/broken arping never fails the ensure.
+        match std::process::Command::new("arping")
+            .args(["-q", "-c", "2", "-A", "-I", bridge, vip])
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            _ => eprintln!("site-converge: sni gratuitous ARP send failed (non-fatal)"),
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "sni VIP claim of {want} on {bridge} did not read back (loud: refusing a DNAT without its VIP)"
+    ))
+}
+
+/// Prove the DNAT target exists: TCP-connect to the generation proxy IP
+/// before the sni table flips traffic at it. Bounded startup probe
+/// (deadline, 1s cadence): this is a one-shot readiness gate, not a
+/// hold loop. Loud on timeout so the switch rolls back instead of
+/// DNATing 443 at a dead address.
+pub fn probe_proxy_port(ip: &str, port: u16) -> Result<(), String> {
+    probe_proxy_port_with(ip, port, Duration::from_secs(30))
+}
+
+fn probe_proxy_port_with(ip: &str, port: u16, deadline: Duration) -> Result<(), String> {
+    let addr = format!("{ip}:{port}");
+    let start = std::time::Instant::now();
+    loop {
+        match std::net::TcpStream::connect_timeout(
+            &addr
+                .parse()
+                .map_err(|e| format!("sni proxy address {addr} is invalid: {e}"))?,
+            Duration::from_secs(2),
+        ) {
+            Ok(s) => {
+                drop(s);
+                return Ok(());
+            }
+            Err(_) if std::time::Instant::now() - start < deadline => {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "sni proxy {addr} not reachable within {}s ({e}); refusing to DNAT 443 at a dead address",
+                    deadline.as_secs()
+                ));
+            }
+        }
+    }
+}
+
 /// Pull a proxy image loudly (fail-closed: no image, no activation).
 fn pull_proxy_image(podman: &str, image: &str) -> Result<(), String> {
     let out = std::process::Command::new(podman)
@@ -120,6 +234,15 @@ pub fn ensure_sni_proxy(
             ));
         }
     }
+    // Host-side address duty (never the sidecar's): the VIP must exist
+    // on the bridge before traffic is steered at the proxy.
+    ensure_sni_vip(crate::entry::BRIDGE_INTERFACE_NAME)?;
+    // Prove the DNAT target exists: the committed sni table points 443
+    // at this IP, so a silent dead listener would darken 443. Loud here
+    // rolls the switch back with the old tables live instead.
+    probe_proxy_port(&state.ip, 443).map_err(|e| {
+        format!("{e} (proxy units are up but the DNAT target is dead; old tables kept)")
+    })?;
     Ok(())
 }
 
@@ -495,6 +618,96 @@ mod tests {
         .expect("shared instance never blocks");
         assert!(done, "shared pod must not drain-gate on new sessions");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fake `ip` script: records argv lines to a log file and answers
+    /// `-o addr show` from a state file (written by the test to flip
+    /// the VIP between absent and present).
+    fn write_fake_ip(dir: &Path, name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let bin = dir.join(name);
+        let log = dir.join(format!("{name}.log"));
+        let state = dir.join(format!("{name}.state"));
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nLOG=\"{log}\"\nSTATE=\"{state}\"\necho \"ip $*\" >> \"$LOG\"\nif [ \"$1\" = \"-o\" ]; then cat \"$STATE\" 2>/dev/null || true; exit 0; fi\nif [ \"$1\" = \"addr\" ] && [ \"$2\" = \"add\" ]; then echo \"2: br0: <UP> inet {vip}/32 scope host br0\" >> \"$STATE\"; exit 0; fi\nexit 0\n",
+                log = log.display(),
+                state = state.display(),
+                vip = crate::entry::sni::SNI_PROXY_VIP,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        (bin, log, state)
+    }
+
+    #[test]
+    fn vip_ensure_claims_missing_vip_and_reads_it_back() {
+        let root = std::env::temp_dir().join(format!("dxp4800-sni-vip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (fake, log, _state) = write_fake_ip(&root, "ip-fake");
+        // VIP absent: the ensure must claim it (addr add) and read back.
+        ensure_sni_vip_on(
+            fake.to_str().unwrap(),
+            "dxp4800br0",
+            crate::entry::sni::SNI_PROXY_VIP,
+        )
+        .expect("VIP claim must succeed");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("addr add 10.89.0.43/32"),
+            "missing VIP must be claimed: {calls}"
+        );
+        // VIP present: idempotent, no claim call.
+        std::fs::remove_file(&log).unwrap();
+        ensure_sni_vip_on(
+            fake.to_str().unwrap(),
+            "dxp4800br0",
+            crate::entry::sni::SNI_PROXY_VIP,
+        )
+        .expect("present VIP is a no-op");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !calls.contains("addr add"),
+            "present VIP must not be re-claimed: {calls}"
+        );
+        // A readback failure is loud (fail-closed: no silent DNAT).
+        let err = ensure_sni_vip_on(
+            "/nonexistent-ip-binary",
+            "dxp4800br0",
+            crate::entry::sni::SNI_PROXY_VIP,
+        )
+        .expect_err("spawn failure must be loud");
+        assert!(err.contains("spawn failed"), "loud spawn failure: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_proves_listener_presence_and_dead_addresses_loud() {
+        // Success path: a real local listener proves the probe.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        probe_proxy_port_with("127.0.0.1", port, Duration::from_secs(5))
+            .expect("listening port must probe open");
+        drop(listener);
+        // Dead address: loud within the (short, test-only) deadline,
+        // never a silent pass.
+        let err = probe_proxy_port_with("127.0.0.1", port, Duration::from_secs(0))
+            .expect_err("closed port must fail loud");
+        assert!(
+            err.contains("not reachable") && err.contains("refusing to DNAT"),
+            "dead DNAT target is loud: {err}"
+        );
+        let err = probe_proxy_port_with("999.999.999.999", 443, Duration::from_secs(0))
+            .expect_err("invalid address must fail loud");
+        assert!(err.contains("invalid"), "invalid address is loud: {err}");
     }
 
     #[test]

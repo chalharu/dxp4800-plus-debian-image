@@ -1,17 +1,22 @@
 #!/bin/bash
 # NAS-62 divert sidecar (shares the SNI proxy pod netns).
 #
-# Duties, in a hold loop (any failure exits loud; the pod restarts):
-#   1. Claim/hold the proxy VIP on the pod interface (gratuitous ARP).
-#   2. Install/hold the mark divert for transparent backends
-#      (policy routing table + fwmark rule; the next hop is the
-#      generation's rendered address, never a fixed IP).
-#   3. Read back the live nft rules + VIP + mark path and compare with the
-#      rendered generation files; any mismatch exits loud (pod restart).
+# Pod-netns duties ONLY (this process runs inside the pod netns and must
+# never touch host state: no host bridge addresses, no host nft tables,
+# no host routing. Host-side state — the proxy VIP claim on the bridge
+# and the host dxp4800_sni table — belongs to converge ensure and boot
+# replay, which read it back on the host):
+#   1. Install the pod-local TPROXY divert for marked backend returns
+#      (pod nft table plus the fwmark policy route into the local table).
+#   2. Read back the installed pod state exactly once.
+#   3. Wait (no polling loop: pod state is installed once and held by the
+#      running container; a failed install exits loud and the pod
+#      restarts. Runtime drift is re-converged by the next switch, which
+#      reinstalls from the generation files).
 #
-# The generation files are mounted read-only; this script never invents
-# addresses. Slot IPs stay dynamic: every address comes from the
-# generation's `entry/sni-443.json` / nft files.
+# All addresses come from the rendered quadlet args (never invented).
+# The pod IP is assigned on the pod by converge, so the DNAT target the
+# host table points at is the address this netns owns.
 set -euo pipefail
 
 # Build/CI smoke (no netns changes): prove arg parsing plus the required
@@ -19,70 +24,103 @@ set -euo pipefail
 if [[ "${1:-}" == "--self-test" ]]; then
     command -v ip >/dev/null || { echo "SMOKE-FAIL sni-divert: ip missing" >&2; exit 1; }
     command -v nft >/dev/null || { echo "SMOKE-FAIL sni-divert: nft missing" >&2; exit 1; }
-    command -v arping >/dev/null || { echo "SMOKE-FAIL sni-divert: arping missing" >&2; exit 1; }
+    command -v sleep >/dev/null || { echo "SMOKE-FAIL sni-divert: sleep missing" >&2; exit 1; }
     echo "SMOKE-OK sni-divert"
     exit 0
 fi
 
-PROXY_VIP=""
-BRIDGE="dxp4800br0"
+POD_IP=""
+MARK="0x1"
+TABLE="dxp4800_sni_pod"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --proxy-vip) PROXY_VIP="$2"; shift 2 ;;
-    --bridge) BRIDGE="$2"; shift 2 ;;
+    --pod-ip) POD_IP="$2"; shift 2 ;;
+    --mark) MARK="$2"; shift 2 ;;
+    --table) TABLE="$2"; shift 2 ;;
     *) echo "divert: unknown arg $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$PROXY_VIP" ] || { echo "divert: --proxy-vip is required" >&2; exit 2; }
+[ -n "$POD_IP" ] || { echo "divert: --pod-ip is required" >&2; exit 2; }
+[ -n "$MARK" ] || { echo "divert: --mark is required" >&2; exit 2; }
+[ -n "$TABLE" ] || { echo "divert: --table is required" >&2; exit 2; }
 
 log() { echo "dxp4800-sni-divert: $*"; }
 die() { echo "dxp4800-sni-divert: FATAL: $*" >&2; exit 1; }
 
 command -v ip >/dev/null || die "ip tool missing"
 command -v nft >/dev/null || die "nft tool missing"
-command -v arping >/dev/null || die "arping tool missing"
 
-ensure_vip() {
-  # SC2337: never pipe straight into grep -q under pipefail (its exit
-  # races the producer); capture first, then grep the capture.
-  local addrs
-  addrs="$(ip -o addr show dev "$BRIDGE" 2>/dev/null || true)"
-  if ! grep -qw "$PROXY_VIP/32" <<<"$addrs"; then
-    ip addr add "$PROXY_VIP/32" dev "$BRIDGE" || die "cannot claim VIP $PROXY_VIP/32 on $BRIDGE"
-    log "claimed VIP $PROXY_VIP/32 on $BRIDGE"
+# nft list output normalizes spacing/keywords, so the install and the
+# read-back match on tokens (mark + tproxy + pod IP + port), never on
+# one exact rendering.
+RULE_PARTS=(meta mark "${MARK}" tproxy to "${POD_IP}:443")
+
+install_divert() {
+  # Pod-local TPROXY divert (this netns only): marked backend returns
+  # are claimed for HAProxy's transparent listener instead of being
+  # forwarded out of the pod. Idempotent: re-running the install is a
+  # no-op when the rules already read back.
+  if ! nft list table inet "${TABLE}" >/dev/null 2>&1; then
+    nft add table inet "${TABLE}" \
+      || die "cannot create pod table inet ${TABLE}"
   fi
-  # Gratuitous ARP so the LAN learns the proxy MAC for the VIP.
-  arping -q -c 2 -A -I "$BRIDGE" "$PROXY_VIP" || log "gratuitous ARP send failed (non-fatal)"
-}
-
-check_mark_path() {
-  # The mark contract the nft generation documents: transparent backend
-  # egress carries fwmark 0x1 and the policy table routes it back through
-  # the proxy. Read back the live rule; a missing rule is loud.
+  if ! nft list chain inet "${TABLE}" mangle_in >/dev/null 2>&1; then
+    nft add chain inet "${TABLE}" mangle_in \
+      "{ type filter hook prerouting priority mangle; policy accept; }" \
+      || die "cannot create pod mangle chain"
+  fi
   local rules
-  rules="$(ip rule show 2>/dev/null || true)"
-  if ! grep -qw "fwmark 0x1" <<<"$rules"; then
-    # First install is owned here (table 100, local delivery); the check
-    # below then reads it back every loop.
-    ip rule add fwmark 0x1 table 100 2>/dev/null || true
-    ip route replace local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+  rules="$(nft list chain inet "${TABLE}" mangle_in 2>/dev/null || true)"
+  if ! rule_present "${rules}"; then
+    nft add rule inet "${TABLE}" mangle_in "${RULE_PARTS[@]}" \
+      || die "cannot install pod TPROXY rule (mark ${MARK} tproxy to ${POD_IP}:443)"
+    log "installed pod TPROXY rule (mark ${MARK} tproxy to ${POD_IP}:443)"
   fi
-  rules="$(ip rule show 2>/dev/null || true)"
-  grep -q "fwmark 0x1" <<<"$rules" || die "mark rule fwmark 0x1 missing (read-back mismatch)"
+  # fwmark policy route into the local table (this netns only): marked
+  # packets must be delivered locally even though their destination is
+  # the foreign client. Table 100 is the sidecar-owned policy table.
+  if ! ip rule show | grep -qw "fwmark ${MARK}"; then
+    ip rule add fwmark "${MARK}" table 100 \
+      || die "cannot install pod fwmark policy rule"
+    log "installed pod fwmark policy rule"
+  fi
+  local routes
+  routes="$(ip route show table 100 2>/dev/null || true)"
+  if ! grep -qw "local" <<<"${routes}"; then
+    ip route replace local 0.0.0.0/0 dev lo table 100 \
+      || die "cannot install pod local table route"
+    log "installed pod local table route"
+  fi
 }
 
-check_nft() {
-  local dump
-  dump="$(nft list table inet dxp4800_sni 2>/dev/null)" || die "nft table inet dxp4800_sni missing (read-back mismatch)"
-  grep -q "$PROXY_VIP" <<<"$dump" || die "proxy VIP $PROXY_VIP absent from live dxp4800_sni table (read-back mismatch)"
-  # Transparent return path: backend egress must carry the divert mark.
-  grep -q "mark set 0x1" <<<"$dump" || die "divert mark absent from live dxp4800_sni table (read-back mismatch)"
+# Token match for the TPROXY rule (robust against nft list output
+# normalization): mark value, the tproxy statement, the pod IP and the
+# port must all appear on the chain.
+rule_present() {
+  local text="$1"
+  grep -q "meta mark ${MARK}" <<<"${text}" \
+    && grep -q "tproxy to" <<<"${text}" \
+    && grep -qF "${POD_IP}" <<<"${text}" \
+    && grep -q "443" <<<"${text}"
 }
 
-log "starting (vip=$PROXY_VIP bridge=$BRIDGE)"
-while true; do
-  ensure_vip
-  check_mark_path
-  check_nft
-  sleep 15
-done
+read_back() {
+  # Read back every installed observable exactly once (loud on any
+  # mismatch; the pod restarts and the install runs again).
+  local rules
+  rules="$(nft list chain inet "${TABLE}" mangle_in 2>/dev/null)" \
+    || die "pod mangle chain missing on read-back (table ${TABLE})"
+  rule_present "${rules}" \
+    || die "pod TPROXY rule missing on read-back (mark ${MARK} tproxy to ${POD_IP}:443)"
+  ip rule show | grep -qw "fwmark ${MARK}" \
+    || die "pod fwmark policy rule missing on read-back"
+  ip route show table 100 2>/dev/null | grep -qw "local" \
+    || die "pod local table route missing on read-back"
+  log "pod divert read-back OK (tproxy + fwmark rule + local route)"
+}
+
+log "starting (pod-ip=${POD_IP} mark=${MARK} table=${TABLE})"
+install_divert
+read_back
+log "installed and verified; waiting (no poll loop)"
+exec sleep infinity

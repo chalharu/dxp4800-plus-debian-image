@@ -5,12 +5,21 @@
 # before generating any probe/degraded report. A failed apply is loud
 # (unit failed + console). SNI-less generations carry no file: nothing
 # to apply is a clean exit, never an error.
+#
+# Host-side address duty lives here too (never in the pod sidecar):
+# the proxy VIP is claimed on the bridge when the sni table exists, so
+# the DNAT target and the internal VIP both exist after a bare reboot.
+# Converge ensure performs the same claim at switch time.
 set -u
 NFT_BIN="${DXP4800_NFT_BIN:-nft}"
+IP_BIN="${DXP4800_IP_BIN:-ip}"
+BRIDGE="dxp4800br0"
+VIP="10.89.0.43"
 RULES="/run/dxp4800/sni.nft"
 log() { echo "dxp4800-sni: $*"; echo "dxp4800-sni: $*" > /dev/console 2>/dev/null || true; }
 if [[ "${DXP4800_ALLOW_ENV:-}" != "1" ]]; then
     NFT_BIN="nft"
+    IP_BIN="ip"
 fi
 if [[ ! -s "${RULES}" ]]; then
     log "no generated sni rules (SNI-less generation); nothing to apply"
@@ -20,7 +29,21 @@ grep -q '^table inet dxp4800_sni {' "${RULES}" \
     || { log "ERROR: ${RULES} does not carry a dxp4800_sni table; refusing blind apply"; exit 1; }
 if "${NFT_BIN}" -f "${RULES}"; then
     log "applied generated sni rules (${RULES}) at boot"
-    exit 0
+else
+    log "ERROR: nft apply failed for ${RULES} at boot (SNI DNAT unavailable; loud)"
+    exit 1
 fi
-log "ERROR: nft apply failed for ${RULES} at boot (SNI DNAT unavailable; loud)"
-exit 1
+if "${IP_BIN}" -o addr show dev "${BRIDGE}" 2>/dev/null | grep -qw "${VIP}/32"; then
+    log "proxy VIP ${VIP}/32 already on ${BRIDGE}"
+else
+    "${IP_BIN}" addr add "${VIP}/32" dev "${BRIDGE}" \
+        || { log "ERROR: cannot claim proxy VIP ${VIP}/32 on ${BRIDGE} at boot (loud)"; exit 1; }
+    log "claimed proxy VIP ${VIP}/32 on ${BRIDGE} at boot"
+fi
+# Gratuitous ARP so the LAN learns the proxy MAC for the VIP promptly.
+# Best-effort only: a missing arping binary never fails the boot path.
+if command -v arping >/dev/null 2>&1; then
+    arping -q -c 2 -A -I "${BRIDGE}" "${VIP}" 2>/dev/null \
+        || log "gratuitous ARP send failed (non-fatal)"
+fi
+exit 0

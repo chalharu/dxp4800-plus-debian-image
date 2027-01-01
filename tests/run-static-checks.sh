@@ -43,7 +43,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
             tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
             tests/qemu-gitops-9b-test.sh tests/qemu-forward-compat-test.sh \
-            tests/qemu-degraded-root-test.sh \
+            tests/qemu-degraded-root-test.sh tests/sni-dataplane-e2e-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/ldap-san-coverage-fixture.sh \
@@ -2832,6 +2832,7 @@ check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-forward-compat
+check_apt_file_in_sync .github/apt/ci-sni-dataplane.txt .github/workflows/ci.yml sni-dataplane-e2e
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs plus the verify-artifacts
 # job (it runs the tarball-content verifications); publish pulls both

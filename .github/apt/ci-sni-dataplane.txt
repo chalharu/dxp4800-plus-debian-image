@@ -1,0 +1,7 @@
+# Host packages for the ci.yml sni-dataplane-e2e job (one per
+# line). Cache key input: changing this file busts the apt cache.
+haproxy
+iproute2
+nftables
+openssl
+python3

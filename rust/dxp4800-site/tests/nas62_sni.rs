@@ -250,7 +250,10 @@ fn no_loopback_bypass_listener() {
         !cfg.contains("bind 127.0.0.1:443"),
         "no loopback 443 bypass"
     );
-    assert!(cfg.contains("bind *:443"), "single ingress binds 443");
+    assert!(
+        cfg.contains("bind *:443 transparent"),
+        "single ingress binds 443 transparent (accepts TPROXY-diverted returns)"
+    );
     let nft = sni::render_sni_nft(
         &routes,
         &["172.17.16.12".into()],
@@ -316,8 +319,17 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         .map(|(_, b)| String::from_utf8_lossy(b))
         .collect();
     assert!(
-        blob.contains("Network=dxp4800-net:ip=10.89.9.43"),
-        "proxy binds its generation IP"
+        blob.contains("[Pod]\nNetwork=dxp4800-net.network:ip=10.89.9.43"),
+        "proxy IP is assigned on the pod (member-level network would not take effect)"
+    );
+    let haproxy = with
+        .iter()
+        .find(|(r, _)| r.ends_with("-haproxy.container"))
+        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+        .unwrap();
+    assert!(
+        !haproxy.contains("Network="),
+        "members inherit the pod netns; no member-level network line"
     );
     assert!(
         blob.contains("Volume=/run/dxp4800/sni-proxy/haproxy-abcd1234.cfg:"),
@@ -338,6 +350,18 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
     assert!(
         blob.contains("AddCapability=NET_ADMIN"),
         "transparent divert needs NET_ADMIN"
+    );
+    assert!(
+        !blob.contains("NET_RAW"),
+        "no host ARP from the pod: VIP/ARP are host-side duties"
+    );
+    assert!(
+        blob.contains("--pod-ip 10.89.9.43 --mark 0x1 --table dxp4800_sni_pod"),
+        "sidecar only receives pod-netns install targets"
+    );
+    assert!(
+        !blob.contains("--proxy-vip") && !blob.contains("--bridge"),
+        "sidecar takes no host-side arguments"
     );
     assert!(
         blob.contains("Restart=always"),

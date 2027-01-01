@@ -2544,6 +2544,55 @@ jobs:
           name: qemu-serial-forward-compat
           path: qemu-artifacts-fwd/
           retention-days: 14
+  sni-dataplane-e2e:
+    name: SNI data-plane end-to-end proof (netns + real HAProxy + real nft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [detect]
+    # NAS-62 round 2: the data-plane proof consumes the rendered
+    # artifacts, not the built image, so it needs detect only. It runs
+    # whenever the OS scope runs; fails open when detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-sni-dataplane.txt') }}
+      - name: Install data-plane dependencies
+        # haproxy (real proxy binary; the rendered config is production
+        # bytes), nftables (applies the rendered table), iproute2 +
+        # python3 + openssl (topology, fixture backend, TLS client).
+        # .debs land in the runner-owned cache dir (cached across runs).
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y haproxy nftables iproute2 python3 openssl
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Build the SNI generation helper
+        # Runners ship a stable toolchain; fail loud if it is missing
+        # instead of silently skipping the coverage.
+        run: |
+          cargo --version
+          rustc --version
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site --example sni_dataplane_gen
+      - name: SNI data-plane end-to-end proof
+        # Root netns/nft test: real generation -> real nft table ->
+        # real HAProxy -> fixture backends. See the script header for the
+        # proved properties (reachability, transparent real IP, denies,
+        # generation-switch drain).
+        run: sudo -E ./tests/sni-dataplane-e2e-test.sh
   # Tag-only publisher: downloads the EXACT artifacts the build job
   # built and the QEMU jobs tested in this workflow run, re-verifies them,
   # then publishes a GitHub Release with the runner's gh CLI (no third-party
@@ -2772,6 +2821,7 @@ jobs:
       - qemu-gitops-9b
       - qemu-gitops-9c
       - qemu-forward-compat
+      - sni-dataplane-e2e
       - publish-release
     if: always()
     runs-on: ubuntu-24.04
@@ -2815,7 +2865,7 @@ jobs:
           while IFS=$'\t' read -r job result; do
             case "${job}" in
               detect|lint) scope="static" ;;
-              build|verify-artifacts|qemu-*) scope="os" ;;
+              build|verify-artifacts|qemu-*|sni-dataplane-e2e) scope="os" ;;
               publish-release) scope="publish" ;;
               gate) continue ;;
               *) echo "gate: FAIL (unknown job '${job}' in needs graph)" >&2; exit 1 ;;

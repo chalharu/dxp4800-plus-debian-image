@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# NAS-62 SNI data-plane end-to-end proof (real path, no simulation).
+#
+# Builds a throwaway netns topology on the host, renders a REAL SNI
+# generation with the repo's own generator, applies the REAL rendered
+# nft table, runs REAL HAProxy (distro package; the rendered config is
+# byte-identical to production) plus a fixture TLS backend, and drives
+# traffic through the path a client would take:
+#   LAN client -> SNI 443 reachability with transparent real-IP read-back,
+#   bucket wildcard routing, WAN->lan-only deny, unknown-SNI deny,
+#   no-SNI deny, PROXY-backend direct-connection deny, VIP path, and a
+#   proxy/backend generation switch with proxy-side drain counting.
+#
+# Requirements: root (netns/nft), ip, nft, haproxy, python3, openssl.
+# Everything created here is namespaced (bridge dxp4800br0 is created
+# only if absent; netns/veth/nft table are test-owned) and removed by
+# the trap. Safe FORWARD defaults are asserted, never rewritten.
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "FAIL - sni-dataplane e2e needs root (netns/nft); rerun with sudo" >&2
+    exit 1
+fi
+for tool in ip nft haproxy python3 openssl; do
+    command -v "${tool}" >/dev/null 2>&1 || {
+        echo "FAIL - missing tool: ${tool}" >&2
+        exit 1
+    }
+done
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GEN_BIN="${REPO_ROOT}/rust/target/debug/examples/sni_dataplane_gen"
+BACKEND_PY="${REPO_ROOT}/tests/fixtures/sni-dataplane-backend.py"
+CLIENT_PY="${REPO_ROOT}/tests/fixtures/sni-dataplane-client.py"
+[[ -x "${GEN_BIN}" ]] || {
+    echo "FAIL - build the generator first: cargo build -p dxp4800-site --example sni_dataplane_gen" >&2
+    exit 1
+}
+
+BR=dxp4800br0
+WORK="$(mktemp -d /tmp/sni-e2e.XXXXXX)"
+LAN_IP=192.168.200.1
+LAN_CIDR=192.168.200.0/24
+LAN_CLIENT=192.168.200.10
+WAN_HOST=198.51.100.1
+WAN_CLIENT=198.51.100.2
+GW1=10.89.1.42
+GW2=10.89.1.43
+PORTAL=10.89.9.99
+VIP=10.89.0.43
+SNI_WAN=s3.sni-e2e.test
+SNI_LAN=portal.sni-e2e.test
+PASS=0
+FAIL=0
+HAPROXY_PIDS=""
+BACKEND_PID=""
+HOLD_PID=""
+
+ok() { echo "ok   - $*"; PASS=$((PASS + 1)); }
+bad() { echo "FAIL - $*" >&2; FAIL=$((FAIL + 1)); }
+
+cleanup() {
+    [[ -n "${HOLD_PID}" ]] && kill "${HOLD_PID}" 2>/dev/null || true
+    [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
+    for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
+    sleep 1
+    nft delete table inet dxp4800_sni 2>/dev/null || true
+    for ns in snilan sniwan sniproxy sniproxy2 snibackend; do
+        ip netns del "${ns}" 2>/dev/null || true
+    done
+    ip link del sniwanh 2>/dev/null || true
+    if [[ "${BR_CREATED:-0}" == "1" ]]; then
+        ip link del "${BR}" 2>/dev/null || true
+    else
+        ip addr del "${LAN_IP}/24" dev "${BR}" 2>/dev/null || true
+        ip addr del "${VIP}/32" dev "${BR}" 2>/dev/null || true
+        ip route del 10.89.0.0/16 dev "${BR}" 2>/dev/null || true
+    fi
+    rm -rf "${WORK}" /sock 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# ---- topology -------------------------------------------------------
+if ip link show "${BR}" >/dev/null 2>&1; then
+    BR_CREATED=0
+else
+    ip link add "${BR}" type bridge
+    ip link set "${BR}" up
+    BR_CREATED=1
+fi
+ip addr add 10.89.0.1/24 dev "${BR}" 2>/dev/null || true
+ip addr add "${LAN_IP}/24" dev "${BR}" 2>/dev/null || true
+ip addr add "${VIP}/32" dev "${BR}" 2>/dev/null || true
+ip link set "${BR}" up
+ip route replace 10.89.0.0/16 dev "${BR}" || {
+    echo "FAIL - cannot route the proxy/backend range via ${BR}" >&2
+    exit 1
+}
+sysctl -qw net.ipv4.ip_forward=1
+sysctl -qw net.ipv4.conf.all.rp_filter=2
+sysctl -qw net.ipv4.conf."${BR}".rp_filter=2
+ip netns add snilan
+ip netns add sniwan
+ip netns add sniproxy
+ip netns add sniproxy2
+ip netns add snibackend
+ip link add snilan0 type veth peer name br-snilan0
+ip link add sniproxy0 type veth peer name br-sniproxy0
+ip link add sniproxy20 type veth peer name br-sniproxy20
+ip link add snibackend0 type veth peer name br-snibackend0
+ip link add sniwan0 type veth peer name sniwanh
+for v in br-snilan0 br-sniproxy0 br-sniproxy20 br-snibackend0; do
+    ip link set "${v}" master "${BR}"
+    ip link set "${v}" up
+done
+ip link set snilan0 netns snilan
+ip link set sniproxy0 netns sniproxy
+ip link set sniproxy20 netns sniproxy2
+ip link set snibackend0 netns snibackend
+ip link set sniwan0 netns sniwan
+ip link set sniwanh up
+ip addr add "${WAN_HOST}/30" dev sniwanh
+ip netns exec snilan ip addr add "${LAN_CLIENT}/24" dev snilan0
+ip netns exec snilan ip link set lo up
+ip netns exec snilan ip link set snilan0 up
+ip netns exec snilan ip route add default via "${LAN_IP}"
+ip netns exec sniwan ip addr add "${WAN_CLIENT}/30" dev sniwan0
+ip netns exec sniwan ip link set lo up
+ip netns exec sniwan ip link set sniwan0 up
+ip netns exec sniwan ip route add default via "${WAN_HOST}"
+for ns in sniproxy sniproxy2 snibackend; do
+    ip netns exec "${ns}" ip link set lo up
+done
+ip netns exec sniproxy ip link set sniproxy0 up
+ip netns exec sniproxy2 ip link set sniproxy20 up
+ip netns exec snibackend ip link set snibackend0 up
+for ns in snilan sniproxy sniproxy2 snibackend; do
+    ip netns exec "${ns}" sysctl -qw net.ipv4.conf.all.rp_filter=2
+done
+echo "topology up (bridge ${BR}, 5 netns)"
+# The runner must forward between the test links with default ACCEPT:
+# anything stricter would drop test traffic outside this table.
+if iptables -S FORWARD 2>/dev/null | grep -qE "DROP|REJECT" \
+    || [[ "$(iptables -S FORWARD 2>/dev/null | head -n 1)" == *DROP* ]]; then
+    echo "FAIL - runner FORWARD chain is not default-ACCEPT; refusing a misleading run" >&2
+    exit 1
+fi
+
+# ---- certificates ----------------------------------------------------
+openssl req -x509 -newkey rsa:2048 -keyout "${WORK}/key.pem" \
+    -out "${WORK}/cert.pem" -days 1 -nodes -subj "/CN=${SNI_WAN}" \
+    -addext "subjectAltName=DNS:${SNI_WAN},DNS:*.s3.sni-e2e.test,DNS:${SNI_LAN}" \
+    2>/dev/null || {
+    echo "FAIL - certificate generation failed" >&2
+    exit 1
+}
+[[ -s "${WORK}/cert.pem" ]] || {
+    echo "FAIL - empty certificate" >&2
+    exit 1
+}
+echo "test certificate issued"
+
+# ---- generation 1 (REAL render path) ----------------------------------
+"${GEN_BIN}" --out "${WORK}/gen1" --backend-ip "${GW1}" \
+    --backend-mode transparent --portal-ip "${PORTAL}" \
+    --lan-name "${SNI_LAN}" --lan-ip "${LAN_IP}" --lan-cidr "${LAN_CIDR}" \
+    --wan-name "${SNI_WAN}" --wildcard-suffix s3.sni-e2e.test >/dev/null
+PROXY1_IP="$(python3 -c "import json;print(json.load(open('${WORK}/gen1/entry/sni-443.json'))['proxy_ip'])")"
+PROXY1_INST="$(python3 -c "import json;print(json.load(open('${WORK}/gen1/entry/sni-443.json'))['proxy_instance'])")"
+CFG1="$(echo "${WORK}"/gen1/haproxy/haproxy-*.cfg)"
+haproxy -c -f "${CFG1}" || {
+    echo "FAIL - rendered haproxy config does not parse" >&2
+    exit 1
+}
+ok "generation 1 rendered (proxy ${PROXY1_IP}, instance ${PROXY1_INST}) and parses"
+ip netns exec sniproxy ip addr add "${PROXY1_IP}/16" dev sniproxy0
+ip netns exec snibackend ip addr add "${GW1}/16" dev snibackend0
+ip netns exec snibackend ip addr add "${PORTAL}/16" dev snibackend0
+
+# ---- apply the REAL nft table + backend + proxy -----------------------
+nft -f "${WORK}/gen1/nftables/dxp4800-sni.nft" || {
+    echo "FAIL - applying the rendered sni nft table failed" >&2
+    exit 1
+}
+nft list table inet dxp4800_sni | grep -q "fwd to ${PROXY1_IP}" || {
+    echo "FAIL - applied table lost the transparent return rule" >&2
+    exit 1
+}
+ok "rendered sni nft table applied with the transparent return rule"
+ip netns exec snibackend python3 "${BACKEND_PY}" --cert "${WORK}/cert.pem" \
+    --key "${WORK}/key.pem" --transparent-ip "${GW1}" --portal-ip "${PORTAL}" \
+    --log "${WORK}/backend.log" >/dev/null 2>&1 &
+BACKEND_PID="$!"
+mkdir -p "${WORK}/sock-${PROXY1_INST}"
+ip netns exec sniproxy unshare -m bash -c \
+    "mount --bind '${WORK}/sock-${PROXY1_INST}' /sock && exec haproxy -db -f '${CFG1}'" \
+    >/dev/null 2>&1 &
+HAPROXY_PIDS="$!"
+sleep 2
+kill -0 "${BACKEND_PID}" 2>/dev/null || {
+    echo "FAIL - fixture backend died at startup" >&2
+    exit 1
+}
+# Readiness = the DNAT target itself answers (mirrors ensure's probe).
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then
+    ok "proxy answers 443 via SNI (DNAT target exists)"
+else
+    echo "FAIL - proxy unreachable through the rendered path" >&2
+    exit 1
+fi
+
+# ---- functional checks ------------------------------------------------
+# a. LAN -> SNI: reachable, backend sees the REAL client IP.
+if OUT="$(ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem")"; then
+    sleep 1
+    if grep -q "CONN dst=${GW1} peer=${LAN_CLIENT} proxied=-" "${WORK}/backend.log"; then
+        ok "transparent real IP reaches the backend (peer=${LAN_CLIENT})"
+    else
+        bad "backend did not log the real client IP (got: ${OUT})"
+    fi
+else
+    bad "LAN -> SNI 443 unreachable"
+fi
+# b. Bucket wildcard routes instead of falling to default deny.
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "bucket9.s3.sni-e2e.test" --ca "${WORK}/cert.pem" >/dev/null; then
+    ok "bucket wildcard SNI routes (suffix match)"
+else
+    bad "bucket wildcard SNI fell to default deny"
+fi
+# c. LAN -> lan-only portal: allowed, PROXY header carries the client.
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_LAN}" --ca "${WORK}/cert.pem" >/dev/null; then
+    sleep 1
+    if grep -q "CONN dst=${PORTAL} peer=.* proxied=${LAN_CLIENT}" "${WORK}/backend.log"; then
+        ok "lan-only portal reachable from LAN with PROXY client IP"
+    else
+        bad "portal did not see the PROXY client IP"
+    fi
+else
+    bad "LAN -> lan-only portal unreachable"
+fi
+# d. WAN -> lan-only portal: denied.
+if ip netns exec sniwan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_LAN}" --ca "${WORK}/cert.pem" >/dev/null 2>&1; then
+    bad "WAN -> lan-only portal was NOT denied"
+else
+    ok "WAN -> lan-only portal denied"
+fi
+# e. WAN -> wan route: allowed, real WAN source preserved.
+if ip netns exec sniwan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then
+    sleep 1
+    if grep -q "CONN dst=${GW1} peer=${WAN_CLIENT} proxied=-" "${WORK}/backend.log"; then
+        ok "WAN transparent source preserved end to end (peer=${WAN_CLIENT})"
+    else
+        bad "WAN transparent source lost"
+    fi
+else
+    bad "WAN -> wan SNI 443 unreachable"
+fi
+# f. Unknown SNI: denied.
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "nope.sni-e2e.test" --ca "${WORK}/cert.pem" >/dev/null 2>&1; then
+    bad "unknown SNI was NOT denied"
+else
+    ok "unknown SNI denied"
+fi
+# g. No SNI (plain TCP): denied.
+if ip netns exec snilan python3 "${CLIENT_PY}" raw --ip "${LAN_IP}" >/dev/null 2>&1; then
+    ok "no-SNI connection denied"
+else
+    bad "no-SNI probe behaved unexpectedly"
+fi
+# h. Direct connection to the PROXY-mode backend is refused (no header).
+if ip netns exec snibackend python3 "${CLIENT_PY}" connect --ip "${PORTAL}" \
+    --sni "${SNI_LAN}" --ca "${WORK}/cert.pem" >/dev/null 2>&1; then
+    bad "direct connection to PROXY backend was NOT refused"
+else
+    ok "direct connection to PROXY backend refused"
+fi
+# VIP path from the host (output chain).
+if python3 "${CLIENT_PY}" connect --ip "${VIP}" --sni "${SNI_WAN}" \
+    --ca "${WORK}/cert.pem" >/dev/null; then
+    ok "internal VIP 443 reaches the proxy"
+else
+    bad "VIP 443 unreachable from the host"
+fi
+
+# ---- generation switch with proxy-side drain --------------------------
+"${GEN_BIN}" --out "${WORK}/gen2" --backend-ip "${GW2}" \
+    --backend-mode transparent --portal-ip "${PORTAL}" \
+    --lan-name "${SNI_LAN}" --lan-ip "${LAN_IP}" --lan-cidr "${LAN_CIDR}" \
+    --wan-name "${SNI_WAN}" --wildcard-suffix s3.sni-e2e.test >/dev/null
+PROXY2_IP="$(python3 -c "import json;print(json.load(open('${WORK}/gen2/entry/sni-443.json'))['proxy_ip'])")"
+PROXY2_INST="$(python3 -c "import json;print(json.load(open('${WORK}/gen2/entry/sni-443.json'))['proxy_instance'])")"
+if [[ "${PROXY2_IP}" == "${PROXY1_IP}" ]]; then
+    echo "FAIL - generation 2 did not allocate a distinct proxy IP" >&2
+    exit 1
+fi
+CFG2="$(echo "${WORK}"/gen2/haproxy/haproxy-*.cfg)"
+haproxy -c -f "${CFG2}" || {
+    echo "FAIL - generation 2 haproxy config does not parse" >&2
+    exit 1
+}
+ok "generation 2 rendered (proxy ${PROXY2_IP}, instance ${PROXY2_INST}) and parses"
+ip netns exec sniproxy2 ip addr add "${PROXY2_IP}/16" dev sniproxy20
+ip netns exec snibackend ip addr add "${GW2}/16" dev snibackend0
+# Hold one session open through generation 1.
+ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" --hold /hold >/dev/null 2>&1 &
+HOLD_PID="$!"
+sleep 4
+S1="$(python3 "${CLIENT_PY}" stats --socket "${WORK}/sock-${PROXY1_INST}/admin.sock" --server gw)"
+if [[ "${S1}" == "1" ]]; then
+    ok "old proxy counts the held session (scur=1, proxy-side)"
+else
+    bad "old proxy did not count the held session (scur=${S1})"
+fi
+# Commit generation 2: nft flip + new proxy, old proxy keeps running.
+nft -f "${WORK}/gen2/nftables/dxp4800-sni.nft" || {
+    echo "FAIL - applying the generation 2 sni table failed" >&2
+    exit 1
+}
+mkdir -p "${WORK}/sock-${PROXY2_INST}"
+ip netns exec sniproxy2 unshare -m bash -c \
+    "mount --bind '${WORK}/sock-${PROXY2_INST}' /sock && exec haproxy -db -f '${CFG2}'" \
+    >/dev/null 2>&1 &
+HAPROXY_PIDS="${HAPROXY_PIDS} $!"
+sleep 3
+# New connections land on generation 2's backend.
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then
+    sleep 1
+    if grep -q "CONN dst=${GW2} peer=${LAN_CLIENT} proxied=-" "${WORK}/backend.log"; then
+        ok "new connections serve from generation 2 after the flip"
+    else
+        bad "new connection did not land on generation 2"
+    fi
+else
+    bad "connection failed right after the generation flip"
+fi
+# Release the held session: the old proxy must drain to zero.
+kill "${HOLD_PID}" 2>/dev/null || true
+HOLD_PID=""
+DRAINED=0
+for _ in $(seq 1 15); do
+    S1="$(python3 "${CLIENT_PY}" stats --socket "${WORK}/sock-${PROXY1_INST}/admin.sock" --server gw)"
+    if [[ "${S1}" == "0" ]]; then
+        DRAINED=1
+        break
+    fi
+    sleep 1
+done
+if [[ "${DRAINED}" == "1" ]]; then
+    ok "old proxy drained to zero after session close (no rollback needed)"
+else
+    bad "old proxy did not drain (scur=${S1})"
+fi
+
+echo "sni-dataplane e2e: PASS=${PASS} FAIL=${FAIL}"
+[[ "${FAIL}" -eq 0 ]]
