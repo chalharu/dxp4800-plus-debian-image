@@ -299,6 +299,13 @@ else
     echo "--- pod addrs / host neigh ---" >&2
     ip netns exec sniproxy ip addr show dev sniproxy0 >&2 || true
     ip neigh show dev "${BR}" >&2 || true
+    echo "--- ping proxy from host / iptables FORWARD head ---" >&2
+    ping -c2 -W2 "${PROXY1_IP}" >&2 || true
+    iptables -S FORWARD 2>/dev/null | head -n 12 >&2 || true
+    echo "--- conntrack entries for 443 ---" >&2
+    grep "dport=443\|sport=443" /proc/net/nf_conntrack 2>/dev/null | head -n 10 >&2 || true
+    echo "--- nft filter FORWARD (non-sni tables) ---" >&2
+    nft list ruleset 2>/dev/null | grep -B2 -A6 "chain FORWARD" | head -n 60 >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
     ip route get "${PROXY1_IP}" >&2 || true
     nft list table ip dxp4800_sni >&2 | head -n 30 || true
