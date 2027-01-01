@@ -292,10 +292,13 @@ else
     echo "---haproxy alive: ${HAPROXY_PIDS} / backend alive: ${BACKEND_PID}---" >&2
     kill -0 ${HAPROXY_PIDS} 2>/dev/null && echo "haproxy process alive" >&2 || echo "haproxy process DEAD" >&2
     kill -0 "${BACKEND_PID}" 2>/dev/null && echo "backend process alive" >&2 || echo "backend process DEAD" >&2
-    echo "--- direct to proxy IP (bypasses DNAT) ---" >&2
-    python3 "${CLIENT_PY}" connect --ip "${PROXY1_IP}" \
-        --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null 2>&1 \
-        && echo "direct proxyIP:443 reachable from host" >&2 || echo "direct proxyIP:443 UNREACHABLE from host" >&2
+    echo "--- in-netns to proxy IP (is haproxy listening?) ---" >&2
+    ip netns exec sniproxy python3 -c \
+        "import socket; s=socket.create_connection(('${PROXY1_IP}', 443), timeout=5); print('in-netns connect OK'); s.close()" >&2 \
+        && echo "haproxy accepts inside its netns" >&2 || echo "haproxy NOT accepting inside its netns" >&2
+    echo "--- pod addrs / host neigh ---" >&2
+    ip netns exec sniproxy ip addr show dev sniproxy0 >&2 || true
+    ip neigh show dev "${BR}" >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
     ip route get "${PROXY1_IP}" >&2 || true
     nft list table ip dxp4800_sni >&2 | head -n 30 || true
