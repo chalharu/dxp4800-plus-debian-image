@@ -270,6 +270,11 @@ ip netns exec sniproxy nft add rule ip e2edbg pre meta mark 0x1 counter
 # Total arrivals (any mark): distinguishes "pod gets the replies
 # unmarked (mark stripped in transit)" from "pod gets nothing".
 ip netns exec sniproxy nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 counter
+# Split pod arrivals by destination: daddr=proxy means L2-direct
+# health-check replies; daddr=client means the host-routed return leg
+# arrived with its mark stripped.
+ip netns exec sniproxy nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 ip daddr "${PROXY1_IP}" counter
+ip netns exec sniproxy nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 ip daddr "${LAN_CLIENT}" counter
 ip netns exec snibackend python3 "${BACKEND_PY}" --cert "${WORK}/cert.pem" \
     --key "${WORK}/key.pem" --transparent-ip "${GW1}" --portal-ip "${PORTAL}" \
     --log "${WORK}/backend.log" >/dev/null 2>&1 &
