@@ -57,6 +57,7 @@ HAPROXY_PIDS=""
 BACKEND_PID=""
 HOLD_PID=""
 DIVERT_PIDS=""
+SNIFF_PID=""
 
 ok() { echo "ok   - $*"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL - $*" >&2; FAIL=$((FAIL + 1)); }
@@ -74,6 +75,7 @@ cleanup() {
         done
     fi
     [[ -n "${HOLD_PID}" ]] && kill "${HOLD_PID}" 2>/dev/null || true
+    [[ -n "${SNIFF_PID}" ]] && kill "${SNIFF_PID}" 2>/dev/null || true
     [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
     for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
     for p in ${DIVERT_PIDS}; do kill "${p}" 2>/dev/null || true; done
@@ -304,8 +306,46 @@ ip netns exec sniproxy ip route show table 100 2>/dev/null | grep -q "local" || 
     exit 1
 }
 ok "pod divert installed and read back (shipped sidecar path)"
-# (Trace verdicts were tried here; the runner produced no trace
-# events, so the mark split above carries the diagnosis instead.)
+# A raw AF_PACKET sniffer (no extra packages: stdlib python only) watches
+# the backend's wire for 15s during readiness and logs MAC/IP/ports/flags:
+# dst MAC decides L2-switched (client/pod MAC, host FIB never consulted)
+# vs L3-routed (bridge MAC, mark+policy route steer to the pod).
+# Transient debug scaffolding, removed once the return leg is proven.
+SNIFF_PY="${WORK}/sniff.py"
+cat >"${SNIFF_PY}" <<'PYEOF'
+import socket, struct, sys, time
+out = open(sys.argv[2], "w")
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+s.bind((sys.argv[1], 0))
+s.settimeout(16)
+end = time.time() + 15
+while time.time() < end:
+    try:
+        pkt = s.recvfrom(65535)[0]
+    except socket.timeout:
+        break
+    if len(pkt) < 34:
+        continue
+    dstmac = ":".join(f"{b:02x}" for b in pkt[0:6])
+    srcmac = ":".join(f"{b:02x}" for b in pkt[6:12])
+    if pkt[12:14] != b"\x08\x00":
+        continue
+    ihl = (pkt[14] & 0x0F) * 4
+    if pkt[23] != 6 or len(pkt) < 14 + ihl + 4:
+        continue
+    srcip = socket.inet_ntoa(pkt[26:30])
+    dstip = socket.inet_ntoa(pkt[30:34])
+    off = 14 + ihl
+    sport, dport = struct.unpack("!HH", pkt[off:off + 4])
+    flags = pkt[off + 13]
+    if "10.89.1.42" not in (srcip, dstip):
+        continue
+    out.write(f"{dstmac} {srcmac} {srcip}:{sport} -> {dstip}:{dport} flags={flags:#04x}\n")
+    out.flush()
+out.close()
+PYEOF
+python3 "${SNIFF_PY}" br-snibackend0 "${WORK}/sniff-br.log" >/dev/null 2>&1 &
+SNIFF_PID="$!"
 kill -0 "${BACKEND_PID}" 2>/dev/null || {
     echo "FAIL - fixture backend died at startup" >&2
     exit 1
@@ -355,6 +395,10 @@ else
     iptables -t mangle -S 2>/dev/null | head -n 20 >&2 || true
     echo "--- does a marked lookup actually use table 100? ---" >&2
     ip route get 192.168.200.10 mark 0x1 >&2 || true
+    echo "--- wire truth: dst MAC of backend replies (L2 vs L3)? ---" >&2
+    wait "${SNIFF_PID}" 2>/dev/null || true
+    SNIFF_PID=""
+    sort "${WORK}/sniff-br.log" 2>/dev/null | uniq -c | sort -rn | head -n 15 >&2 || true
     echo "--- backend gateway selection and ARP (L2 vs L3 path?) ---" >&2
     ip netns exec snibackend ip route get 192.168.200.10 >&2 || true
     ip netns exec snibackend ip neigh show >&2 || true
