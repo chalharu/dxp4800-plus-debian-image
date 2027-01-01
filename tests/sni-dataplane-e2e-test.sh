@@ -312,6 +312,11 @@ else
     cat "${WORK}/backend.log" >&2 || true
     echo "--- haproxy scur on gw (does the proxy hold sessions?) ---" >&2
     python3 "${CLIENT_PY}" stats --socket "${WORK}/sock-${PROXY1_INST}/admin.sock" --server gw >&2 || true
+    echo "--- socket states: client / proxy / backend (where does the handshake stall?) ---" >&2
+    for ns in snilan sniproxy snibackend; do
+        echo "== ${ns} ==" >&2
+        ip netns exec "${ns}" ss -tan >&2 || true
+    done
     echo "--- nft filter FORWARD (non-sni tables) ---" >&2
     nft list ruleset 2>/dev/null | grep -B2 -A6 "chain FORWARD" | head -n 60 >&2 || true
     echo "--- host route to proxy / ruleset head ---" >&2
