@@ -461,7 +461,7 @@ mod tests {
         };
         let m = merged(&[("s3_fqdn", Value::String("s3.example.test".into()))]);
         assert_eq!(
-            resolve_sni_hostnames("versitygw", &sni, &m).unwrap(),
+            resolve_sni_hostnames("gateway", &sni, &m).unwrap(),
             vec!["*.s3.example.test", "s3.example.test"]
         );
     }
@@ -538,7 +538,7 @@ mod tests {
                 port: 443,
             },
             SniRoute {
-                app: "versitygw".into(),
+                app: "gateway".into(),
                 hostnames: vec!["s3.example.test".into()],
                 scope: "wan".into(),
                 client_ip: SNI_CLIENT_TRANSPARENT.into(),

@@ -300,6 +300,37 @@ fn versitygw_443_rides_sni_with_wildcard() {
     assert_eq!(hosts, vec!["*.s3.chalharu.top", "s3.chalharu.top"]);
 }
 
+// Proxy pod quadlets: pod + HAProxy always, divert sidecar only with a
+// transparent backend; slot IPs stay dynamic (no static ip= anywhere).
+#[test]
+fn proxy_pod_sidecar_is_conditional_and_dynamic() {
+    let with = dxp4800_site::generate::render_proxy_quadlets(true);
+    let names: Vec<&str> = with.iter().map(|(r, _)| r.as_str()).collect();
+    assert!(names.contains(&"quadlets/dxp4800-sni-proxy.pod"));
+    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-haproxy.container"));
+    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-divert.container"));
+    let blob: String = with
+        .iter()
+        .map(|(_, b)| String::from_utf8_lossy(b))
+        .collect();
+    assert!(
+        !blob.contains("ip="),
+        "slot IPs stay dynamic (no static ip=)"
+    );
+    assert!(
+        blob.contains("Pod=dxp4800-sni-proxy.pod"),
+        "members share the pod netns"
+    );
+    assert!(
+        blob.contains("Restart=always"),
+        "read-back failure restarts the pod"
+    );
+    let without = dxp4800_site::generate::render_proxy_quadlets(false);
+    let names: Vec<&str> = without.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(!names.contains(&"quadlets/dxp4800-sni-proxy-divert.container"));
+}
+
 // 443 coexistence table is explicit and WAN reach is notified.
 #[test]
 fn coexistence_table_and_reach_notice() {

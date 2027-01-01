@@ -1,0 +1,28 @@
+# NAS-62 divert sidecar image (netns-shared with the SNI proxy).
+#
+# NOT part of the app-image pipeline yet: this directory lives outside
+# tools/tool-images until the image build, scan and smoke wiring lands
+# as a follow-up (pins in sni-proxy.app.yaml are the source of truth).
+# The sidecar holds the proxy VIP (gratuitous ARP), the mark divert for
+# transparent backends, and the live rule read-back; any mismatch exits
+# loud so the pod restarts.
+FROM debian:forky-slim
+# Security pins (fail-closed CI vuln gate): version pins land with the
+# follow-up build wiring (base pin + measured versions), same as any
+# other tool image onboarding.
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      iproute2 nftables iputils-arping \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r -g 99 snidivert \
+    && useradd -r -u 99 -g 99 -M -s /usr/sbin/nologin snidivert
+COPY divert.sh /usr/local/bin/dxp4800-sni-divert
+# The sidecar manages pod-netns addresses/rules via NET_ADMIN/NET_RAW
+# (granted by the proxy contract, never wider); it never binds a client
+# port. Liveness is the pod unit (Restart=always) plus the read-back
+# loop below: a hold failure exits loud, it never serves stale state.
+USER 99
+# No in-container liveness probe: every observable is a host-netns rule
+# read-back the loop itself asserts. Liveness is the pod Restart policy.
+HEALTHCHECK NONE
+ENTRYPOINT ["/usr/local/bin/dxp4800-sni-divert"]

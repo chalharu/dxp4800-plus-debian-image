@@ -119,13 +119,15 @@ if compgen -G "${GEN_DIR}/services/*.boot-want" > /dev/null; then
     done
 fi
 
-# Prune stale app/network quadlet links that are not part of the active
-# generation (boot and post-commit reload). During a blue/green converge the
-# caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old generation's
-# quadlet stays loaded until the entry probe passes and old sessions drain.
+# Prune stale app/proxy/network quadlet links that are not part of the
+# active generation (boot and post-commit reload). During a blue/green
+# converge the caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old
+# generation's quadlet stays loaded until the entry probe passes and old
+# sessions drain. The SNI proxy pod (NAS-62) is staged like app units
+# (definition only, converge owns startup), so its links prune here too.
 if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" \
     && -z "${CANDIDATE_DIR}" && -z "${TRANSITION_DIR}" ]]; then
-    for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-net.network; do
+    for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-sni-proxy-*.container "${CONTAINERS_DIR}"/dxp4800-sni-proxy-*.pod "${CONTAINERS_DIR}"/dxp4800-net.network; do
         [[ -e "${link}" || -L "${link}" ]] || continue
         base="$(basename "${link}")"
         if [[ ! -e "${GEN_DIR}/quadlets/${base}" ]]; then
@@ -141,6 +143,14 @@ if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
     for quad in "${GEN_DIR}"/quadlets/*.container; do
         base="$(basename "${quad}")"
         ln -sf "${quad}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
+    done
+fi
+if compgen -G "${GEN_DIR}/quadlets/*.pod" > /dev/null; then
+    # NAS-62: the SNI proxy pod definition stages like app units
+    # (definition only, converge owns startup, no wants symlink).
+    for pod in "${GEN_DIR}"/quadlets/*.pod; do
+        base="$(basename "${pod}")"
+        ln -sf "${pod}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
     done
 fi
 if compgen -G "${GEN_DIR}/quadlets/*.network" > /dev/null; then

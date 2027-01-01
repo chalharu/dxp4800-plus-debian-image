@@ -328,4 +328,7 @@ without proxy, empty proxy tables and range exhaustion fail loud. The proxy
 is a pod (HAProxy official image + netns-shared divert sidecar from
 `containers`; sidecar only with a transparent backend) with dynamic slot
 IPs; drain counts via HAProxy stats (`drain.detect: haproxy-stats`); no
-loopback 443 bypass exists.
+loopback 443 bypass exists. Staging is inert until the activation
+follow-up (apply of the sni table + pod start once images are published):
+serving still rides the direct entry DNAT, so existing 443 reachability
+never depends on an unpublished image.

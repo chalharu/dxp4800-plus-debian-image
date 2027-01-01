@@ -32,7 +32,11 @@ command -v ip >/dev/null || die "ip tool missing"
 command -v nft >/dev/null || die "nft tool missing"
 
 ensure_vip() {
-  if ! ip -o addr show dev "$BRIDGE" 2>/dev/null | grep -qw "$PROXY_VIP/32"; then
+  # SC2337: never pipe straight into grep -q under pipefail (its exit
+  # races the producer); capture first, then grep the capture.
+  local addrs
+  addrs="$(ip -o addr show dev "$BRIDGE" 2>/dev/null || true)"
+  if ! grep -qw "$PROXY_VIP/32" <<<"$addrs"; then
     ip addr add "$PROXY_VIP/32" dev "$BRIDGE" || die "cannot claim VIP $PROXY_VIP/32 on $BRIDGE"
     log "claimed VIP $PROXY_VIP/32 on $BRIDGE"
   fi
@@ -46,19 +50,22 @@ check_mark_path() {
   # The mark contract the nft generation documents: transparent backend
   # egress carries fwmark 0x1 and the policy table routes it back through
   # the proxy. Read back the live rule; a missing rule is loud.
-  if ! ip rule show | grep -qw "fwmark 0x1"; then
+  local rules
+  rules="$(ip rule show 2>/dev/null || true)"
+  if ! grep -qw "fwmark 0x1" <<<"$rules"; then
     # First install is owned here (table 100, local delivery); the check
     # below then reads it back every loop.
     ip rule add fwmark 0x1 table 100 2>/dev/null || true
     ip route replace local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
   fi
-  ip rule show | grep -q "fwmark 0x1" || die "mark rule fwmark 0x1 missing (read-back mismatch)"
+  rules="$(ip rule show 2>/dev/null || true)"
+  grep -q "fwmark 0x1" <<<"$rules" || die "mark rule fwmark 0x1 missing (read-back mismatch)"
 }
 
 check_nft() {
   local dump
   dump="$(nft list table inet dxp4800_sni 2>/dev/null)" || die "nft table inet dxp4800_sni missing (read-back mismatch)"
-  echo "$dump" | grep -q "$PROXY_VIP" || die "proxy VIP $PROXY_VIP absent from live dxp4800_sni table (read-back mismatch)"
+  grep -q "$PROXY_VIP" <<<"$dump" || die "proxy VIP $PROXY_VIP absent from live dxp4800_sni table (read-back mismatch)"
 }
 
 log "starting (vip=$PROXY_VIP bridge=$BRIDGE)"

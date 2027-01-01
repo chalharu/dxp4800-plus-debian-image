@@ -17,6 +17,7 @@ fn reserved_template_dest(rel: &str) -> bool {
         "secrets/",
         "entry/",
         "nftables/",
+        "haproxy/",
         "network/",
         "timers/",
         "services/",
@@ -49,7 +50,7 @@ pub(super) fn validate_template_dest(app: &str, dest: &str) -> Result<(), String
     validate_generation_rel_path(dest).map_err(|e| format!("apps[{app}]: template dest {e}"))?;
     if reserved_template_dest(dest) {
         return Err(format!(
-            "apps[{app}]: template dest {dest:?} targets a reserved generation namespace (quadlets/secrets/entry/nftables/network/timers/services/advertise/keys/notify/userdb/gate/defaults/modprobe/deadman/contracts are renderer-owned)"
+            "apps[{app}]: template dest {dest:?} targets a reserved generation namespace (quadlets/secrets/entry/nftables/haproxy/network/timers/services/advertise/keys/notify/userdb/gate/defaults/modprobe/deadman/contracts are renderer-owned)"
         ));
     }
     let own_prefix = format!("{app}/");
@@ -145,6 +146,7 @@ mod tests {
             "secrets/appx.env",
             "entry/plan.json",
             "nftables/dxp4800-entry.nft",
+            "haproxy/haproxy.cfg",
             "network/10-site.network",
             "timers/x.timer",
             "services/x.env",
