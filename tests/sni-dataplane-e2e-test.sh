@@ -202,6 +202,10 @@ haproxy -c -f "${CFG1}" || {
 }
 ok "generation 1 rendered (proxy ${PROXY1_IP}, instance ${PROXY1_INST}) and parses"
 ip netns exec sniproxy ip addr add "${PROXY1_IP}/16" dev sniproxy0
+# The proxy pod needs a default route (mirroring production pods whose
+# gateway is the host): without it the pod cannot answer cross-netns
+# SYNs — in-netns connects succeed while everything else times out.
+ip netns exec sniproxy ip route add default via 10.89.0.1
 ip netns exec snibackend ip addr add "${GW1}/16" dev snibackend0
 ip netns exec snibackend ip addr add "${PORTAL}/16" dev snibackend0
 # The backend's own gateway: transparent replies (daddr = foreign
@@ -409,6 +413,7 @@ haproxy -c -f "${CFG2}" || {
 }
 ok "generation 2 rendered (proxy ${PROXY2_IP}, instance ${PROXY2_INST}) and parses"
 ip netns exec sniproxy2 ip addr add "${PROXY2_IP}/16" dev sniproxy20
+ip netns exec sniproxy2 ip route add default via 10.89.0.1
 ip netns exec snibackend ip addr add "${GW2}/16" dev snibackend0
 # Hold one session open through generation 1.
 ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
