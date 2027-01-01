@@ -52,8 +52,12 @@ command -v nft >/dev/null || die "nft tool missing"
 
 # nft list output normalizes spacing/keywords, so the install and the
 # read-back match on tokens (mark + tproxy + pod IP + port), never on
-# one exact rendering.
-RULE_PARTS=(meta mark "${MARK}" tproxy to "${POD_IP}:443")
+# one exact rendering. The `tcp sport 443` match is mandatory, not just
+# scoping: the kernel rejects TPROXY rules without a transport protocol
+# match (`Transparent proxy support requires transport protocol match`),
+# and sport 443 is exact here — the host only marks backend egress with
+# source port 443.
+RULE_PARTS=(meta mark "${MARK}" tcp sport 443 tproxy to "${POD_IP}:443")
 
 install_divert() {
   # Pod-local TPROXY divert (this netns only): marked backend returns
