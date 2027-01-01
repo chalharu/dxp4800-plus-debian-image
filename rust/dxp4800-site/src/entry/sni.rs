@@ -37,7 +37,7 @@ pub const SNI_PROXY_IMAGE: &str = "docker.io/library/haproxy:3.2@sha256:8c2b4956
 /// Mirrored in `tools/tool-images/dxp4800-sni-divert.app.yaml`
 /// `containers`; the declaration `image:` tag stays as the release
 /// channel the publish flow asserts.
-pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p1@sha256:PENDING-PUBLISH-1.0.0-p1";
+pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p1@sha256:1bb1c0d4e9a715be7af35202f822ab3164f67b65b991eef73c7cc17c74a41163";
 
 /// Host directory holding per-instance proxy configs + stats sockets
 /// (`/run` is volatile; early-config replays them from the generation).

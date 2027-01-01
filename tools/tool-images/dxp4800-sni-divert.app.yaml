@@ -49,4 +49,4 @@ containers:
   - name: haproxy
     image: 'docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a'
   - name: divert
-    image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p1@sha256:PENDING-PUBLISH-1.0.0-p1'
+    image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p1@sha256:1bb1c0d4e9a715be7af35202f822ab3164f67b65b991eef73c7cc17c74a41163'
