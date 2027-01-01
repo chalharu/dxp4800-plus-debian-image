@@ -567,12 +567,10 @@ pub fn render_nft_table(
     if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(format!("entry: invalid nft table name {table:?}"));
     }
-    // NAS-62: `wan` joins `lan` as a directly-DNATed reach scope. SNI
-    // ports keep their direct DNAT until the proxy activates (the proxy
-    // pod + sni table stage inert pending published images; dropping the
-    // direct path first would blackhole 443, so activation flips the
-    // path as one follow-up, never half).
-    let direct = |p: &PortSpec| p.scope == "lan" || p.scope == "wan";
+    // NAS-62: `wan` joins `lan` as a directly-DNATed reach scope.
+    // SNI-routed 443 ports are excluded here: the proxy owns 443, and
+    // the commit path applies the sni table beside the entry table.
+    let direct = |p: &PortSpec| p.sni.is_none() && (p.scope == "lan" || p.scope == "wan");
     let has_lan = specs
         .iter()
         .filter(|s| !s.host_network)
@@ -639,6 +637,11 @@ pub fn render_nft_table(
                     ));
                 }
             }
+            // NAS-62: SNI ports ride the sni table (applied beside
+            // this one); the proxy owns 443, never a direct DNAT.
+            if p.sni.is_some() {
+                continue;
+            }
             match p.scope.as_str() {
                 "lan" | "wan" => {
                     for ip in &lan4 {
@@ -682,6 +685,9 @@ pub fn render_nft_table(
             continue;
         }
         for p in &spec.ports {
+            if p.sni.is_some() {
+                continue;
+            }
             if p.scope == "lan" || p.scope == "wan" {
                 for ip in &lan4 {
                     out.push_str(&format!(
@@ -726,6 +732,9 @@ pub fn render_nft_table(
             continue;
         }
         for p in &spec.ports {
+            if p.sni.is_some() {
+                continue;
+            }
             if p.scope != "internal" && p.scope != "lan" && p.scope != "wan" {
                 continue;
             }
@@ -746,6 +755,10 @@ pub fn render_nft_table(
         for p in &spec.ports {
             // Proto/scope were validated while rendering the nat chains
             // above; only scopes with a DNAT rule need a forward accept.
+            // SNI ports ride the sni table (its own forward rules apply).
+            if p.sni.is_some() {
+                continue;
+            }
             if p.scope != "internal" && p.scope != "lan" && p.scope != "wan" {
                 continue;
             }

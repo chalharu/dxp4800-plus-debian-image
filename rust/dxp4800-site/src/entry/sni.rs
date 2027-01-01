@@ -1,14 +1,17 @@
 //! NAS-62 L4 SNI passthrough convergence (pure generation).
 //!
 //! The contract shape lives on `entry.ports[]`: an optional `sni` map
-//! `{hostnames_param, client_ip[, wildcard]}` plus a `scope` that now
-//! admits `wan`. Hostnames and reach values come from site params;
-//! `client_ip` is contract self-declaration (the site cannot override it).
+//! `{hostnames_param, client_ip[, wildcard]}` plus a `scope` that admits
+//! `wan`. Hostnames and reach values come from site params; `client_ip`
+//! is contract self-declaration (the site cannot override it).
 //!
 //! This module aggregates the effective apps' SNI declarations and renders
 //! the HAProxy config, host mark rules, ingress DNAT and the internal VIP
-//! view. All functions are pure (no host probing) so they stay unit
-//! testable; the sidecar validates the live read-back at runtime.
+//! view. The proxy is a blue/green pod per generation (own instance IP,
+//! own config file): generation switches flip the sni DNAT to the new
+//! proxy and drain the old one, with no config reload and no shared
+//! process state. All functions are pure (no host probing) so they stay
+//! unit testable; the sidecar validates the live read-back at runtime.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,10 +27,32 @@ pub const SNI_CLIENT_PROXY: &str = "proxy";
 /// reach the proxy here with SNI; no loopback bypass listener exists).
 pub const SNI_PROXY_VIP: &str = "10.89.0.43";
 
-/// Slot IPs are dynamically allocated: the proxy container takes no static
-/// `ip=` address. Mark next-hop, transparent destination sets and PROXY
-/// allowed sources are rendered per generation from the specs below, never
-/// from fixed addresses.
+/// HAProxy official image, digest-pinned (source of truth mirrored in
+/// `tools/tool-images/dxp4800-sni-divert.app.yaml` `containers`).
+pub const SNI_PROXY_IMAGE: &str = "docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a";
+
+/// Divert sidecar image (tag release; digest written back on first publish
+/// into this constant and the declaration above).
+pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0";
+
+/// Kernel table id for the transparent return path (sidecar installs the
+/// `ip rule fwmark -> table` entry; nft marks the packets).
+pub const SNI_MARK_TABLE: u32 = 100;
+
+/// nft fwmark for transparent backend traffic.
+pub const SNI_MARK: &str = "0x1";
+
+/// Host directory holding per-instance proxy configs + stats sockets
+/// (`/run` is volatile; early-config replays them from the generation).
+pub const SNI_RUN_DIR: &str = "/run/dxp4800/sni-proxy";
+
+/// nft table owned by the proxy path (applied beside `dxp4800_entry`).
+pub const SNI_TABLE: &str = "dxp4800_sni";
+
+/// Slot IPs are dynamically allocated per generation: the proxy takes a
+/// per-instance bridge IP (never the VIP, never fixed). Mark next-hop,
+/// transparent destination sets and PROXY allowed sources render per
+/// generation from the specs below, never from fixed addresses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SniSpec {
     /// Site param name carrying the hostname value (string or string-list).
@@ -224,6 +249,73 @@ pub fn collect_sni_routes(
     Ok(routes)
 }
 
+/// Per-generation proxy identity: an 8-hex instance derived from the
+/// SNI table contents plus a bridge IP in the dynamic slot range (never
+/// the VIP range). Distinct generations get distinct instances, so old
+/// and new proxy pods coexist during blue/green drain.
+pub fn proxy_identity(routes: &[SniRoute]) -> (String, String) {
+    let mut parts: Vec<String> = routes
+        .iter()
+        .map(|r| {
+            format!(
+                "{}|{}|{}|{}|{}",
+                r.app,
+                r.container_ip,
+                r.hostnames.join(","),
+                r.scope,
+                r.client_ip
+            )
+        })
+        .collect();
+    parts.sort();
+    let material = parts.join("\n");
+    let hash = dxp4800_core::sha256_hex_bytes(material.as_bytes());
+    let instance = hash[..8].to_string();
+    let ip = crate::entry::container_ip_for_instance("dxp4800-sni-proxy", 43, &instance);
+    (instance, ip)
+}
+
+/// Pod + container unit stems for one proxy instance (systemd service
+/// names are stem + `.service`; the generator stages them, converge
+/// starts/stops them in dependency order).
+pub fn proxy_units(instance: &str, has_transparent: bool) -> Vec<String> {
+    let mut out = vec![
+        format!("dxp4800-sni-proxy-{instance}"),
+        format!("dxp4800-sni-proxy-haproxy-{instance}"),
+    ];
+    if has_transparent {
+        out.push(format!("dxp4800-sni-proxy-divert-{instance}"));
+    }
+    out
+}
+
+/// Match an SNI hostname against the rendered table: exact names first,
+/// then `*.suffix` wildcard suffixes (case-insensitive). This mirrors the
+/// HAProxy ACLs below, so the unit tests prove routing intent without a
+/// live proxy — including that bucket-style names never fall to the
+/// default deny.
+pub fn sni_route_for<'a>(routes: &'a [SniRoute], hostname: &str) -> Option<&'a SniRoute> {
+    let lower = hostname.to_lowercase();
+    if let Some(r) = routes.iter().find(|r| {
+        r.hostnames
+            .iter()
+            .filter(|h| !h.starts_with("*."))
+            .any(|h| h == &lower)
+    }) {
+        return Some(r);
+    }
+    routes.iter().find(|r| {
+        r.hostnames
+            .iter()
+            .filter_map(|h| h.strip_prefix('*'))
+            .any(|suffix| {
+                // `*.example.test` matches `bucket.example.test` (suffix
+                // `.example.test`) but never the bare `example.test`.
+                lower.len() > suffix.len() && lower.ends_with(suffix)
+            })
+    })
+}
+
 /// 443 coexistence table rendered into the convergence result
 /// (`entry/sni-443.json`) and notified on change.
 pub fn coexistence_table(routes: &[SniRoute]) -> Value {
@@ -246,15 +338,26 @@ pub fn coexistence_table(routes: &[SniRoute]) -> Value {
 /// Render `haproxy.cfg` for L4 SNI passthrough.
 ///
 /// - `inspect-delay` + `req_ssl_hello_type` gate before any SNI read.
-/// - Per-hostname SNI ACLs combined with a LAN-source ACL for `lan`
-///   routes; `wan` routes accept any source.
+/// - Exact hostnames match with `-m str -i`; `*.suffix` wildcards match
+///   with `-m end -i .suffix` so bucket-style names route instead of
+///   falling to the default deny. Each route carries its own exact ACL
+///   plus (when wildcards exist) a suffix ACL, OR'd at `use_backend`;
+///   `lan` routes additionally require the LAN-source ACL.
 /// - Unknown SNI, missing SNI and WAN->lan-only fall through to an
 ///   explicit `tcp-request connection reject` (default deny, no
 ///   `default_backend`).
 /// - Backend `server` lines target the generation container IP directly;
 ///   health checks run against that IP (never the VIP). `send-proxy-v2`
-///   is emitted only for `proxy` backends.
-pub fn render_haproxy_cfg(routes: &[SniRoute], lan_nets: &[String]) -> Result<String, String> {
+///   is emitted only for `proxy` backends; transparent backends spoof
+///   the client source (`usesrc clientip`) while checks originate at the
+///   proxy IP (`check-source`).
+/// - The stats socket lives on the shared per-instance volume so the
+///   host drain detector reads it directly (no exec into containers).
+pub fn render_haproxy_cfg(
+    routes: &[SniRoute],
+    lan_nets: &[String],
+    proxy_ip: &str,
+) -> Result<String, String> {
     if routes.is_empty() {
         return Err(
             "sni proxy enabled with zero SNI targets (refusing an empty 443 table)".to_string(),
@@ -262,8 +365,8 @@ pub fn render_haproxy_cfg(routes: &[SniRoute], lan_nets: &[String]) -> Result<St
     }
     let mut out = String::new();
     out.push_str("# Generated by site-converge (NAS-62 SNI proxy)\n");
-    out.push_str("global\n  log stdout format raw local0\n  stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners\n");
-    out.push_str("defaults\n  log global\n  mode tcp\n  timeout connect 5s\n  timeout client 300s\n  timeout server 300s\n");
+    out.push_str("global\n  log stdout format raw local0\n  stats socket /sock/admin.sock mode 660 level operator expose-fd listeners\n");
+    out.push_str("defaults\n  log global\n  mode tcp\n  timeout connect 5s\n  timeout client 300s\n  timeout server 300s\n  hard-stop-after 15m\n");
     out.push_str("frontend fe_443\n  bind *:443\n  tcp-request inspect-delay 5s\n  tcp-request content accept if { req_ssl_hello_type 1 }\n");
     // LAN source ACL (derived per generation from site interfaces).
     if lan_nets.is_empty() {
@@ -272,15 +375,44 @@ pub fn render_haproxy_cfg(routes: &[SniRoute], lan_nets: &[String]) -> Result<St
         out.push_str(&format!("  acl from_lan src {}\n", lan_nets.join(" ")));
     }
     for (i, r) in routes.iter().enumerate() {
-        let acl = format!("sni_{i}");
-        // One ACL per route matching any of its hostnames (SNI compare
-        // is case-insensitive; `-i` keeps `Example.COM` routable).
-        let names: Vec<String> = r.hostnames.iter().map(|h| format!("-i {h}")).collect();
-        out.push_str(&format!("  acl {acl} req_ssl_sni {}\n", names.join(" ")));
-        if r.scope == "lan" {
-            out.push_str(&format!("  use_backend be_{} if {acl} from_lan\n", r.app));
-        } else {
-            out.push_str(&format!("  use_backend be_{} if {acl}\n", r.app));
+        // Exact names match literally (case-insensitive); wildcard
+        // entries match as suffixes so `bucket.s3.x` routes while the
+        // bare `s3.x` only matches its exact ACL.
+        let mut exact: Vec<String> = Vec::new();
+        let mut suffix: Vec<String> = Vec::new();
+        for h in &r.hostnames {
+            if let Some(s) = h.strip_prefix('*') {
+                suffix.push(format!("-i {s}"));
+            } else {
+                exact.push(format!("-i {h}"));
+            }
+        }
+        // One `use_backend` per ACL (first match wins): compound
+        // `or`+`and` conditions would read ambiguously, so exact and
+        // suffix ACLs route on their own lines.
+        let mut acls: Vec<String> = Vec::new();
+        if !exact.is_empty() {
+            let acl = format!("sni_{i}");
+            out.push_str(&format!(
+                "  acl {acl} req_ssl_sni -m str {}\n",
+                exact.join(" ")
+            ));
+            acls.push(acl);
+        }
+        if !suffix.is_empty() {
+            let acl = format!("sni_{i}_wild");
+            out.push_str(&format!(
+                "  acl {acl} req_ssl_sni -m end {}\n",
+                suffix.join(" ")
+            ));
+            acls.push(acl);
+        }
+        for acl in acls {
+            if r.scope == "lan" {
+                out.push_str(&format!("  use_backend be_{} if {acl} from_lan\n", r.app));
+            } else {
+                out.push_str(&format!("  use_backend be_{} if {acl}\n", r.app));
+            }
         }
     }
     // Default deny: unknown SNI, missing SNI and WAN->lan-only (which
@@ -291,18 +423,21 @@ pub fn render_haproxy_cfg(routes: &[SniRoute], lan_nets: &[String]) -> Result<St
             "backend be_{}\n  mode tcp\n  option tcp-check\n  tcp-check connect\n",
             r.app
         ));
-        let proxy_suffix = if r.client_ip == SNI_CLIENT_PROXY {
-            " send-proxy-v2"
+        let mode_suffix = if r.client_ip == SNI_CLIENT_PROXY {
+            " send-proxy-v2".to_string()
         } else {
-            ""
+            // Transparent: the backend sees the real client IP; health
+            // checks originate at the proxy IP so check traffic never
+            // spoofs.
+            format!(" source 0.0.0.0 usesrc clientip check-source {proxy_ip}")
         };
         out.push_str(&format!(
             "  server {} {}:{} check inter 5s fall 2 rise 2{}\n",
-            r.app, r.container_ip, r.port, proxy_suffix
+            r.app, r.container_ip, r.port, mode_suffix
         ));
     }
     // Stats listener is local-only (no loopback bypass for traffic: the
-    // stats socket serves drain checks, never client connections).
+    // socket serves drain checks, never client connections).
     out.push_str(
         "listen stats\n  bind 127.0.0.1:8404\n  mode http\n  stats enable\n  stats uri /stats\n",
     );
@@ -310,25 +445,39 @@ pub fn render_haproxy_cfg(routes: &[SniRoute], lan_nets: &[String]) -> Result<St
 }
 
 /// Render host-side nft rules for the proxy: ingress DNAT (LAN + WAN),
-/// transparent mark/divert rules and the internal VIP claim.
+/// the transparent mark divert and the internal VIP claim.
 ///
 /// `lan_ips` are the host LAN addresses (one DNAT per address);
 /// WAN ingress matches any non-bridge input to 443 (the WAN address is
 /// dynamic, so no fixed IP is rendered). `proxy_ip` is the generation's
-/// proxy address used as the DNAT target note (slot IPs stay dynamic:
-/// the caller passes the generation's allocated address through).
+/// proxy address (slot IPs stay dynamic: the caller passes the
+/// generation's allocated address through).
+///
+/// Transparent return path: the proxy reaches transparent backends with
+/// the client source (`usesrc`), so backend replies carry a foreign
+/// source and must return through the proxy — never be forwarded out
+/// with a spoofed source. Both directions of transparent backend
+/// traffic carry fwmark 0x1 in prerouting; the sidecar's `ip rule`
+/// sends marked packets to the local table where the proxy's socket
+/// claims them. The sidecar reads back exactly these rules.
 pub fn render_sni_nft(
     routes: &[SniRoute],
     lan_ips: &[String],
     bridge_ifname: &str,
-    proxy_ip_note: &str,
+    proxy_ip: &str,
 ) -> Result<String, String> {
     if routes.is_empty() {
         return Err(
             "sni proxy enabled with zero SNI targets (refusing an empty 443 table)".to_string(),
         );
     }
-    let has_transparent = routes.iter().any(|r| r.client_ip == SNI_CLIENT_TRANSPARENT);
+    let mut transparent_ips: BTreeSet<&str> = BTreeSet::new();
+    for r in routes
+        .iter()
+        .filter(|r| r.client_ip == SNI_CLIENT_TRANSPARENT)
+    {
+        transparent_ips.insert(r.container_ip.as_str());
+    }
     let mut out = String::new();
     out.push_str("# Generated by site-converge (NAS-62 SNI proxy nft)\n");
     out.push_str(
@@ -339,52 +488,71 @@ pub fn render_sni_nft(
     );
     for ip in lan_ips {
         out.push_str(&format!(
-            "    ip daddr {ip} tcp dport 443 dnat to {proxy_ip_note}:443\n"
+            "    ip daddr {ip} tcp dport 443 dnat to {proxy_ip}:443\n"
         ));
     }
     // WAN ingress: any packet arriving off-bridge to 443 reaches the proxy.
     out.push_str(&format!(
-        "    iifname != \"{bridge_ifname}\" tcp dport 443 dnat to {proxy_ip_note}:443\n"
+        "    iifname != \"{bridge_ifname}\" tcp dport 443 dnat to {proxy_ip}:443\n"
     ));
+    // Transparent divert: mark both directions so backend replies (which
+    // carry the spoofed client source) return to the proxy socket via
+    // the sidecar's policy-routing table instead of being forwarded.
+    for ip in &transparent_ips {
+        out.push_str(&format!(
+            "    iifname \"{bridge_ifname}\" ip daddr {ip} tcp dport 443 mark set {SNI_MARK}\n"
+        ));
+        out.push_str(&format!(
+            "    iifname \"{bridge_ifname}\" ip saddr {ip} tcp sport 443 mark set {SNI_MARK}\n"
+        ));
+    }
     out.push_str("  }\n  chain output {\n    type nat hook output priority -100; policy accept;\n");
     for ip in lan_ips {
         out.push_str(&format!(
-            "    ip daddr {ip} tcp dport 443 dnat to {proxy_ip_note}:443\n"
+            "    ip daddr {ip} tcp dport 443 dnat to {proxy_ip}:443\n"
         ));
     }
     out.push_str(&format!(
-        "    ip daddr {SNI_PROXY_VIP} tcp dport 443 dnat to {proxy_ip_note}:443\n"
+        "    ip daddr {SNI_PROXY_VIP} tcp dport 443 dnat to {proxy_ip}:443\n"
     ));
     out.push_str("  }\n");
-    if has_transparent {
-        // Transparent return path: backend replies must return through the
-        // proxy so the client sees the expected source. Mark backend
-        // egress for policy routing (the sidecar installs the `ip rule`
-        // + table and validates the read-back; a mismatch fails loud
-        // with a pod restart).
-        out.push_str(
-            "  chain mangle_out {\n    type route hook output priority -150; policy accept;\n",
-        );
-        let mut ips: BTreeSet<&str> = BTreeSet::new();
-        for r in routes
-            .iter()
-            .filter(|r| r.client_ip == SNI_CLIENT_TRANSPARENT)
-        {
-            ips.insert(r.container_ip.as_str());
-        }
-        for ip in ips {
-            out.push_str(&format!("    ip saddr {ip} tcp sport 443 mark set 0x1\n"));
-        }
-        out.push_str("  }\n");
-        out.push_str(
-            "  chain divert {\n    type filter hook prerouting priority -150; policy accept;\n",
-        );
-        out.push_str("    # TPROXY divert placeholder: the sidecar owns the live socket table;\n");
-        out.push_str("    # this chain documents the mark contract the read-back asserts.\n");
-        out.push_str("    mark 0x1 accept\n");
-        out.push_str("  }\n");
+    // Forward + hairpin masquerade for the committed proxy flows (the
+    // entry table no longer carries them: SNI ports are excluded there).
+    // Matches use the post-DNAT destination, scoped to 443 only.
+    // Backend egress (established replies) is accepted here too, for
+    // every SNI backend IP: without it the runtime filter drops the
+    // replies the entry table used to accept.
+    let mut backends: BTreeSet<(&str, &str, u16)> = BTreeSet::new();
+    for r in routes {
+        backends.insert((r.container_ip.as_str(), "tcp", r.port));
     }
-    out.push_str("}\n");
+    out.push_str(
+        "  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n",
+    );
+    out.push_str(&format!(
+        "    iifname \"{bridge_ifname}\" oifname \"{bridge_ifname}\" ip daddr {proxy_ip} tcp dport 443 masquerade\n"
+    ));
+    for (ip, proto, port) in &backends {
+        out.push_str(&format!(
+            "    iifname \"{bridge_ifname}\" oifname \"{bridge_ifname}\" ip daddr {ip} {proto} dport {port} masquerade\n"
+        ));
+    }
+    out.push_str("  }\n");
+    out.push_str(
+        "  chain forward {\n    type filter hook forward priority filter - 10; policy accept;\n",
+    );
+    out.push_str(&format!(
+        "    oifname \"{bridge_ifname}\" ip daddr {proxy_ip} tcp dport 443 ct state established,related,new accept\n"
+    ));
+    out.push_str(&format!(
+        "    iifname \"{bridge_ifname}\" ip saddr {proxy_ip} tcp sport 443 ct state established,related accept\n"
+    ));
+    for (ip, proto, port) in &backends {
+        out.push_str(&format!(
+            "    iifname \"{bridge_ifname}\" ip saddr {ip} {proto} sport {port} ct state established,related accept\n"
+        ));
+    }
+    out.push_str("  }\n}\n");
     Ok(out)
 }
 
@@ -398,8 +566,44 @@ pub fn proxy_allowed_sources(proxy_ips: &[String]) -> Vec<String> {
 }
 
 /// Parse HAProxy `show stat` CSV and count live sessions for one backend
-/// (drain check). Counts data-plane sessions (`svname` FRONTEND excluded
-/// is not counted; BACKEND queue+active via `scur`).
+/// server row (drain check). Each proxy generation carries exactly its own
+/// generation's servers, so the old proxy's rows count only old-generation
+/// sessions — never mixed with the new generation's traffic.
+pub fn haproxy_backend_server_sessions(csv: &str, backend: &str, server: &str) -> usize {
+    let mut lines = csv.lines();
+    let header = match lines.next() {
+        Some(h) => h,
+        None => return 0,
+    };
+    let cols: Vec<&str> = header.split(',').collect();
+    let px = cols.iter().position(|c| c.trim() == "pxname");
+    let sv = cols.iter().position(|c| c.trim() == "svname");
+    let scur = cols.iter().position(|c| c.trim() == "scur");
+    let (Some(px), Some(sv), Some(scur)) = (px, sv, scur) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for line in lines {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.len() <= scur.max(sv).max(px) {
+            continue;
+        }
+        if fields[px].trim() != backend {
+            continue;
+        }
+        if fields[sv].trim() != server {
+            continue;
+        }
+        total += fields[scur].trim().parse::<usize>().unwrap_or(0);
+    }
+    total
+}
+
+/// Whole-backend variant (proxy-level accounting; the drain check uses
+/// the server-scoped form above so old and new generations never mix).
 pub fn haproxy_backend_sessions(csv: &str, backend: &str) -> usize {
     let mut lines = csv.lines();
     let header = match lines.next() {
@@ -546,7 +750,7 @@ mod tests {
                 port: 443,
             },
         ];
-        let cfg = render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+        let cfg = render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
         assert!(cfg.contains("inspect-delay 5s"), "needs inspect-delay");
         assert!(
             cfg.contains("tcp-request connection reject"),
@@ -566,5 +770,149 @@ mod tests {
             cfg.contains("10.89.1.42:443 check"),
             "health check hits generation IP"
         );
+        assert!(
+            cfg.contains("usesrc clientip"),
+            "transparent backend spoofs the client source"
+        );
+        assert!(
+            cfg.contains("check-source 10.89.9.43"),
+            "transparent health checks originate at the proxy IP"
+        );
+        assert!(
+            cfg.contains("/sock/admin.sock"),
+            "stats socket lives on the shared volume"
+        );
+    }
+
+    #[test]
+    fn wildcard_suffix_routes_buckets_without_falling_to_deny() {
+        let routes = vec![SniRoute {
+            app: "gateway".into(),
+            hostnames: vec!["s3.example.test".into(), "*.s3.example.test".into()],
+            scope: "wan".into(),
+            client_ip: SNI_CLIENT_TRANSPARENT.into(),
+            container_ip: "10.89.1.42".into(),
+            port: 443,
+        }];
+        let cfg = render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
+        assert!(
+            cfg.contains("req_ssl_sni -m end -i .s3.example.test"),
+            "wildcard renders as a suffix match"
+        );
+        assert!(
+            cfg.contains("req_ssl_sni -m str -i s3.example.test"),
+            "bare name keeps its exact match"
+        );
+        // The simulation mirrors the ACLs: bucket names route, hostile
+        // suffixes and the bare name (via its own ACL) behave, unknown
+        // names fall to the default deny (no route).
+        assert_eq!(
+            sni_route_for(&routes, "bucket-7.s3.example.test").map(|r| r.app.as_str()),
+            Some("gateway")
+        );
+        assert_eq!(
+            sni_route_for(&routes, "deep.bucket.s3.example.test").map(|r| r.app.as_str()),
+            Some("gateway")
+        );
+        assert_eq!(
+            sni_route_for(&routes, "s3.example.test").map(|r| r.app.as_str()),
+            Some("gateway")
+        );
+        assert_eq!(
+            sni_route_for(&routes, "S3.Example.Test").map(|r| r.app.as_str()),
+            Some("gateway")
+        );
+        assert!(sni_route_for(&routes, "s3.example.test.evil.com").is_none());
+        assert!(sni_route_for(&routes, "notexample.test").is_none());
+        assert!(sni_route_for(&routes, "").is_none());
+    }
+
+    #[test]
+    fn transparent_marks_both_directions_for_readback() {
+        let routes = vec![
+            SniRoute {
+                app: "gateway".into(),
+                hostnames: vec!["s3.example.test".into()],
+                scope: "wan".into(),
+                client_ip: SNI_CLIENT_TRANSPARENT.into(),
+                container_ip: "10.89.1.42".into(),
+                port: 443,
+            },
+            SniRoute {
+                app: "vault".into(),
+                hostnames: vec!["vault.example.test".into()],
+                scope: "lan".into(),
+                client_ip: SNI_CLIENT_PROXY.into(),
+                container_ip: "10.89.1.21".into(),
+                port: 443,
+            },
+        ];
+        let nft = render_sni_nft(
+            &routes,
+            &["172.17.16.12".into()],
+            "dxp4800br0",
+            "10.89.9.43",
+        )
+        .unwrap();
+        // Both directions of the transparent backend carry the divert
+        // mark (the sidecar reads back exactly these rules); the PROXY
+        // backend carries none (its established replies still pass via
+        // the forward accept, without any mark).
+        assert!(
+            nft.contains("ip daddr 10.89.1.42 tcp dport 443 mark set 0x1"),
+            "proxy->backend direction is marked"
+        );
+        assert!(
+            nft.contains("ip saddr 10.89.1.42 tcp sport 443 mark set 0x1"),
+            "backend->proxy reply direction is marked"
+        );
+        for line in nft.lines().filter(|l| l.contains("mark set 0x1")) {
+            assert!(
+                !line.contains("10.89.1.21"),
+                "proxy-protocol backend needs no divert mark: {line}"
+            );
+        }
+        assert!(!nft.contains("placeholder"), "no placeholder chains remain");
+        // DNAT targets the generation proxy IP everywhere.
+        assert!(nft.contains("dnat to 10.89.9.43:443"));
+    }
+
+    #[test]
+    fn proxy_identity_is_stable_per_table_and_distinct_per_change() {
+        let mk = |ip: &str| SniRoute {
+            app: "gateway".into(),
+            hostnames: vec!["s3.example.test".into()],
+            scope: "wan".into(),
+            client_ip: SNI_CLIENT_TRANSPARENT.into(),
+            container_ip: ip.into(),
+            port: 443,
+        };
+        let (inst_a, ip_a) = proxy_identity(&[mk("10.89.1.42")]);
+        let (inst_a2, ip_a2) = proxy_identity(&[mk("10.89.1.42")]);
+        assert_eq!((inst_a.clone(), ip_a.clone()), (inst_a2, ip_a2));
+        assert_eq!(inst_a.len(), 8);
+        assert!(ip_a.starts_with("10.89.") && ip_a.ends_with(".43"));
+        assert!(!ip_a.starts_with("10.89.0."), "never the VIP range");
+        let (inst_b, _) = proxy_identity(&[mk("10.89.1.43")]);
+        assert_ne!(inst_a, inst_b, "backend IP change rotates the proxy");
+    }
+
+    #[test]
+    fn drain_counts_old_server_only() {
+        let csv = "pxname,svname,scur\nbe_gateway,FRONTEND,5\nbe_gateway,gateway,3\nbe_gateway,BACKEND,0\nbe_vault,vault,9\n";
+        assert_eq!(
+            haproxy_backend_server_sessions(csv, "be_gateway", "gateway"),
+            3
+        );
+        assert_eq!(
+            haproxy_backend_server_sessions(csv, "be_gateway", "other"),
+            0
+        );
+        assert_eq!(haproxy_backend_server_sessions(csv, "be_vault", "vault"), 9);
+        assert_eq!(
+            haproxy_backend_server_sessions(csv, "be_missing", "gateway"),
+            0
+        );
+        assert_eq!(haproxy_backend_sessions(csv, "be_gateway"), 3);
     }
 }

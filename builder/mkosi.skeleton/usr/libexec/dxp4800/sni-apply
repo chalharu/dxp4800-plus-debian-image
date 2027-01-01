@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Boot-time sni nftables DNAT apply (NAS-62 SNI proxy path).
+# early-config copies the current generation's sni rules to
+# /run/dxp4800/sni.nft; this unit applies them beside the entry table
+# before generating any probe/degraded report. A failed apply is loud
+# (unit failed + console). SNI-less generations carry no file: nothing
+# to apply is a clean exit, never an error.
+set -u
+NFT_BIN="${DXP4800_NFT_BIN:-nft}"
+RULES="/run/dxp4800/sni.nft"
+log() { echo "dxp4800-sni: $*"; echo "dxp4800-sni: $*" > /dev/console 2>/dev/null || true; }
+if [[ "${DXP4800_ALLOW_ENV:-}" != "1" ]]; then
+    NFT_BIN="nft"
+fi
+if [[ ! -s "${RULES}" ]]; then
+    log "no generated sni rules (SNI-less generation); nothing to apply"
+    exit 0
+fi
+grep -q '^table inet dxp4800_sni {' "${RULES}" \
+    || { log "ERROR: ${RULES} does not carry a dxp4800_sni table; refusing blind apply"; exit 1; }
+if "${NFT_BIN}" -f "${RULES}"; then
+    log "applied generated sni rules (${RULES}) at boot"
+    exit 0
+fi
+log "ERROR: nft apply failed for ${RULES} at boot (SNI DNAT unavailable; loud)"
+exit 1

@@ -50,7 +50,7 @@ fn wan_to_lan_only_hostname_is_denied() {
         container_ip: "10.89.1.21".into(),
         port: 443,
     }];
-    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
     assert!(cfg.contains("use_backend be_vault if") && cfg.contains("from_lan"));
     assert!(cfg.contains("tcp-request connection reject"));
 }
@@ -66,7 +66,7 @@ fn unknown_and_missing_sni_default_deny() {
         container_ip: "10.89.1.42".into(),
         port: 443,
     }];
-    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
     assert!(
         !cfg.contains("default_backend"),
         "unknown SNI must not route anywhere"
@@ -135,7 +135,7 @@ fn proxy_backend_direct_connection_refused() {
             port: 443,
         },
     ];
-    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
     let gw_line = cfg
         .lines()
         .find(|l| l.contains("be_gw"))
@@ -160,7 +160,7 @@ fn transparent_backend_real_ip_readback() {
         container_ip: "10.89.7.42".into(),
         port: 443,
     }];
-    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
     assert!(
         cfg.contains("10.89.7.42:443 check"),
         "server line must carry the generation IP"
@@ -230,7 +230,7 @@ fn transparent_without_proxy_and_empty_proxy_are_loud() {
         err.contains("proxy disabled"),
         "transparent needs the proxy: {err}"
     );
-    let err = sni::render_haproxy_cfg(&[], &[]).unwrap_err();
+    let err = sni::render_haproxy_cfg(&[], &[], "10.89.9.43").unwrap_err();
     assert!(err.contains("zero"), "empty proxy table must fail: {err}");
 }
 
@@ -245,7 +245,7 @@ fn no_loopback_bypass_listener() {
         container_ip: "10.89.1.21".into(),
         port: 443,
     }];
-    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()]).unwrap();
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
     assert!(
         !cfg.contains("bind 127.0.0.1:443"),
         "no loopback 443 bypass"
@@ -300,35 +300,140 @@ fn versitygw_443_rides_sni_with_wildcard() {
     assert_eq!(hosts, vec!["*.s3.chalharu.top", "s3.chalharu.top"]);
 }
 
-// Proxy pod quadlets: pod + HAProxy always, divert sidecar only with a
-// transparent backend; slot IPs stay dynamic (no static ip= anywhere).
+// Proxy pod quadlets: per-instance pod + HAProxy always, divert sidecar
+// only with a transparent backend. The proxy IP is per-generation (slot
+// IPs stay dynamic, never the VIP); the config and stats socket mount
+// from per-instance host paths.
 #[test]
 fn proxy_pod_sidecar_is_conditional_and_dynamic() {
-    let with = dxp4800_site::generate::render_proxy_quadlets(true);
+    let with = dxp4800_site::generate::render_proxy_quadlets("abcd1234", "10.89.9.43", true);
     let names: Vec<&str> = with.iter().map(|(r, _)| r.as_str()).collect();
-    assert!(names.contains(&"quadlets/dxp4800-sni-proxy.pod"));
-    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-haproxy.container"));
-    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-divert.container"));
+    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-abcd1234.pod"));
+    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-abcd1234-haproxy.container"));
+    assert!(names.contains(&"quadlets/dxp4800-sni-proxy-abcd1234-divert.container"));
     let blob: String = with
         .iter()
         .map(|(_, b)| String::from_utf8_lossy(b))
         .collect();
     assert!(
-        !blob.contains("ip="),
-        "slot IPs stay dynamic (no static ip=)"
+        blob.contains("Network=dxp4800-net:ip=10.89.9.43"),
+        "proxy binds its generation IP"
     );
     assert!(
-        blob.contains("Pod=dxp4800-sni-proxy.pod"),
+        blob.contains("Volume=/run/dxp4800/sni-proxy/haproxy-abcd1234.cfg:"),
+        "config mounts from the per-instance host copy"
+    );
+    assert!(
+        blob.contains("Volume=/run/dxp4800/sni-proxy/sock-abcd1234:/sock"),
+        "stats socket is shared on a per-instance volume"
+    );
+    assert!(
+        blob.contains("Pod=dxp4800-sni-proxy-abcd1234.pod"),
         "members share the pod netns"
+    );
+    assert!(
+        blob.contains("User=99"),
+        "sidecar runs as the declared non-root user"
+    );
+    assert!(
+        blob.contains("AddCapability=NET_ADMIN"),
+        "transparent divert needs NET_ADMIN"
     );
     assert!(
         blob.contains("Restart=always"),
         "read-back failure restarts the pod"
     );
-    let without = dxp4800_site::generate::render_proxy_quadlets(false);
+    let without = dxp4800_site::generate::render_proxy_quadlets("abcd1234", "10.89.9.43", false);
     let names: Vec<&str> = without.iter().map(|(r, _)| r.as_str()).collect();
     assert_eq!(names.len(), 2);
-    assert!(!names.contains(&"quadlets/dxp4800-sni-proxy-divert.container"));
+    assert!(!names.iter().any(|n| n.contains("divert")));
+}
+
+// Entry DNAT no longer carries SNI 443: the proxy owns the port, and
+// the sni table DNATs to the generation proxy IP.
+#[test]
+fn entry_dnat_excludes_sni_ports_proxy_table_routes_them() {
+    use dxp4800_site::entry::sni;
+    let specs = vec![spec(
+        "gw",
+        "10.89.1.42",
+        "wan",
+        "h",
+        sni::SNI_CLIENT_TRANSPARENT,
+        true,
+    )];
+    let nft = dxp4800_site::entry::render_nft(&specs, &["172.17.16.12".into()]).unwrap();
+    assert!(
+        !nft.contains("10.89.1.42"),
+        "direct per-app 443 DNAT must be gone (proxy owns 443)"
+    );
+    let mut by_app = BTreeMap::new();
+    by_app.insert("gw".to_string(), {
+        let mut m = BTreeMap::new();
+        m.insert("h".to_string(), Value::String("s3.example.test".into()));
+        m
+    });
+    let routes = sni::collect_sni_routes(&specs, &by_app, true).unwrap();
+    let (instance, proxy_ip) = sni::proxy_identity(&routes);
+    assert!(!instance.is_empty());
+    let snft =
+        sni::render_sni_nft(&routes, &["172.17.16.12".into()], "dxp4800br0", &proxy_ip).unwrap();
+    assert!(
+        snft.contains(&format!("dnat to {proxy_ip}:443")),
+        "sni table DNATs ingress to the generation proxy IP"
+    );
+    assert!(snft.contains("mark set 0x1"), "divert mark present");
+}
+
+// End to end at generation level: site param -> wildcard expansion ->
+// aggregation -> suffix routing of a bucket hostname.
+#[test]
+fn bucket_hostname_routes_end_to_end() {
+    use dxp4800_site::entry::sni;
+    let specs = vec![spec(
+        "gw",
+        "10.89.1.42",
+        "wan",
+        "h",
+        sni::SNI_CLIENT_TRANSPARENT,
+        true,
+    )];
+    let mut by_app = BTreeMap::new();
+    by_app.insert("gw".to_string(), {
+        let mut m = BTreeMap::new();
+        m.insert("h".to_string(), Value::String("s3.example.test".into()));
+        m
+    });
+    let routes = sni::collect_sni_routes(&specs, &by_app, true).unwrap();
+    assert_eq!(
+        routes[0].hostnames,
+        vec!["*.s3.example.test", "s3.example.test"]
+    );
+    let cfg = sni::render_haproxy_cfg(&routes, &["172.17.16.0/24".into()], "10.89.9.43").unwrap();
+    assert!(cfg.contains("req_ssl_sni -m end -i .s3.example.test"));
+    // The simulator mirrors the rendered ACLs: bucket hostnames route,
+    // hostile lookalikes and unknown names hit the default deny.
+    for good in [
+        "uploads.s3.example.test",
+        "a.b.s3.example.test",
+        "s3.example.test",
+    ] {
+        assert!(
+            sni::sni_route_for(&routes, good).is_some(),
+            "{good} must route, not default-deny"
+        );
+    }
+    for bad in [
+        "s3.example.test.evil.com",
+        "s3example.test",
+        "other.test",
+        "",
+    ] {
+        assert!(
+            sni::sni_route_for(&routes, bad).is_none(),
+            "{bad:?} must hit the default deny"
+        );
+    }
 }
 
 // 443 coexistence table is explicit and WAN reach is notified.

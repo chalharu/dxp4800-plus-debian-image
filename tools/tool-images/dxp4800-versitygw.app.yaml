@@ -174,10 +174,11 @@ entry:
     overrun_allowed: [abort]
     detect: haproxy-stats
   ports:
-    # NAS-62 SNI passthrough: 443 is proxy-routed (WAN+LAN) once the
-    # proxy activates; serving still rides the direct DNAT until then.
-    # Hostnames resolve from the site `s3_fqdn` param (bare + wildcard);
-    # client_ip is contract self-declaration (transparent, TPROXY-style).
+    # NAS-62 SNI passthrough: 443 rides the proxy (WAN+LAN). Hostnames
+    # resolve from the site `s3_fqdn` param (bare + wildcard); client_ip
+    # is contract self-declaration (transparent, TPROXY-style). The proxy
+    # ensure runs before the DNAT commit, so a failed proxy rolls the
+    # switch back with serving intact.
     - proto: tcp
       port: 443
       scope: wan

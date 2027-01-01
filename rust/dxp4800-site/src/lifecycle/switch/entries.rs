@@ -357,6 +357,9 @@ pub(crate) fn close_generation_entries(
         // would resurrect blocked entries on the next boot replay.
         remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"))?;
         remove_entry_file(&gdir.join("entry/plan.json"))?;
+        // NAS-62: the sni view closes with the same set (removes the sni
+        // file when no routes survive).
+        close_sni_view(gdir, &closed.iter().cloned().collect::<Vec<_>>(), data)?;
         return Ok(true);
     }
     let lan = crate::entry::lan_ips(data);
@@ -400,6 +403,8 @@ pub(crate) fn close_generation_entries(
         return Err(e);
     }
     replace_entry_file(&gdir.join("entry/plan.json"), plan.as_bytes(), "plan")?;
+    // NAS-62: the sni view closes with the same set.
+    close_sni_view(gdir, &closed.iter().cloned().collect::<Vec<_>>(), data)?;
     Ok(true)
 }
 
@@ -421,6 +426,11 @@ pub(crate) fn verify_close_set_absent_from_files(
     };
     let nft_text =
         std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap_or_default();
+    // NAS-62: the sni table must not route closed backends either
+    // (their container IPs appear in its divert mark rules and DNAT
+    // targets only the proxy, so any survivor IP here is a leak).
+    let sni_text =
+        std::fs::read_to_string(gdir.join("nftables/dxp4800-sni.nft")).unwrap_or_default();
     for app in closed {
         let Some(spec) = old_specs.get(app) else {
             continue;
@@ -431,14 +441,118 @@ pub(crate) fn verify_close_set_absent_from_files(
                 spec.container_ip
             ));
         }
+        if !spec.container_ip.is_empty() && sni_text.contains(spec.container_ip.as_str()) {
+            return Err(format!(
+                "close-set readback failed: app {app} IP {} still present in the old generation sni nft file after close (boot replay would resurrect it via the proxy)",
+                spec.container_ip
+            ));
+        }
     }
     Ok(())
+}
+
+/// NAS-62: close the sni view for closed apps. Rebuilds the old sni nft
+/// from the old sni-443 table minus closed apps (removes the file when no
+/// routes survive). Returns true when an sni table was present. The
+/// sni-443 table already carries resolved hostnames, so no param
+/// resolution is needed here.
+pub(crate) fn close_sni_view(
+    old_gen: &Path,
+    closed: &[String],
+    data: &Value,
+) -> Result<bool, String> {
+    let doc_path = old_gen.join("entry/sni-443.json");
+    let doc_text = match std::fs::read_to_string(&doc_path) {
+        Ok(t) => t,
+        Err(_) => return Ok(false),
+    };
+    let doc: Value = serde_json::from_str(&doc_text).map_err(|e| {
+        format!(
+            "closed sni table parse failed for {}: {e}",
+            doc_path.display()
+        )
+    })?;
+    let table = doc
+        .get("table")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let proxy_ip = doc
+        .get("proxy_ip")
+        .and_then(Value::as_str)
+        .unwrap_or("0.0.0.0");
+    // Mirror the entry close: disabled apps close too, even when the
+    // close set does not name them.
+    let enabled = enabled_apps(data);
+    let mut routes: Vec<crate::entry::sni::SniRoute> = Vec::new();
+    for row in &table {
+        let app = row.get("app").and_then(Value::as_str).unwrap_or("");
+        if app.is_empty() || closed.iter().any(|c| c == app) || !enabled.contains(app) {
+            continue;
+        }
+        let hostnames = row
+            .get("hostnames")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        routes.push(crate::entry::sni::SniRoute {
+            app: app.to_string(),
+            hostnames,
+            scope: row
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("lan")
+                .to_string(),
+            client_ip: row
+                .get("client_ip")
+                .and_then(Value::as_str)
+                .unwrap_or("proxy")
+                .to_string(),
+            container_ip: row
+                .get("container_ip")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            port: row.get("port").and_then(Value::as_u64).unwrap_or(443) as u16,
+        });
+    }
+    let sni_path = old_gen.join("nftables/dxp4800-sni.nft");
+    if routes.is_empty() {
+        if sni_path.is_file() {
+            std::fs::remove_file(&sni_path).map_err(|e| {
+                format!(
+                    "closed sni nft remove failed for {}: {e}",
+                    sni_path.display()
+                )
+            })?;
+        }
+        return Ok(true);
+    }
+    let lan = crate::entry::lan_ipv4_ips(data);
+    let nft = crate::entry::sni::render_sni_nft(
+        &routes,
+        &lan,
+        crate::entry::BRIDGE_INTERFACE_NAME,
+        proxy_ip,
+    )
+    .map_err(|e| format!("closed sni nft rebuild failed: {e}"))?;
+    std::fs::write(&sni_path, nft).map_err(|e| {
+        format!(
+            "closed sni nft write failed for {}: {e}",
+            sni_path.display()
+        )
+    })?;
+    Ok(true)
 }
 
 /// Whether live nft actions run in this environment: production always,
 /// fixtures only with an explicit nft hook so hermetic tests never touch
 /// the host table.
-fn live_nft_enabled() -> bool {
+pub(crate) fn live_nft_enabled() -> bool {
     !allow_env()
         || std::env::var("DXP4800_NFT_BIN")
             .ok()
@@ -481,10 +595,66 @@ fn apply_closed_view_live(old_gen: Option<&Path>) -> Result<(), String> {
         // generation's DNAT cannot linger; a successful delete IS the
         // readback (the table must be absent afterwards).
         crate::entry::clear_nft_table().map_err(|e| format!("closed-entry live clear failed ({e}); the file pair is gone but live still carries the pre-close view with blocked entries open (LIVE MISMATCH); next converge must re-close before serving"))?;
+        // NAS-62: the sni view closes with the files (same safe
+        // direction: absent reads as closed at replay) — only when the
+        // old generation carried an sni view (zero sni nft calls
+        // otherwise).
+        if let Some(gdir) = old_gen
+            && (gdir.join("nftables/dxp4800-sni.nft").is_file()
+                || gdir.join("entry/sni-443.json").is_file())
+        {
+            super::sni_proxy::clear_sni_nft_table().map_err(|e| format!("closed-sni live clear failed ({e}); the sni pair is gone but live still carries the pre-close sni view (LIVE MISMATCH); next converge must re-close before serving"))?;
+        }
         return Ok(());
     }
     verify_nft_table_present()
         .map_err(|e| format!("{e}; live table could not be read back after close"))?;
+    // NAS-62: the sni view follows the same file/live agreement (apply
+    // the rebuilt sni file, or clear when no routes survived).
+    apply_closed_sni_view_live(old_gen)?;
+    Ok(())
+}
+
+/// NAS-62 mirror of the entry close for the sni table: apply the rebuilt
+/// sni file live, or clear the live sni table when no file remains. Same
+/// fallback discipline (clear live loudly on re-apply failure).
+fn apply_closed_sni_view_live(old_gen: Option<&Path>) -> Result<(), String> {
+    if !live_nft_enabled() {
+        return Ok(());
+    }
+    let Some(gdir) = old_gen else {
+        return Ok(());
+    };
+    // NAS-62: SNI-less old generations make zero sni nft calls (no view
+    // to apply or clear). Only a generation that carried an sni table
+    // (nft file or its sni-443 source) touches the live sni table.
+    if !gdir.join("nftables/dxp4800-sni.nft").is_file()
+        && !gdir.join("entry/sni-443.json").is_file()
+    {
+        return Ok(());
+    }
+    let sni_path = gdir.join("nftables/dxp4800-sni.nft");
+    if sni_path.is_file() {
+        if let Err(e) = crate::entry::apply_nft_file(&sni_path) {
+            match super::sni_proxy::clear_sni_nft_table() {
+                Ok(()) => {
+                    return Err(format!(
+                        "closed-sni live re-apply failed ({e}); live sni table cleared as fallback so blocked backends stay closed live; next converge rewrites the full consistent pair"
+                    ));
+                }
+                Err(le) => {
+                    return Err(format!(
+                        "closed-sni live re-apply failed ({e}); LIVE MISMATCH: live sni clear also failed ({le}) so the live table still carries the pre-close sni view with blocked backends open; next converge must re-close before serving"
+                    ));
+                }
+            }
+        }
+    } else {
+        super::sni_proxy::clear_sni_nft_table().map_err(|e| format!("closed-sni live clear failed ({e}); the sni pair is gone but live still carries the pre-close sni view with blocked backends open (LIVE MISMATCH); next converge must re-close before serving"))?;
+        return Ok(());
+    }
+    super::sni_proxy::verify_sni_nft_present()
+        .map_err(|e| format!("{e}; live sni table could not be read back after close"))?;
     Ok(())
 }
 
@@ -512,15 +682,33 @@ pub(crate) fn close_and_apply_old_entries(
                 "{e}; live table untouched (no nft hook in this environment)"
             ));
         }
+        // NAS-62: the sni files may already be closed above while live
+        // still carries the pre-close sni view, so clear both tables —
+        // but only when the old generation carried an sni view (SNI-less
+        // generations make zero sni nft calls). A failed sni clear is
+        // loud alongside the entry outcome.
+        let sni_cleared = match old_gen {
+            Some(gdir)
+                if gdir.join("nftables/dxp4800-sni.nft").is_file()
+                    || gdir.join("entry/sni-443.json").is_file() =>
+            {
+                super::sni_proxy::clear_sni_nft_table()
+            }
+            _ => Ok(()),
+        };
+        let sni_note = match &sni_cleared {
+            Ok(()) => "live sni table cleared as fallback too".to_string(),
+            Err(se) => format!("LIVE MISMATCH: live sni clear also failed ({se})"),
+        };
         match crate::entry::clear_nft_table() {
             Ok(()) => {
                 return Err(format!(
-                    "{e}; live entry table cleared as fallback so blocked entries stay closed live; next converge rewrites the full consistent pair"
+                    "{e}; live entry table cleared as fallback so blocked entries stay closed live ({sni_note}); next converge rewrites the full consistent pair"
                 ));
             }
             Err(le) => {
                 return Err(format!(
-                    "{e}; LIVE MISMATCH: live clear also failed ({le}) so the live table still carries the pre-close view with blocked entries open; next converge must re-close before serving"
+                    "{e}; LIVE MISMATCH: live clear also failed ({le}) so the live table still carries the pre-close view with blocked entries open ({sni_note}); next converge must re-close before serving"
                 ));
             }
         }
@@ -918,20 +1106,30 @@ mod tests {
         // NAS-49: the fake nft binary goes through the shared dispatcher
         // (see crate::test_stub) so no test ever execs a freshly-written
         // file. The body stays byte-identical; only the delivery changes.
+        // NAS-62: the fake is table-aware (entry vs sni state files) so
+        // sni-table operations in shared close/rollback paths never clobber
+        // the entry state the older assertions read back.
+        let sni_state = root.join("applied-sni.nft");
         let body = format!(
             r#"#!/bin/sh
 STATE="{state}"
+SNISTATE="{sni_state}"
 if [ "$1" = "-f" ]; then
   if [ "{fail_apply}" = "true" ]; then echo "fake nft: apply failed" >&2; exit 1; fi
-  cp "$2" "$STATE"
+  if grep -q "table inet dxp4800_sni" "$2" 2>/dev/null; then cp "$2" "$SNISTATE"; else cp "$2" "$STATE"; fi
   exit 0
 fi
 if [ "$1" = "delete" ]; then
   if [ "{fail_delete}" = "true" ]; then echo "fake nft: delete failed" >&2; exit 1; fi
-  rm -f "$STATE"
+  if [ "$4" = "dxp4800_sni" ]; then rm -f "$SNISTATE"; else rm -f "$STATE"; fi
   exit 0
 fi
 if [ "$1" = "list" ]; then
+  if [ "$4" = "dxp4800_sni" ]; then
+    if [ -f "$SNISTATE" ]; then cat "$SNISTATE"; exit 0; fi
+    echo "table inet dxp4800_sni not found" >&2
+    exit 1
+  fi
   if [ -f "$STATE" ]; then cat "$STATE"; exit 0; fi
   echo "table inet dxp4800_entry not found" >&2
   exit 1
@@ -940,6 +1138,7 @@ echo "fake nft: unsupported $*" >&2
 exit 1
 "#,
             state = state.display(),
+            sni_state = sni_state.display(),
             fail_apply = fail_apply,
             fail_delete = fail_delete,
         );

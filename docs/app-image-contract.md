@@ -318,17 +318,23 @@ site params (`hostnames_param` names a declared string or string-list
 param; `wildcard: true` also serves `*.<fqdn>`); `client_ip`
 (`transparent|proxy`) is contract self-declaration and the site cannot
 override it (`client_ip`/`sni_client_ip` params are refused). Convergence
-aggregates effective apps into `haproxy/haproxy.cfg` (inspect-delay,
-SNI×source ACLs, per-generation-IP backends, `send-proxy-v2` only for
-`proxy` backends, default deny for unknown/missing SNI and WAN->lan-only),
-host mark rules + ingress DNAT (`nftables/dxp4800-sni.nft`), the proxy VIP
-(`10.89.0.43`) and the 443 coexistence table (`entry/sni-443.json`, notified
-on change; `wan` reach is an explicit notice). Duplicates, transparent
-without proxy, empty proxy tables and range exhaustion fail loud. The proxy
-is a pod (HAProxy official image + netns-shared divert sidecar from
-`containers`; sidecar only with a transparent backend) with dynamic slot
-IPs; drain counts via HAProxy stats (`drain.detect: haproxy-stats`); no
-loopback 443 bypass exists. Staging is inert until the activation
-follow-up (apply of the sni table + pod start once images are published):
-serving still rides the direct entry DNAT, so existing 443 reachability
-never depends on an unpublished image.
+aggregates effective apps into per-instance `haproxy/haproxy-<inst>.cfg`
+(inspect-delay, exact `-m str` plus wildcard `-m end` SNI ACLs OR'd per
+route with a `from_lan` conjunction for `lan` routes, per-generation-IP
+backends, `send-proxy-v2` only for `proxy` backends, `usesrc clientip`
+plus `check-source` for `transparent` backends, default deny for
+unknown/missing SNI and WAN->lan-only), host mark rules + ingress DNAT
+(`nftables/dxp4800-sni.nft`), the proxy VIP (`10.89.0.43`) and the 443
+coexistence table (`entry/sni-443.json` with `proxy_instance`/`proxy_ip`,
+notified on change; `wan` reach is an explicit notice). Duplicates,
+transparent without proxy, empty proxy tables and range exhaustion fail
+loud. The proxy is a blue/green pod per generation (HAProxy official
+image digest-pinned + netns-shared divert sidecar built as
+`dxp4800-sni-divert`; sidecar only with a transparent backend) with
+per-instance IPs resolved like app slots; the sni DNAT flips to the new
+proxy at commit while the old pod drains. Drain counts via the old
+proxy's host stats socket (`drain.detect: haproxy-stats`, per-server
+rows, never the backend container); no loopback 443 bypass exists. If
+the proxy cannot start (images unpublished), the switch rolls back with
+the old tables live and 443 keeps serving: proxy activation is
+fail-closed, never a dark cutover.

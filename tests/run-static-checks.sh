@@ -3946,7 +3946,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery versitygw notify-gmail notify-line sni-divert"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -4016,13 +4016,13 @@ for tool_job in ${BUILT_JOBS}; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: eleven built images, no
+# Declaration <-> Containerfile relation: twelve built images, no
 # declared-only stubs (bijection).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 11 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
-    ok "eleven Containerfiles, eleven declarations (bijection, no stubs)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 12 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 12 ]]; then
+    ok "twelve Containerfiles, twelve declarations (bijection, no stubs)"
 else
-    bad "Containerfile/declaration count broke (want 11 Containerfiles + 11 declarations)"
+    bad "Containerfile/declaration count broke (want 12 Containerfiles + 12 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE

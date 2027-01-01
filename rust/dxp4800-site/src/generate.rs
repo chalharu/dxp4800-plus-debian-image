@@ -553,9 +553,9 @@ pub fn gen_sni_with_store(
     use crate::entry::sni;
     let mut out = GenFiles::new();
     let mut errors: Vec<String> = Vec::new();
-    // Only specs carrying an SNI port participate. Direct DNAT stays
-    // intact for every port (SNI or not) until the activation follow-up;
-    // these files stage the future proxy path, they do not serve it.
+    // Only specs carrying an SNI port participate. SNI ports are excluded
+    // from the direct entry DNAT (rendered beside this file): the proxy
+    // owns 443, and the commit path applies both tables in one step.
     let sni_specs: Vec<crate::entry::EntrySpec> = specs
         .iter()
         .filter(|s| s.ports.iter().any(|p| p.sni.is_some()))
@@ -626,13 +626,12 @@ pub fn gen_sni_with_store(
         return (out, errors);
     }
     // The proxy table is atomic: render every artifact first, publish
-    // files only when all succeed (a staged half table must never imply
-    // a serving proxy; the sni nft stays unapplied until the activation
-    // follow-up wires apply + pod start, so serving still rides the
-    // direct entry DNAT meanwhile).
+    // files only when all succeed (a half table must never reach the
+    // commit path).
+    let (proxy_instance, proxy_ip) = sni::proxy_identity(&routes);
     let lan_nets = lan_cidr_nets(data);
     let lan_ips = crate::entry::lan_ipv4_ips(data);
-    let cfg = match sni::render_haproxy_cfg(&routes, &lan_nets) {
+    let cfg = match sni::render_haproxy_cfg(&routes, &lan_nets, &proxy_ip) {
         Ok(c) => c,
         Err(e) => {
             errors.push(format!("sni haproxy render failed: {e}"));
@@ -643,7 +642,7 @@ pub fn gen_sni_with_store(
         &routes,
         &lan_ips,
         crate::entry::BRIDGE_INTERFACE_NAME,
-        sni::SNI_PROXY_VIP,
+        &proxy_ip,
     ) {
         Ok(n) => n,
         Err(e) => {
@@ -651,23 +650,33 @@ pub fn gen_sni_with_store(
             return (out, errors);
         }
     };
-    out.insert("haproxy/haproxy.cfg".to_string(), (cfg.into_bytes(), 0o644));
+    // Per-instance filenames: old and new proxy generations coexist
+    // during blue/green drain, so the config file and the /run copy it
+    // is replayed to must never collide across instances.
+    out.insert(
+        format!("haproxy/haproxy-{proxy_instance}.cfg"),
+        (cfg.into_bytes(), 0o644),
+    );
     out.insert(
         "nftables/dxp4800-sni.nft".to_string(),
         (nft.into_bytes(), 0o644),
     );
-    // 443 coexistence table + reach-relaxation notices for the receipt.
+    // 443 coexistence table + proxy identity + reach-relaxation notices
+    // for the receipt. The drain path reads `proxy_instance` back from
+    // the OLD generation to find its stats socket.
     let mut notices: Vec<String> = Vec::new();
     for r in &routes {
         if r.scope == "wan" {
             notices.push(format!(
-                "sni reach: app {} serves 443 from WAN+LAN (scope wan; client cutover stays out of scope)",
+                "sni reach: app {} serves 443 via the proxy from WAN+LAN (scope wan)",
                 r.app
             ));
         }
     }
     let table = sni::coexistence_table(&routes);
     let doc = dxp4800_core::json_sorted_string(&serde_json::json!({
+        "proxy_instance": proxy_instance,
+        "proxy_ip": proxy_ip,
         "proxy_vip": sni::SNI_PROXY_VIP,
         "table": table,
         "notices": notices,
@@ -676,40 +685,49 @@ pub fn gen_sni_with_store(
     let has_transparent = routes
         .iter()
         .any(|r| r.client_ip == sni::SNI_CLIENT_TRANSPARENT);
-    for (rel, bytes) in render_proxy_quadlets(has_transparent) {
+    for (rel, bytes) in render_proxy_quadlets(&proxy_instance, &proxy_ip, has_transparent) {
         out.insert(rel, (bytes, 0o644));
     }
     (out, errors)
 }
 
 /// NAS-62 proxy pod units (pure): the pod plus the HAProxy member always,
-/// the netns-shared divert sidecar only with a transparent backend. Slot
-/// IPs stay dynamic: no static `ip=` is rendered anywhere here; the nft
-/// targets the stable proxy VIP while backend `server` lines carry the
-/// generation container IPs.
-pub fn render_proxy_quadlets(has_transparent: bool) -> Vec<(String, Vec<u8>)> {
+/// the netns-shared divert sidecar only with a transparent backend.
+/// Filenames, unit names and IPs carry the proxy instance so old and new
+/// pods coexist during drain (the IP resolves like app slots, never the
+/// VIP). The haproxy config mounts from the per-instance /run copy
+/// early-config replays out of the generation; the stats socket lives on
+/// a per-instance shared volume the host drain detector reads directly.
+pub fn render_proxy_quadlets(
+    proxy_instance: &str,
+    proxy_ip: &str,
+    has_transparent: bool,
+) -> Vec<(String, Vec<u8>)> {
     use crate::entry::sni;
+    let pod = format!("dxp4800-sni-proxy-{proxy_instance}");
+    let cfg_path = format!("{}/haproxy-{proxy_instance}.cfg", sni::SNI_RUN_DIR);
+    let sock_dir = format!("{}/sock-{proxy_instance}", sni::SNI_RUN_DIR);
     let mut out = vec![
         (
-            "quadlets/dxp4800-sni-proxy.pod".to_string(),
+            format!("quadlets/{pod}.pod"),
             "# Generated by site-converge (NAS-62 SNI proxy pod)\n[Unit]\nDescription=SNI proxy pod (HAProxy + divert sidecar)\nAfter=dxp4800-net-network.service\nRequires=dxp4800-net-network.service\n[Pod]\nNetwork=dxp4800-net.network\n"
                 .as_bytes()
                 .to_vec(),
         ),
         (
-            "quadlets/dxp4800-sni-proxy-haproxy.container".to_string(),
+            format!("quadlets/{pod}-haproxy.container"),
             format!(
-                "# Generated by site-converge (NAS-62 SNI proxy)\n[Unit]\nDescription=SNI L4 proxy (HAProxy official image)\nAfter=dxp4800-net-network.service\n[Container]\nImage={}\nPod=dxp4800-sni-proxy.pod\nVolume=%h/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro\nExec=haproxy -f /usr/local/etc/haproxy/haproxy.cfg -db\n[Service]\nRestart=always\n",
-                sni_proxy_haproxy_image()
+                "# Generated by site-converge (NAS-62 SNI proxy)\n[Unit]\nDescription=SNI L4 proxy (HAProxy official image)\nAfter=dxp4800-net-network.service\n[Container]\nImage={}\nPod={pod}.pod\nNetwork=dxp4800-net:ip={proxy_ip}\nAddCapability=NET_BIND_SERVICE\nAddCapability=NET_ADMIN\nVolume={cfg_path}:/usr/local/etc/haproxy/haproxy.cfg:ro\nVolume={sock_dir}:/sock\nExec=haproxy -f /usr/local/etc/haproxy/haproxy.cfg -db\n[Service]\nRestart=always\n",
+                sni_proxy_haproxy_image(),
             )
             .into_bytes(),
         ),
     ];
     if has_transparent {
         out.push((
-            "quadlets/dxp4800-sni-proxy-divert.container".to_string(),
+            format!("quadlets/{pod}-divert.container"),
             format!(
-                "# Generated by site-converge (NAS-62 divert sidecar)\n[Unit]\nDescription=SNI divert sidecar (netns-shared, mark/ARP read-back)\n[Container]\nImage={}\nPod=dxp4800-sni-proxy.pod\nExec=/usr/local/bin/dxp4800-sni-divert --proxy-vip {} --bridge {}\n[Service]\nRestart=always\n",
+                "# Generated by site-converge (NAS-62 divert sidecar)\n[Unit]\nDescription=SNI divert sidecar (netns-shared, mark/ARP read-back)\n[Container]\nImage={}\nPod={pod}.pod\nUser=99\nAddCapability=NET_ADMIN\nAddCapability=NET_RAW\nExec=/usr/local/bin/dxp4800-sni-divert --proxy-vip {} --bridge {}\n[Service]\nRestart=always\n",
                 sni_proxy_sidecar_image(),
                 sni::SNI_PROXY_VIP,
                 crate::entry::BRIDGE_INTERFACE_NAME
@@ -720,17 +738,16 @@ pub fn render_proxy_quadlets(has_transparent: bool) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// HAProxy official image pin (unconfirmed: exact registry/tag/digest to
-/// be locked after GHCR/network review; see PR body).
+/// HAProxy official image, digest-pinned (mirrored in the sni-divert
+/// declaration `containers`).
 pub fn sni_proxy_haproxy_image() -> &'static str {
-    "quay.io/haproxy/haproxy:3.2"
+    crate::entry::sni::SNI_PROXY_IMAGE
 }
 
-/// Divert sidecar image pin (unconfirmed: shares the proxy pod netns to
-/// install/hold the mark divert, send gratuitous ARP and read back rules;
-/// any mismatch fails loud and restarts the pod).
+/// Divert sidecar image (release tag; digest written back on first
+/// publish into `SNI_DIVERT_IMAGE` and the declaration `containers`).
 pub fn sni_proxy_sidecar_image() -> &'static str {
-    "ghcr.io/chalharu/dxp4800-sni-divert:3.2-p0"
+    crate::entry::sni::SNI_DIVERT_IMAGE
 }
 
 /// LAN CIDR nets for the HAProxy `from_lan` source ACL, derived per

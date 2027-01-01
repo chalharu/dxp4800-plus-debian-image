@@ -707,6 +707,13 @@ pub fn start_enabled_apps(
         .filter(|a| want_enabled.iter().any(|n| n == *a))
         .cloned()
         .collect();
+    // NAS-62: the new generation's sni file, when present, is what a
+    // rollback may need to clear live (a committed new proxy view). Absent
+    // files mean zero sni nft calls (no table to restore or clear).
+    let new_sni_nft: Option<PathBuf> = {
+        let p = new_gen.join("nftables/dxp4800-sni.nft");
+        p.is_file().then_some(p)
+    };
     let mut rollback_old_nft: Option<PathBuf> = match build_rollback_old_nft(
         old_nft_path.as_deref(),
         &old_specs,
@@ -977,6 +984,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1122,6 +1130,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1204,6 +1213,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1240,6 +1250,7 @@ pub fn start_enabled_apps(
                         production_committed,
                         entry_dirty,
                         rollback_old_nft.as_deref(),
+                        new_sni_nft.as_deref(),
                         &old_restarts,
                         &order,
                         &plans,
@@ -1288,6 +1299,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1338,6 +1350,7 @@ pub fn start_enabled_apps(
                 production_committed,
                 entry_dirty,
                 rollback_old_nft.as_deref(),
+                new_sni_nft.as_deref(),
                 &old_restarts,
                 &order,
                 &plans,
@@ -1445,6 +1458,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1528,6 +1542,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1618,6 +1633,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1686,6 +1702,7 @@ pub fn start_enabled_apps(
                         production_committed,
                         entry_dirty,
                         rollback_old_nft.as_deref(),
+                        new_sni_nft.as_deref(),
                         &old_restarts,
                         &order,
                         &plans,
@@ -1757,6 +1774,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1830,6 +1848,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1844,6 +1863,77 @@ pub fn start_enabled_apps(
                 return errors;
             }
             production_committed = true;
+        }
+    }
+
+    // NAS-62: ensure the new generation's SNI proxy pod is serving before
+    // the production commit routes 443 to it. A changed SNI table rotates
+    // the proxy instance (the new pod starts beside the old one and its
+    // units join `started` so rollback stops them); an unchanged table
+    // reuses the running pod (nothing to start, nothing to roll back).
+    // A failed ensure rolls back with the old tables still live, so 443
+    // never goes dark for an unpublished or broken proxy image.
+    let new_sni_proxy = read_sni_proxy(new_gen);
+    let sni_proxy_fresh = match (&new_sni_proxy, old_gen.and_then(read_sni_proxy)) {
+        (Some(n), Some(o)) => n.instance != o.instance,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if let Some(ref proxy_state) = new_sni_proxy
+        && sni_proxy_fresh
+    {
+        match ensure_sni_proxy(systemctl, podman, proxy_state) {
+            Ok(()) => {
+                for unit in proxy_unit_names(proxy_state) {
+                    started.push(("sni-proxy".to_string(), unit));
+                }
+                push_switch_trace(
+                    receipt,
+                    "sni-proxy",
+                    "ProxyEnsure",
+                    Some(serde_json::json!({
+                        "instance": proxy_state.instance,
+                        "ip": proxy_state.ip,
+                        "apps": proxy_state.apps,
+                    })),
+                );
+                note_receipt(
+                    receipt,
+                    &format!(
+                        "sni proxy pod serving (instance {} at {})",
+                        proxy_state.instance, proxy_state.ip
+                    ),
+                );
+            }
+            Err(e) => {
+                let msg =
+                    format!("sni proxy ensure failed: {e}; old tables kept, 443 keeps serving");
+                eprintln!("site-converge: error: {msg}");
+                errors.push(msg);
+                rollback_switch(
+                    systemctl,
+                    podman,
+                    system_persist,
+                    old_gen,
+                    old_last_good.as_deref(),
+                    &started,
+                    production_committed,
+                    entry_dirty,
+                    rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
+                    &old_restarts,
+                    &order,
+                    &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
+                    &mut errors,
+                );
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
+                return errors;
+            }
         }
     }
 
@@ -1895,6 +1985,53 @@ pub fn start_enabled_apps(
                         "entry DNAT production table committed in one transaction after direct probes (apps {apps:?}; closed {closed_apps:?})"
                     ),
                 );
+                // NAS-62: commit the sni table beside the entry table so
+                // 443 routes to the new proxy in the same step. A failed
+                // sni apply rolls back both tables; 443 never routes to a
+                // proxy whose DNAT is missing.
+                match apply_sni_nft_live(new_gen) {
+                    Ok(true) => {
+                        push_switch_trace(
+                            receipt,
+                            "sni-proxy",
+                            "CommitSniDnat",
+                            Some(serde_json::json!({
+                                "readback": "nft list table inet dxp4800_sni",
+                            })),
+                        );
+                        note_receipt(
+                            receipt,
+                            "sni DNAT production table committed beside the entry table (443 routes to the new proxy)",
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        errors.push(format!("sni DNAT commit failed: {e}"));
+                        rollback_switch(
+                            systemctl,
+                            podman,
+                            system_persist,
+                            old_gen,
+                            old_last_good.as_deref(),
+                            &started,
+                            production_committed,
+                            entry_dirty,
+                            rollback_old_nft.as_deref(),
+                            new_sni_nft.as_deref(),
+                            &old_restarts,
+                            &order,
+                            &plans,
+                            data,
+                            &old_specs,
+                            &closed_apps,
+                            &mut errors,
+                        );
+                        if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                            errors.push(e);
+                        }
+                        return errors;
+                    }
+                }
             }
             Err(e) => {
                 production_committed = true;
@@ -1909,6 +2046,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1958,6 +2096,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -1997,6 +2136,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -2047,6 +2187,7 @@ pub fn start_enabled_apps(
                 production_committed,
                 entry_dirty,
                 rollback_old_nft.as_deref(),
+                new_sni_nft.as_deref(),
                 &old_restarts,
                 &order,
                 &plans,
@@ -2131,6 +2272,7 @@ pub fn start_enabled_apps(
             production_committed,
             entry_dirty,
             rollback_old_nft.as_deref(),
+            new_sni_nft.as_deref(),
             &old_restarts,
             &order,
             &plans,
@@ -2161,32 +2303,78 @@ pub fn start_enabled_apps(
         let old_ip = old_ip.as_deref().unwrap_or("");
         let old_container = old_container.as_deref().unwrap_or("");
         let ports = drain_port_filter(plan, old_specs.get(name));
-        let drained = match drain_wait(podman, &plan.drain, old_ip, old_container, &ports) {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(format!("app {name}: {e}"));
-                rollback_switch(
-                    systemctl,
-                    podman,
-                    system_persist,
-                    old_gen,
-                    old_last_good.as_deref(),
-                    &started,
-                    production_committed,
-                    entry_dirty,
-                    rollback_old_nft.as_deref(),
-                    &old_restarts,
-                    &order,
-                    &plans,
-                    data,
-                    &old_specs,
-                    &closed_apps,
-                    &mut errors,
-                );
-                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
-                    errors.push(e);
+        // NAS-62: haproxy-stats drains count old-generation sessions on
+        // the OLD proxy's stats socket (host-side read, never the backend
+        // container which has no socket); every other detector keeps its
+        // existing path.
+        let drained = if plan.drain.detect == "haproxy-stats" {
+            match sni_drain_wait(
+                run_dir,
+                &plan.drain,
+                name,
+                old_gen,
+                new_gen,
+                old_ip,
+                &ports,
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("app {name}: {e}"));
+                    rollback_switch(
+                        systemctl,
+                        podman,
+                        system_persist,
+                        old_gen,
+                        old_last_good.as_deref(),
+                        &started,
+                        production_committed,
+                        entry_dirty,
+                        rollback_old_nft.as_deref(),
+                        new_sni_nft.as_deref(),
+                        &old_restarts,
+                        &order,
+                        &plans,
+                        data,
+                        &old_specs,
+                        &closed_apps,
+                        &mut errors,
+                    );
+                    if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                        errors.push(e);
+                    }
+                    return errors;
                 }
-                return errors;
+            }
+        } else {
+            match drain_wait(podman, &plan.drain, old_ip, old_container, &ports) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("app {name}: {e}"));
+                    rollback_switch(
+                        systemctl,
+                        podman,
+                        system_persist,
+                        old_gen,
+                        old_last_good.as_deref(),
+                        &started,
+                        production_committed,
+                        entry_dirty,
+                        rollback_old_nft.as_deref(),
+                        new_sni_nft.as_deref(),
+                        &old_restarts,
+                        &order,
+                        &plans,
+                        data,
+                        &old_specs,
+                        &closed_apps,
+                        &mut errors,
+                    );
+                    if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                        errors.push(e);
+                    }
+                    return errors;
+                }
             }
         };
         if !drained {
@@ -2203,6 +2391,7 @@ pub fn start_enabled_apps(
                         production_committed,
                         entry_dirty,
                         rollback_old_nft.as_deref(),
+                        new_sni_nft.as_deref(),
                         &old_restarts,
                         &order,
                         &plans,
@@ -2249,6 +2438,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -2281,6 +2471,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -2333,6 +2524,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -2359,6 +2551,7 @@ pub fn start_enabled_apps(
                     production_committed,
                     entry_dirty,
                     rollback_old_nft.as_deref(),
+                    new_sni_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
@@ -2494,6 +2687,36 @@ pub fn start_enabled_apps(
                     "Done",
                     Some(serde_json::json!({"last_good_flipped": errors.is_empty()})),
                 );
+            }
+        }
+    }
+    // NAS-62: stop the old proxy pod once its backends drained (or when
+    // the new generation dropped the proxy entirely). A shared instance
+    // (identical SNI table) is never stopped here: it still serves.
+    if let Some(ref old_proxy) = old_gen.and_then(read_sni_proxy) {
+        let shared = new_sni_proxy
+            .as_ref()
+            .is_some_and(|n| n.instance == old_proxy.instance);
+        if !shared {
+            match stop_sni_proxy(systemctl, old_proxy) {
+                Ok(()) => {
+                    push_switch_trace(
+                        receipt,
+                        "sni-proxy",
+                        "StopOldProxy",
+                        Some(serde_json::json!({"instance": old_proxy.instance})),
+                    );
+                    note_receipt(
+                        receipt,
+                        &format!(
+                            "old sni proxy pod stopped (instance {})",
+                            old_proxy.instance
+                        ),
+                    );
+                }
+                Err(e) => {
+                    errors.push(format!("old sni proxy stop failed: {e}"));
+                }
             }
         }
     }

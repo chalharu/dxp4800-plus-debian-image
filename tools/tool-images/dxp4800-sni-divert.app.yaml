@@ -1,0 +1,49 @@
+contract_schema: 1
+app: sni-divert
+version: 1.0.0-p0
+image: ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0
+containerfile: dxp4800-sni-divert.Containerfile
+base_pin: base.pin
+# NAS-62 divert sidecar: shares the SNI proxy pod netns (Pod=) and owns
+# the mark divert, the proxy-VIP gratuitous ARP and the live rule
+# read-back. It is infrastructure, not a site app (enableable: false):
+# convergence starts it as a proxy pod member whenever a transparent
+# backend exists. The tag is immutable per release; the first publish
+# writes the digest back into the proxy render pins (generate.rs
+# SNI_DIVERT_IMAGE + containers below), same write-back discipline as
+# site app images.
+enableable: false
+model: service
+# Non-root with the measured minimal set: NET_ADMIN for the mark divert
+# plus ip rule/route management, NET_RAW for the gratuitous ARP send.
+# No client port is ever bound, no host filesystem is written.
+user: 99
+capabilities_max: [NET_ADMIN, NET_RAW]
+network:
+  allow: [bridge]
+  default: bridge
+devices:
+  patterns: []
+volumes: []
+ports: []
+params: []
+exec: /usr/local/bin/dxp4800-sni-divert
+smoke:
+  run: --self-test
+  expect: "SMOKE-OK sni-divert"
+# No in-container liveness probe: every observable is a host-netns rule
+# read-back the loop itself asserts, and a hold failure exits loud.
+# Liveness is the pod unit (Restart=always).
+healthcheck: none
+privileges:
+  - grant: capability NET_ADMIN for the divert sidecar only
+    reason: mark divert install + rule read-back + ip rule/route management in the pod netns
+  - grant: capability NET_RAW for the divert sidecar only
+    reason: gratuitous ARP for the proxy VIP (best-effort; failures only warn)
+scan_waivers: []
+# Proxy pod member pins (source of truth for convergence): the official
+# HAProxy image is digest-pinned; the sidecar tag below becomes a digest
+# pin on first publish (see header note).
+containers:
+  - {name: haproxy, image: 'docker.io/library/haproxy:3.2@sha256:8c2b495613c8d6181021046ed1d4601f1b0639706d83fbe3d90d77cac09ddd6a'}
+  - {name: divert, image: 'ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0'}

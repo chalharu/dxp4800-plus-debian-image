@@ -167,7 +167,7 @@ jobs:
       || needs.detect.result != 'success')
       && needs.validate-dispatch.result == 'success'
     runs-on: ubuntu-24.04
-    # Fifteenth-review item 4: this job covers the nine non-samba apps
+    # Fifteenth-review item 4: this job covers the ten non-samba apps
     # only. Samba (plus its ldap/heimdal handoff copies) lives in the
     # verify-samba job below, so the samba E2E cells wait only on the leg
     # they actually need. Each leg finishes in ~1min.
@@ -181,7 +181,7 @@ jobs:
       # fail-fast only destroyed evidence.
       fail-fast: false
       matrix:
-        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line]
+        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line, sni-divert]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -388,7 +388,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line]
+        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, versitygw, notify-gmail, notify-line, sni-divert]
     steps:
       - uses: actions/checkout@v7.0.1
         with:

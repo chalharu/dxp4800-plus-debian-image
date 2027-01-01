@@ -1,0 +1,13 @@
+[Unit]
+Description=DXP4800 boot-time sni nftables apply (SNI proxy DNAT)
+Documentation=file:/etc/dxp4800/README
+After=local-fs.target persist.mount dxp4800-early-config.service dxp4800-entry.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/sni-apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
