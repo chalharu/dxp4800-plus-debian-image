@@ -26,7 +26,7 @@ if [[ "${EUID}" -ne 0 ]]; then
     echo "FAIL - sni-dataplane e2e needs root (netns/nft); rerun with sudo" >&2
     exit 1
 fi
-for tool in ip nft haproxy python3 openssl pkill ss; do
+for tool in ip nft haproxy python3 openssl pkill pgrep ss ps; do
     command -v "${tool}" >/dev/null 2>&1 || {
         echo "FAIL - missing tool: ${tool}" >&2
         exit 1
@@ -716,10 +716,22 @@ fi
 # zero is not proof (a sampling gap between close and reap also reads
 # zero once), so the drain needs TWO consecutive zeros. Kill the actual
 # python client: HOLD_PID is the `ip netns exec` wrapper, and killing
-# only the wrapper would orphan the client with the session still held.
-pkill -f "sni-dataplane-client.py.*--hold" 2>/dev/null || true
+# only the wrapper would orphan the client with the session still held,
+# so the child goes first by parent PID (no pattern risk), then the
+# wrapper, then a pattern sweep as fallback; a survivor gets SIGKILL
+# after a grace second.
+HOLD_CHILD="$(pgrep -P "${HOLD_PID}" 2>/dev/null | head -n 1 || true)"
+if [[ -n "${HOLD_CHILD}" ]]; then
+    kill "${HOLD_CHILD}" 2>/dev/null || true
+fi
 kill "${HOLD_PID}" 2>/dev/null || true
+sleep 1
+if [[ -n "${HOLD_CHILD:-}" ]] && kill -0 "${HOLD_CHILD}" 2>/dev/null; then
+    kill -9 "${HOLD_CHILD}" 2>/dev/null || true
+fi
+pkill -f "sni-dataplane-client.py.*--hold" 2>/dev/null || true
 HOLD_PID=""
+HOLD_CHILD=""
 DRAINED=0
 ZERO_STREAK=0
 for _ in $(seq 1 20); do
@@ -739,6 +751,8 @@ if [[ "${DRAINED}" == "1" ]]; then
     ok "old proxy drained to zero after session close (two consecutive reads)"
 else
     bad "old proxy did not drain (scur=${S1})"
+    echo "--- drain forensics: hold-client processes still alive ---" >&2
+    ps -ef | grep "[s]ni-dataplane-client" >&2 || echo "(none)" >&2
 fi
 # Prune the stopped generation (production: stop_sni_proxy then
 # prune_sni_return_to_current): the old pod goes down, its host
