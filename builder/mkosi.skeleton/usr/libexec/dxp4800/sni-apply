@@ -35,12 +35,16 @@ else
 fi
 # Transparent return steering (host-side duty, never the pod sidecar's):
 # marked backend egress (nft `meta mark set`) routes into the proxy pod
-# via a fwmark rule plus a default route in the SNI table. Constants
-# mirror rust SNI_MARK / SNI_MARK_TABLE; the proxy IP is parsed from the
-# generation's own DNAT lines (one generation, one proxy IP).
+# via a fwmark rule plus a default route in that generation's own table.
+# The mark rides in the rendered file (rust proxy_mark(instance)); the
+# proxy IP is parsed from the generation's own DNAT lines (one boot
+# file, one generation, one proxy IP).
 if grep -q 'meta mark set' "${RULES}"; then
-    MARK="0x1"
-    TABLE="100"
+    MARK="$(sed -n 's/.*meta mark set \(0x[0-9a-fA-F]*\).*/\1/p' "${RULES}" | head -n 1)"
+    [[ -n "${MARK}" ]] \
+        || { log "ERROR: sni rules mark transparent egress but carry no set value; refusing blind return install"; exit 1; }
+    # `ip` wants a decimal table id: 0x1abcdef -> 28036591.
+    TABLE="$(( MARK ))"
     PROXY_IP="$(sed -n 's/.*dnat to \([0-9.]*\):443.*/\1/p' "${RULES}" | head -n 1)"
     [[ -n "${PROXY_IP}" ]] \
         || { log "ERROR: sni rules mark transparent egress but carry no dnat target; refusing blind return install"; exit 1; }

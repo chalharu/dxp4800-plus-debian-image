@@ -18,8 +18,8 @@
 # the packet mark and never via TPROXY, for two measured reasons:
 # - The host marks backend egress so its own policy route steers replies
 #   here, but by the time a reply reaches this netns the mark is gone
-#   (NAS-62 data-plane e2e: host forward sees mark=1 on every reply,
-#   pod prerouting sees mark=0 on the same packets).
+#   (NAS-62 data-plane e2e: host forward sees the generation mark on
+#   every reply, pod prerouting sees mark 0 on the same packets).
 # - TPROXY diverts to a LISTENING socket (the frontend), but a backend
 #   reply belongs to the proxy's already-open backend-leg socket: local
 #   delivery hands it to that connected socket directly, while a TPROXY
@@ -40,9 +40,11 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 BACKEND_IPS=""
+TABLE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --backend-ip) BACKEND_IPS="${BACKEND_IPS} $2"; shift 2 ;;
+    --table) TABLE="$2"; shift 2 ;;
     *) echo "divert: unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -50,9 +52,15 @@ if [ -z "${BACKEND_IPS}" ]; then
   echo "divert: at least one --backend-ip is required" >&2
   exit 2
 fi
-# Routing-table id owned by this sidecar inside the pod netns
-# (pod-local: no clash with the host's table of the same number).
-TABLE="100"
+# Routing-table id owned by this sidecar inside the pod netns: the
+# generation's mark value (decimal), passed by the rendered quadlet.
+# Pod-local (no clash with the host's table of the same number), and
+# per-generation so two draining pods never share a table. Required:
+# installing into a fixed table would collide across generations.
+if ! [[ "${TABLE}" =~ ^[0-9]+$ ]] || [ "${TABLE}" -eq 0 ]; then
+  echo "divert: --table <nonzero decimal table id> is required" >&2
+  exit 2
+fi
 
 log() { echo "dxp4800-sni-divert: $*"; }
 die() { echo "dxp4800-sni-divert: FATAL: $*" >&2; exit 1; }

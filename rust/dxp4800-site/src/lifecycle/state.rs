@@ -2713,6 +2713,25 @@ pub fn start_enabled_apps(
                             old_proxy.instance
                         ),
                     );
+                    // The old pod is gone: drop its host steering and
+                    // re-apply the plain current table so the merged old
+                    // mark lines leave live with it. Loud on failure so
+                    // a stale mark can never linger silently.
+                    if old_proxy.has_transparent {
+                        match prune_sni_return_to_current(
+                            new_gen,
+                            crate::entry::sni::proxy_mark(&old_proxy.instance),
+                        ) {
+                            Ok(()) => note_receipt(
+                                receipt,
+                                &format!(
+                                    "old sni return path pruned (mark {:#x})",
+                                    crate::entry::sni::proxy_mark(&old_proxy.instance)
+                                ),
+                            ),
+                            Err(e) => errors.push(format!("old sni return prune failed: {e}")),
+                        }
+                    }
                 }
                 Err(e) => {
                     errors.push(format!("old sni proxy stop failed: {e}"));

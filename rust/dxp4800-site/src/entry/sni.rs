@@ -39,23 +39,25 @@ pub const SNI_PROXY_IMAGE: &str = "docker.io/library/haproxy:3.2@sha256:8c2b4956
 /// channel the publish flow asserts.
 pub const SNI_DIVERT_IMAGE: &str = "ghcr.io/chalharu/dxp4800-sni-divert:1.0.0-p0@sha256:f9cff8455f3af427d054d82e21ef46c50892e2732bfd5b4e611193d832040804";
 
-/// Kernel routing-table id for the transparent return path. Host-side
-/// duty (never the sidecar's): converge ensure and boot replay install
-/// `ip rule fwmark SNI_MARK lookup SNI_MARK_TABLE` plus a default route
-/// via the generation proxy IP in this table, and read both back. The
-/// nft table only marks the packets; the sidecar only claims them inside
-/// the pod.
-pub const SNI_MARK_TABLE: u32 = 100;
-
-/// nft fwmark for transparent backend traffic.
-pub const SNI_MARK: &str = "0x1";
-
 /// Host directory holding per-instance proxy configs + stats sockets
 /// (`/run` is volatile; early-config replays them from the generation).
 pub const SNI_RUN_DIR: &str = "/run/dxp4800/sni-proxy";
 
 /// nft table owned by the proxy path (applied beside `dxp4800_entry`).
 pub const SNI_TABLE: &str = "dxp4800_sni";
+
+/// Return-path mark (and host routing-table id) for one proxy
+/// generation, derived from the generation instance: distinct
+/// generations steer independently, so an old generation drains through
+/// its own pod while the new one already serves. The low 24 bits of the
+/// instance keep the value well inside the u32 mark and table-id range;
+/// the high nibble keeps it clear of the small well-known marks and
+/// tables. Deterministic per instance: re-renders and re-applies of the
+/// same generation converge on the same mark without allocation state.
+pub fn proxy_mark(instance: &str) -> u32 {
+    let low = u32::from_str_radix(&instance[..instance.len().min(8)], 16).unwrap_or(0);
+    0x1000000 | (low & 0xFFFFFF)
+}
 // NOTE: an earlier revision also owned a pod-netns nft table
 // (`dxp4800_sni_pod`) for a TPROXY divert. It is gone: TPROXY diverts
 // to a listening socket while a backend reply belongs to the already
@@ -493,15 +495,24 @@ pub fn render_haproxy_cfg(
     Ok(out)
 }
 
-/// Render host-side nft rules for the proxy: ingress DNAT (LAN + WAN)
-/// plus the transparent return divert.
+/// Render host-side nft rules for the proxy: ingress DNAT (LAN + VIP +
+/// WAN) plus the transparent return mark.
 ///
-/// `lan_ips` are the host LAN addresses (one DNAT per address);
-/// WAN ingress matches any non-bridge input to 443 (the WAN address is
-/// dynamic, so no fixed IP is rendered). `proxy_ip` is the generation's
-/// proxy address (slot IPs stay dynamic: the caller passes the
-/// generation's allocated address through). The proxy IP is assigned to
-/// the pod itself, so the DNAT target always exists.
+/// `lan_ips` are the host LAN addresses (one DNAT per address); the
+/// internal VIP gets the same prerouting DNAT so containers reach
+/// backends through it. WAN ingress matches any non-bridge input to 443
+/// (the WAN address is dynamic, so no fixed IP is rendered). `proxy_ip`
+/// is the generation's proxy address (slot IPs stay dynamic: the caller
+/// passes the generation's allocated address through). The proxy IP is
+/// assigned to the pod itself, so the DNAT target always exists. `mark`
+/// is this generation's return-path mark (see `proxy_mark`); it also
+/// names the host routing table that steers this generation's marks.
+///
+/// No output chain: host-originated 443 would spoof a host-local source
+/// whose replies the FIB `local` rule captures before any fwmark rule
+/// (see the mark section below), so host-originated flows fail fast at
+/// INPUT instead of hanging mid-handshake; containers use the
+/// prerouting rules instead.
 ///
 /// No bridge-to-bridge masquerade is rendered anywhere here: same-subnet
 /// traffic needs no source NAT, and masquerading proxy->backend packets
@@ -513,19 +524,30 @@ pub fn render_haproxy_cfg(
 /// the client source (`usesrc`), so backend replies are addressed to a
 /// foreign client and must re-enter the proxy pod — never be forwarded
 /// out with a spoofed source. The mangle rule marks transparent backend
-/// egress here (the mark survives the veth crossing); host policy routing
-/// (`fwmark -> table SNI_MARK_TABLE`, installed and read back by converge
-/// ensure and boot replay beside this table) steers marked packets to the
-/// generation proxy IP, where the sidecar's TPROXY rule claims them for
-/// HAProxy's transparent listener. An nft `fwd` statement cannot do this
-/// job: it is rejected outside the netdev family (`unsupported family`
-/// in both `inet` and `ip` on the target kernels), so delivery steering
-/// lives in the host routing table, not in this file.
+/// egress here with the generation's mark (see `proxy_mark`); host
+/// policy routing (`fwmark <mark> -> table <mark>`, installed and read
+/// back by converge ensure and boot replay beside this table) steers
+/// marked packets to the generation proxy IP, where the pod delivers
+/// them locally by source-scoped policy routing. The host mark is
+/// consumed by the host FIB before forward: it never reaches the pod
+/// (measured), so the pod keys on backend source addresses, never on
+/// the mark. An nft `fwd` statement cannot do this job: it is rejected
+/// outside the netdev family (`unsupported family` in both `inet` and
+/// `ip` on the target kernels), so delivery steering lives in host
+/// routing tables, not in this file.
+///
+/// Cross-generation drain: the mark identifies the PROXY generation
+/// (not the backend), so two generations drain side by side — the live
+/// table carries both generations' mark rules (merged at apply time)
+/// while each generation's host route steers its own marks to its own
+/// pod. The old marks vanish with the next plain apply after the old
+/// pod stops.
 pub fn render_sni_nft(
     routes: &[SniRoute],
     lan_ips: &[String],
     bridge_ifname: &str,
     proxy_ip: &str,
+    mark: u32,
 ) -> Result<String, String> {
     if routes.is_empty() {
         return Err(
@@ -554,17 +576,34 @@ pub fn render_sni_nft(
             "    ip daddr {ip} tcp dport 443 dnat to {proxy_ip}:443\n"
         ));
     }
+    // Internal VIP ingress: containers reach backends through the VIP,
+    // so the VIP needs a prerouting DNAT exactly like the LAN addresses
+    // (container ingress traverses prerouting, never the output hook).
+    // Container sources are foreign to the host FIB, so their replies
+    // steer normally.
+    out.push_str(&format!(
+        "    ip daddr {SNI_PROXY_VIP} tcp dport 443 dnat to {proxy_ip}:443\n"
+    ));
     // WAN ingress: any packet arriving off-bridge to 443 reaches the proxy.
     out.push_str(&format!(
         "    iifname != \"{bridge_ifname}\" tcp dport 443 dnat to {proxy_ip}:443\n"
     ));
     out.push_str("  }\n");
     // Transparent return mark (mangle runs before dstnat): backend
-    // egress addressed to the foreign client is marked for the host
-    // fwmark policy route (see the render doc: `fwd` cannot steer this
-    // in `ip`/`inet`, so converge installs `fwmark -> table` + a default
-    // via the proxy IP and reads both back). Without the mark the replies
-    // would route out with a spoofed source straight to the client.
+    // egress addressed to the foreign client is marked with this
+    // generation's mark for the host fwmark policy route (see the render
+    // doc: `fwd` cannot steer this in `ip`/`inet`, so converge installs
+    // `fwmark <mark> -> table <mark>` + a default via the proxy IP and
+    // reads both back). Without the mark the replies would route out
+    // with a spoofed source straight to the client.
+    //
+    // NO output chain is rendered on purpose: a host-originated flow
+    // would make the proxy spoof a host-local source, and the backend
+    // reply to a host-local address is captured by the FIB `local` rule
+    // (priority 0) before any fwmark rule can steer it — an unfixable
+    // blackhole without host FIB surgery. Host-originated 443 to LAN/VIP
+    // fails fast (refused) instead of hanging; containers reach the same
+    // targets through the prerouting rules above.
     if !transparent_ips.is_empty() {
         out.push_str(
             "  chain mangle_in {\n    type filter hook prerouting priority mangle; policy accept;\n",
@@ -576,21 +615,11 @@ pub fn render_sni_nft(
             // backend-IP + sport-443 match is the scoping (generation
             // container IPs are unique per generation).
             out.push_str(&format!(
-                "    ip saddr {ip} tcp sport 443 meta mark set {SNI_MARK}\n"
+                "    ip saddr {ip} tcp sport 443 meta mark set 0x{mark:x}\n"
             ));
         }
         out.push_str("  }\n");
     }
-    out.push_str("  chain output {\n    type nat hook output priority -100; policy accept;\n");
-    for ip in lan_ips {
-        out.push_str(&format!(
-            "    ip daddr {ip} tcp dport 443 dnat to {proxy_ip}:443\n"
-        ));
-    }
-    out.push_str(&format!(
-        "    ip daddr {SNI_PROXY_VIP} tcp dport 443 dnat to {proxy_ip}:443\n"
-    ));
-    out.push_str("  }\n");
     // Forward accepts for the committed proxy flows (the entry table no
     // longer carries them: SNI ports are excluded there). Backend egress
     // (established replies) is accepted here too, for every SNI backend
@@ -953,11 +982,13 @@ mod tests {
                 port: 443,
             },
         ];
+        let (instance, _) = proxy_identity(&routes);
         let nft = render_sni_nft(
             &routes,
             &["172.17.16.12".into()],
             "dxp4800br0",
             "10.89.9.43",
+            proxy_mark(&instance),
         )
         .unwrap();
         // The transparent backend's egress is marked and forwarded to the
@@ -981,9 +1012,12 @@ mod tests {
             nft.contains("chain mangle_in"),
             "transparent return divert lives in a mangle chain"
         );
+        let mark = proxy_mark(&instance);
         assert!(
-            nft.contains("ip saddr 10.89.1.42 tcp sport 443 meta mark set 0x1"),
-            "backend egress is marked for the host fwmark policy route"
+            nft.contains(&format!(
+                "ip saddr 10.89.1.42 tcp sport 443 meta mark set 0x{mark:x}"
+            )),
+            "backend egress carries the generation mark for the host fwmark policy route"
         );
         assert!(
             !nft.contains("fwd to"),
@@ -1001,7 +1035,7 @@ mod tests {
             !nft.contains("oifname \"dxp4800br0\""),
             "no dead positive oifname bridge match: {nft}"
         );
-        for line in nft.lines().filter(|l| l.contains("mark set 0x1")) {
+        for line in nft.lines().filter(|l| l.contains("mark set 0x")) {
             assert!(
                 !line.contains("10.89.1.21"),
                 "proxy-protocol backend needs no divert mark: {line}"
@@ -1017,6 +1051,22 @@ mod tests {
         assert!(!nft.contains("placeholder"), "no placeholder chains remain");
         // DNAT targets the generation proxy IP everywhere.
         assert!(nft.contains("dnat to 10.89.9.43:443"));
+        // Internal VIP ingress rides prerouting (containers traverse
+        // prerouting, never the output hook), so container sources stay
+        // foreign to the host FIB and steer normally.
+        assert!(
+            nft.contains(&format!(
+                "ip daddr {SNI_PROXY_VIP} tcp dport 443 dnat to 10.89.9.43:443"
+            )),
+            "VIP ingress DNATs in prerouting: {nft}"
+        );
+        // No output chain: host-originated flows would spoof a host-local
+        // source whose replies the FIB local rule captures before any
+        // fwmark rule (blackhole); they fail fast instead.
+        assert!(
+            !nft.contains("chain output"),
+            "no host-output DNAT blackhole: {nft}"
+        );
     }
 
     #[test]
@@ -1029,11 +1079,13 @@ mod tests {
             container_ip: "10.89.1.21".into(),
             port: 443,
         }];
+        let (instance, _) = proxy_identity(&routes);
         let nft = render_sni_nft(
             &routes,
             &["172.17.16.12".into()],
             "dxp4800br0",
             "10.89.9.43",
+            proxy_mark(&instance),
         )
         .unwrap();
         assert!(
@@ -1060,6 +1112,25 @@ mod tests {
         assert!(!ip_a.starts_with("10.89.0."), "never the VIP range");
         let (inst_b, _) = proxy_identity(&[mk("10.89.1.43")]);
         assert_ne!(inst_a, inst_b, "backend IP change rotates the proxy");
+    }
+
+    #[test]
+    fn proxy_mark_is_deterministic_per_instance_and_generation_sized() {
+        // Same instance: same mark, no allocation state. Distinct
+        // instances: distinct marks (up to the documented 2^-24 pair
+        // collision of the low 24 bits).
+        let m1 = proxy_mark("0f237b5b");
+        assert_eq!(m1, proxy_mark("0f237b5b"));
+        assert_ne!(m1, proxy_mark("ef2733fb"));
+        for m in [m1, proxy_mark("ef2733fb"), proxy_mark("00000000")] {
+            assert!(
+                (0x1000000..=0x1FFFFFF).contains(&m),
+                "mark stays in the generation lane: 0x{m:x}"
+            );
+        }
+        // Short/garbage instances degrade to the lane base, never panic.
+        assert_eq!(proxy_mark(""), 0x1000000);
+        assert_eq!(proxy_mark("zzzzzzzz"), 0x1000000);
     }
 
     #[test]

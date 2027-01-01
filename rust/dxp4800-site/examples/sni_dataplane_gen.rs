@@ -70,6 +70,7 @@ fn main() -> Result<(), String> {
         &[lan_ip],
         dxp4800_site::entry::BRIDGE_INTERFACE_NAME,
         &proxy_ip,
+        sni::proxy_mark(&proxy_instance),
     )?;
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     files.insert(

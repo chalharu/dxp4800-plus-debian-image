@@ -157,28 +157,26 @@ fn ensure_sni_vip_on(ip_bin: &str, bridge: &str, vip: &str) -> Result<(), String
 
 /// Ensure the host return path for transparent backends (host-side duty;
 /// the pod sidecar never touches host routing). Marked backend egress
-/// (nft `meta mark set SNI_MARK`) is steered by `ip rule fwmark <mark>
-/// lookup SNI_MARK_TABLE` plus a default route via the generation proxy
-/// IP in that table; the pod sidecar's TPROXY rule claims the packets
-/// from there. An nft `fwd` statement cannot do this job (rejected
-/// outside the netdev family on the target kernels), so delivery steering
-/// lives in host routing, installed and read back beside the nft table.
+/// (nft `meta mark set <mark>`) is steered by `ip rule fwmark <mark>
+/// lookup <mark>` plus a default route via the generation proxy IP in
+/// that table; the pod delivers the packets locally by backend source
+/// address. The mark (and table id) identify the PROXY generation (see
+/// `proxy_mark`), so an old generation drains through its own pod while
+/// the new one already serves: each generation owns its rule+route, both
+/// coexist during drain, and the old pair is pruned after the old pod
+/// stops. An nft `fwd` statement cannot do this job (rejected outside
+/// the netdev family on the target kernels), so delivery steering lives
+/// in host routing, installed and read back beside the nft table.
 /// Idempotent: a present rule+route is left alone; `replace` (never bare
-/// `add`) converges a stale generation's route to this generation's
-/// proxy IP. Loud on any mismatch (fail-closed: without the return route,
-/// transparent replies would leak out with a spoofed source). Skipped
-/// when live host mutation is disabled.
-pub fn ensure_sni_return(bridge: &str, proxy_ip: &str) -> Result<(), String> {
+/// `add`) converges a stale route for the same mark to this generation's
+/// proxy IP. Loud on any mismatch (fail-closed: without the return
+/// route, transparent replies would leak out with a spoofed source).
+/// Skipped when live host mutation is disabled.
+pub fn ensure_sni_return(bridge: &str, proxy_ip: &str, mark: u32) -> Result<(), String> {
     if !super::live_nft_enabled() {
         return Ok(());
     }
-    ensure_sni_return_on(
-        &ip_bin(),
-        bridge,
-        proxy_ip,
-        crate::entry::sni::SNI_MARK,
-        crate::entry::sni::SNI_MARK_TABLE,
-    )
+    ensure_sni_return_on(&ip_bin(), bridge, proxy_ip, mark)
 }
 
 /// Run `ip` and return stdout, loud on spawn failure or nonzero exit.
@@ -204,23 +202,26 @@ fn ensure_sni_return_on(
     ip_bin: &str,
     bridge: &str,
     proxy_ip: &str,
-    mark: &str,
-    table: u32,
+    mark: u32,
 ) -> Result<(), String> {
-    if bridge.is_empty() || proxy_ip.is_empty() {
+    // The table id is the mark: one generation, one mark, one table, no
+    // allocation state and no cross-generation drift.
+    if bridge.is_empty() || proxy_ip.is_empty() || mark == 0 {
         return Err(
-            "sni return path needs a bridge and a proxy IP; refusing a blind install".to_string(),
+            "sni return path needs a bridge, a proxy IP and a nonzero mark; refusing a blind install"
+                .to_string(),
         );
     }
-    let table_s = table.to_string();
+    let mark_s = format!("0x{mark:x}");
+    let table_s = mark.to_string();
     if !return_rule_present(
         &run_ip(ip_bin, &["rule", "show"], "rule readback")?,
         mark,
-        table,
+        mark,
     ) {
         run_ip(
             ip_bin,
-            &["rule", "add", "fwmark", mark, "table", &table_s],
+            &["rule", "add", "fwmark", &mark_s, "table", &table_s],
             "fwmark rule install",
         )?;
     }
@@ -245,10 +246,10 @@ fn ensure_sni_return_on(
     if !return_rule_present(
         &run_ip(ip_bin, &["rule", "show"], "rule re-readback")?,
         mark,
-        table,
+        mark,
     ) {
         return Err(format!(
-            "sni fwmark rule (fwmark {mark} lookup {table}) did not read back (loud: transparent replies would leak)"
+            "sni fwmark rule (fwmark {mark_s} lookup {mark}) did not read back (loud: transparent replies would leak)"
         ));
     }
     if !return_route_present(
@@ -261,7 +262,7 @@ fn ensure_sni_return_on(
         bridge,
     ) {
         return Err(format!(
-            "sni return route (default via {proxy_ip} dev {bridge} table {table}) did not read back (loud: transparent replies would leak)"
+            "sni return route (default via {proxy_ip} dev {bridge} table {mark}) did not read back (loud: transparent replies would leak)"
         ));
     }
     Ok(())
@@ -280,8 +281,9 @@ fn parse_mark(s: &str) -> Option<u32> {
 }
 
 /// True when `ip rule show` carries `fwmark <mark> ... lookup <table>`.
-fn return_rule_present(show: &str, mark: &str, table: u32) -> bool {
-    let want = parse_mark(mark);
+/// Marks compare by value (hex or decimal renderings match).
+fn return_rule_present(show: &str, mark: u32, table: u32) -> bool {
+    let want = Some(mark);
     show.lines().any(|l| {
         let t: Vec<&str> = l.split_whitespace().collect();
         let got_mark = t
@@ -309,42 +311,39 @@ fn return_route_present(show: &str, proxy_ip: &str, bridge: &str) -> bool {
     })
 }
 
-/// Clear the host return path (the fwmark rule and this table's default
-/// route only; other tables and other routes are untouched). Missing
-/// pieces are clean (already cleared / first boot); a piece that is
-/// still present after its delete is loud. Skipped when live host
-/// mutation is disabled.
-pub fn clear_sni_return() -> Result<(), String> {
+/// Clear one generation's host return path (its fwmark rule and its
+/// table's default route only; other tables and other routes are
+/// untouched). Missing pieces are clean (already cleared / first boot);
+/// a piece that is still present after its delete is loud. Skipped when
+/// live host mutation is disabled.
+pub fn clear_sni_return_for_mark(mark: u32) -> Result<(), String> {
     if !super::live_nft_enabled() {
         return Ok(());
     }
-    clear_sni_return_on(
-        &ip_bin(),
-        crate::entry::sni::SNI_MARK,
-        crate::entry::sni::SNI_MARK_TABLE,
-    )
+    clear_sni_return_on(&ip_bin(), mark)
 }
 
 /// Testable core of the return-path clear: always acts (no environment
 /// gate) so fixtures drive it with a fake `ip` script.
-fn clear_sni_return_on(ip_bin: &str, mark: &str, table: u32) -> Result<(), String> {
-    let table_s = table.to_string();
+fn clear_sni_return_on(ip_bin: &str, mark: u32) -> Result<(), String> {
+    let mark_s = format!("0x{mark:x}");
+    let table_s = mark.to_string();
     // Delete, tolerating an already-absent piece; fail only when the
     // piece is still verifiably present afterwards.
     if run_ip(
         ip_bin,
-        &["rule", "del", "fwmark", mark, "table", &table_s],
+        &["rule", "del", "fwmark", &mark_s, "table", &table_s],
         "fwmark rule delete",
     )
     .is_err()
         && return_rule_present(
             &run_ip(ip_bin, &["rule", "show"], "rule re-readback")?,
             mark,
-            table,
+            mark,
         )
     {
         return Err(format!(
-            "sni fwmark rule (fwmark {mark} lookup {table}) survived its delete (loud: stale steering would hijack marked egress)"
+            "sni fwmark rule (fwmark {mark_s} lookup {mark}) survived its delete (loud: stale steering would hijack marked egress)"
         ));
     }
     if run_ip(
@@ -362,7 +361,7 @@ fn clear_sni_return_on(ip_bin: &str, mark: &str, table: u32) -> Result<(), Strin
         .all(|l| !l.split_whitespace().any(|w| w == "default"))
     {
         return Err(format!(
-            "sni return route (table {table} default) survived its delete (loud: stale steering would hijack marked egress)"
+            "sni return route (table {mark} default) survived its delete (loud: stale steering would hijack marked egress)"
         ));
     }
     Ok(())
@@ -384,23 +383,198 @@ fn sni_proxy_ip_from_nft(text: &str) -> Option<String> {
     None
 }
 
+/// (backend IP, mark) pairs rendered in an sni nft file. One generation
+/// renders one mark across all its transparent backends; merged tables
+/// (live only, never on disk) may carry several generations' pairs.
+pub fn sni_marks_in_text(text: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if !line.contains("meta mark set") {
+            continue;
+        }
+        let t: Vec<&str> = line.split_whitespace().collect();
+        let ip = t
+            .iter()
+            .position(|w| *w == "saddr")
+            .and_then(|i| t.get(i + 1));
+        let mark = t
+            .iter()
+            .position(|w| *w == "set")
+            .and_then(|i| t.get(i + 1))
+            .and_then(|s| parse_mark(s));
+        if let (Some(ip), Some(mark)) = (ip, mark) {
+            out.push((ip.to_string(), mark));
+        }
+    }
+    out
+}
+
+/// Distinct marks in backend order (stable for deterministic deletes).
+fn distinct_marks(pairs: &[(String, u32)]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (_, m) in pairs {
+        if !out.contains(m) {
+            out.push(*m);
+        }
+    }
+    out
+}
+
+/// Merge live mark lines into a fresh render: the new file takes over
+/// DNAT while every still-live generation keeps its own mark steering,
+/// so old transparent sessions drain through the old pod instead of
+/// breaking at the flip. Lines whose backend already renders in the new
+/// file stay single-sourced (no duplicates); live-only backends ride
+/// along until the next plain apply prunes them. Pure string surgery,
+/// fully unit-tested; never touches disk.
+pub fn merge_sni_marks(new_text: &str, live_text: &str) -> String {
+    let mut new_backends = std::collections::BTreeSet::new();
+    for (ip, _) in sni_marks_in_text(new_text) {
+        new_backends.insert(ip);
+    }
+    let mut extra = Vec::new();
+    for line in live_text.lines() {
+        if !line.contains("meta mark set") {
+            continue;
+        }
+        let backend = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|w| w[0] == "saddr")
+            .map(|w| w[1].to_string());
+        if let Some(ip) = backend
+            && !new_backends.contains(&ip)
+        {
+            extra.push(line.to_string());
+        }
+    }
+    if extra.is_empty() {
+        return new_text.to_string();
+    }
+    // Splice into the new mangle chain; synthesize one when the new
+    // generation is proxy-only but an old transparent generation still
+    // drains through this table.
+    let mut lines: Vec<&str> = new_text.lines().collect();
+    if let Some(start) = lines.iter().position(|l| l.contains("chain mangle_in"))
+        && let Some(rel) = lines[start..].iter().position(|l| *l == "  }")
+    {
+        let at = start + rel;
+        let mut merged = Vec::new();
+        merged.extend_from_slice(&lines[..at]);
+        for e in &extra {
+            merged.push(e);
+        }
+        merged.extend_from_slice(&lines[at..]);
+        return merged.join("\n") + "\n";
+    }
+    let mut block = vec![
+        "  chain mangle_in {",
+        "    type filter hook prerouting priority mangle; policy accept;",
+    ];
+    for e in &extra {
+        block.push(e);
+    }
+    block.push("  }");
+    if let Some(at) = lines.iter().position(|l| l.contains("chain forward")) {
+        let mut merged = Vec::new();
+        merged.extend_from_slice(&lines[..at]);
+        merged.extend(block);
+        merged.extend_from_slice(&lines[at..]);
+        return merged.join("\n") + "\n";
+    }
+    lines.extend(block);
+    lines.join("\n") + "\n"
+}
+
+/// Live table text when an sni table is currently applied; `None` on a
+/// clean host or a readback failure (the caller decides loudness).
+fn live_sni_nft_text() -> Option<String> {
+    let out = std::process::Command::new(crate::entry::nft_bin())
+        .args([
+            "list",
+            "table",
+            crate::entry::sni::SNI_FAMILY,
+            crate::entry::sni::SNI_TABLE,
+        ])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+/// Live (backend, mark) pairs, empty when no sni table is applied.
+fn live_sni_marks() -> Vec<(String, u32)> {
+    match live_sni_nft_text() {
+        Some(text) => sni_marks_in_text(&text),
+        None => Vec::new(),
+    }
+}
+
+/// Apply nft text atomically via a temp file (removed afterwards): the
+/// merged table never touches the generation dir, so on-disk files stay
+/// the plain per-generation render while live carries the drain merge.
+fn apply_nft_text(text: &str, what: &str) -> Result<(), String> {
+    let path =
+        std::env::temp_dir().join(format!("dxp4800-sni-apply-{}.nft", std::process::id()));
+    std::fs::write(&path, text)
+        .map_err(|e| format!("sni {what}: cannot stage nft text: {e}"))?;
+    let r = crate::entry::apply_nft_file(&path);
+    let _ = std::fs::remove_file(&path);
+    r.map_err(|e| format!("sni {what} failed: {e}"))
+}
+
 /// Ensure the return path for an applied sni nft file: no-op when the
 /// file carries no mark rules (proxy-only generation needs no steering);
-/// otherwise the route points at the file's own DNAT target. Used by
-/// rollback and close re-apply, which hold the file but not the spec.
+/// otherwise one rule+route per distinct mark in the file, all pointing
+/// at the file's own DNAT target. Used by rollback and close re-apply,
+/// which hold the file but not the spec.
 pub(crate) fn ensure_sni_return_for_file(bridge: &str, path: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("sni return path: cannot read {}: {e}", path.display()))?;
-    if !text.contains("meta mark set") {
+    let marks = distinct_marks(&sni_marks_in_text(&text));
+    if marks.is_empty() {
         return Ok(());
     }
     match sni_proxy_ip_from_nft(&text) {
-        Some(ip) => ensure_sni_return(bridge, &ip),
+        Some(ip) => {
+            for mark in marks {
+                ensure_sni_return(bridge, &ip, mark)?;
+            }
+            Ok(())
+        }
         None => Err(format!(
             "sni nft {} marks transparent egress but carries no dnat target; cannot steer the return path",
             path.display()
         )),
     }
+}
+
+/// Prune a stopped generation: drop its host rule+route, then re-apply
+/// the current generation's plain file so the merged old mark lines
+/// leave the live table with the pod they steered to. Established flows
+/// keep their conntrack entries across the atomic swap, so the current
+/// generation serves uninterrupted.
+pub fn prune_sni_return_to_current(new_gen: &Path, old_mark: u32) -> Result<(), String> {
+    if !super::live_nft_enabled() {
+        return Ok(());
+    }
+    clear_sni_return_for_mark(old_mark).map_err(|e| {
+        format!("old sni return-path prune failed ({e}); stale steering lingers past the stopped pod")
+    })?;
+    let path = new_gen.join("nftables/dxp4800-sni.nft");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("sni prune re-apply: cannot read {}: {e}", path.display()))?;
+    apply_nft_text(&text, "prune re-apply")?;
+    verify_sni_nft_present()
+        .map_err(|e| format!("{e}; live sni table could not be read back after prune"))?;
+    Ok(())
 }
 
 /// Prove the DNAT target exists: TCP-connect to the generation proxy IP
@@ -489,7 +663,11 @@ pub fn ensure_sni_proxy(
     // egress must route back into this generation's pod, or replies leak
     // with a spoofed source. Proxy-only generations need no steering.
     if state.has_transparent {
-        ensure_sni_return(crate::entry::BRIDGE_INTERFACE_NAME, &state.ip)?;
+        ensure_sni_return(
+            crate::entry::BRIDGE_INTERFACE_NAME,
+            &state.ip,
+            crate::entry::sni::proxy_mark(&state.instance),
+        )?;
     }
     // Prove the DNAT target exists: the committed sni table points 443
     // at this IP, so a silent dead listener would darken 443. Loud here
@@ -515,7 +693,10 @@ pub fn stop_sni_proxy(systemctl: &str, state: &SniProxyState) -> Result<(), Stri
     Ok(())
 }
 
-/// Apply the new generation's sni table live. `Ok(false)` when the
+/// Apply the new generation's sni table live, merged with any still-live
+/// older marks: the new file takes over DNAT while an older
+/// generation's transparent backends keep their own steering until they
+/// drain (and are pruned once the old pod stops). `Ok(false)` when the
 /// generation carries no sni file (SNI-less site: nothing to apply).
 pub fn apply_sni_nft_live(new_gen: &Path) -> Result<bool, String> {
     if !super::live_nft_enabled() {
@@ -525,7 +706,13 @@ pub fn apply_sni_nft_live(new_gen: &Path) -> Result<bool, String> {
     if !path.is_file() {
         return Ok(false);
     }
-    crate::entry::apply_nft_file(&path)?;
+    let new_text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("sni nft apply: cannot read {}: {e}", path.display()))?;
+    let merged = match live_sni_nft_text() {
+        Some(live) => merge_sni_marks(&new_text, &live),
+        None => new_text,
+    };
+    apply_nft_text(&merged, "apply")?;
     verify_sni_nft_present()
         .map_err(|e| format!("{e}; live sni table could not be read back after apply"))?;
     Ok(true)
@@ -545,7 +732,16 @@ pub fn rollback_sni_nft(
     }
     match (old_sni_nft, new_sni_nft) {
         (Some(path), _) => {
-            crate::entry::apply_nft_file(path)?;
+            let old_text = std::fs::read_to_string(path).map_err(|e| {
+                format!("sni nft rollback: cannot read {}: {e}", path.display())
+            })?;
+            // Keep any newer marks already live (a new generation that
+            // briefly served keeps draining), the same merge as apply.
+            let merged = match live_sni_nft_text() {
+                Some(live) => merge_sni_marks(&old_text, &live),
+                None => old_text,
+            };
+            apply_nft_text(&merged, "rollback")?;
             verify_sni_nft_present().map_err(|e| {
                 format!("{e}; live sni table could not be read back after rollback")
             })?;
@@ -557,18 +753,26 @@ pub fn rollback_sni_nft(
         }
         // The old generation carried no sni view: clear live only when
         // the new generation committed one. Both absent: zero nft calls.
-        (None, Some(_)) => clear_sni_nft_table(),
+        (None, Some(path)) => clear_sni_nft_marks(&[path]),
         (None, None) => Ok(()),
     }
 }
 
-/// Clear the live sni view (SNI removed or full close): the nft table
-/// plus the host return-path rule/route (a stale default-via-old-proxy
-/// would hijack marked egress after the DNAT is gone). Both halves clear
-/// together so no part of one generation's steering can linger.
-pub fn clear_sni_nft_table() -> Result<(), String> {
-    if !super::live_nft_enabled() {
-        return Ok(());
+/// Clear the live sni view: delete the nft table, then drop every
+/// generation's host return-path rule+route still live (new-file marks
+/// plus any merged leftovers). Both halves clear together so no part of
+/// one generation's steering can linger. `paths` are the generation
+/// files whose marks must go; live-only leftovers ride along.
+fn clear_sni_nft_marks(paths: &[&Path]) -> Result<(), String> {
+    let mut marks = distinct_marks(&live_sni_marks());
+    for path in paths {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("sni live clear: cannot read {}: {e}", path.display()))?;
+        for mark in distinct_marks(&sni_marks_in_text(&text)) {
+            if !marks.contains(&mark) {
+                marks.push(mark);
+            }
+        }
     }
     crate::entry::delete_nft_table(
         crate::entry::sni::SNI_FAMILY,
@@ -577,9 +781,23 @@ pub fn clear_sni_nft_table() -> Result<(), String> {
     .map_err(|e| {
         format!("closed sni live clear failed ({e}); the file pair is gone but live still carries the pre-close sni view")
     })?;
-    clear_sni_return().map_err(|e| {
-        format!("closed sni return-path clear failed ({e}); the nft table is gone but marked egress still steers at a dead proxy")
-    })
+    for mark in marks {
+        clear_sni_return_for_mark(mark).map_err(|e| {
+            format!("closed sni return-path clear failed ({e}); the nft table is gone but marked egress still steers at a dead proxy")
+        })?;
+    }
+    Ok(())
+}
+
+/// Clear the live sni view (SNI removed or full close): the nft table
+/// plus every generation's host return-path rule/route (a stale
+/// default-via-old-proxy would hijack marked egress after the DNAT is
+/// gone). Live carries the mark truth, so no file is needed.
+pub fn clear_sni_nft_table() -> Result<(), String> {
+    if !super::live_nft_enabled() {
+        return Ok(());
+    }
+    clear_sni_nft_marks(&[])
 }
 
 /// Read back the live sni table (fails loud when absent).
@@ -1006,22 +1224,25 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (fake, log, rules, routes) = write_fake_ip_return(&root, "ip-ret");
         let fake = fake.to_str().unwrap();
+        // A realistic per-generation mark (table id == mark, decimal).
+        let mark = crate::entry::sni::proxy_mark("01234567");
+        assert_eq!(mark, 0x1234567);
         // Absent: both halves install.
-        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", "0x1", 100)
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", mark)
             .expect("return ensure must install");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(
-            calls.contains("rule add fwmark 0x1 table 100"),
+            calls.contains("rule add fwmark 0x1234567 table 19088743"),
             "missing fwmark rule must be installed: {calls}"
         );
         assert!(
-            calls.contains("route replace default via 10.89.9.43 dev dxp4800br0 table 100"),
+            calls.contains("route replace default via 10.89.9.43 dev dxp4800br0 table 19088743"),
             "missing return route must be installed: {calls}"
         );
         assert!(
             std::fs::read_to_string(&rules)
                 .unwrap()
-                .contains("fwmark 0x1 lookup 100"),
+                .contains("fwmark 0x1234567 lookup 19088743"),
             "rule must read back"
         );
         assert!(
@@ -1031,7 +1252,7 @@ mod tests {
             "route must read back"
         );
         // Present: idempotent, no second install.
-        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", "0x1", 100)
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", mark)
             .expect("present return path is a no-op");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
@@ -1046,7 +1267,7 @@ mod tests {
         );
         // Stale route (old generation's proxy IP) converges to this one.
         std::fs::write(&routes, "default via 10.89.9.99 dev dxp4800br0\n").unwrap();
-        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", "0x1", 100)
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", mark)
             .expect("stale route must converge");
         let routes_text = std::fs::read_to_string(&routes).unwrap();
         assert!(
@@ -1058,17 +1279,13 @@ mod tests {
             "stale proxy IP must be gone: {routes_text}"
         );
         // Blind installs and dead binaries are loud.
-        ensure_sni_return_on(fake, "", "10.89.9.43", "0x1", 100).expect_err("empty bridge is loud");
-        ensure_sni_return_on(fake, "dxp4800br0", "", "0x1", 100)
+        ensure_sni_return_on(fake, "", "10.89.9.43", mark).expect_err("empty bridge is loud");
+        ensure_sni_return_on(fake, "dxp4800br0", "", mark)
             .expect_err("empty proxy IP is loud");
-        ensure_sni_return_on(
-            "/nonexistent-ip-binary",
-            "dxp4800br0",
-            "10.89.9.43",
-            "0x1",
-            100,
-        )
-        .expect_err("spawn failure is loud");
+        ensure_sni_return_on(fake, "dxp4800br0", "10.89.9.43", 0)
+            .expect_err("zero mark is loud");
+        ensure_sni_return_on("/nonexistent-ip-binary", "dxp4800br0", "10.89.9.43", mark)
+            .expect_err("spawn failure is loud");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1079,10 +1296,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (fake, _log, rules, routes) = write_fake_ip_return(&root, "ip-retclr");
         let fake = fake.to_str().unwrap();
-        // Seed the SNI pieces plus unrelated entries sharing table 100.
+        let mark = crate::entry::sni::proxy_mark("01234567");
+        // Seed this generation's pieces plus an unrelated main entry.
         std::fs::write(
             &rules,
-            "0: from all fwmark 0x1 lookup 100\n32766: from all lookup main\n",
+            "0: from all fwmark 0x1234567 lookup 19088743\n32766: from all lookup main\n",
         )
         .unwrap();
         std::fs::write(
@@ -1090,11 +1308,11 @@ mod tests {
             "default via 10.89.9.43 dev dxp4800br0\n10.0.0.0/8 dev eth0\n",
         )
         .unwrap();
-        clear_sni_return_on(fake, "0x1", 100).expect("clear must succeed");
+        clear_sni_return_on(fake, mark).expect("clear must succeed");
         let rules_text = std::fs::read_to_string(&rules).unwrap();
         let routes_text = std::fs::read_to_string(&routes).unwrap();
         assert!(
-            !rules_text.contains("fwmark 0x1"),
+            !rules_text.contains("fwmark 0x1234567"),
             "fwmark rule must be gone: {rules_text}"
         );
         assert!(
@@ -1110,22 +1328,20 @@ mod tests {
             "unrelated routes must survive: {routes_text}"
         );
         // Already clear: clean no-op, never an error.
-        clear_sni_return_on(fake, "0x1", 100).expect("second clear is clean");
+        clear_sni_return_on(fake, mark).expect("second clear is clean");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn return_path_parsers_match_real_ip_output() {
-        // Real `ip rule show` / `ip route show table` shapes.
-        let rules = "0:\tfrom all lookup local\n32765:\tfrom all fwmark 0x1 lookup 100\n32766:\tfrom all lookup main\n";
-        assert!(return_rule_present(rules, "0x1", 100));
-        assert!(!return_rule_present(rules, "0x1", 101));
-        assert!(!return_rule_present(rules, "0x2", 100));
-        assert!(!return_rule_present(
-            "32766:\tfrom all lookup main\n",
-            "0x1",
-            100
-        ));
+        // Real `ip rule show` / `ip route show table` shapes with a
+        // per-generation mark (table id == mark, decimal in `ip` output).
+        let mark = crate::entry::sni::proxy_mark("01234567");
+        let rules = "0:\tfrom all lookup local\n32765:\tfrom all fwmark 0x1234567 lookup 19088743\n32766:\tfrom all lookup main\n";
+        assert!(return_rule_present(rules, mark, mark));
+        assert!(!return_rule_present(rules, mark, mark + 1));
+        assert!(!return_rule_present(rules, mark + 1, mark));
+        assert!(!return_rule_present("32766:\tfrom all lookup main\n", mark, mark));
         let routes = "default via 10.89.9.43 dev dxp4800br0\n";
         assert!(return_route_present(routes, "10.89.9.43", "dxp4800br0"));
         assert!(!return_route_present(routes, "10.89.9.99", "dxp4800br0"));
@@ -1133,14 +1349,100 @@ mod tests {
         assert!(!return_route_present("", "10.89.9.43", "dxp4800br0"));
         // Decimal mark forms compare by value, never by string.
         assert!(return_rule_present(
-            "0: from all fwmark 1 lookup 100\n",
-            "0x1",
-            100
+            "0: from all fwmark 19088743 lookup 19088743\n",
+            mark,
+            mark
         ));
         // DNAT target parsing takes the first generation proxy IP.
         let nft = "    ip daddr 1.2.3.4 tcp dport 443 dnat to 10.89.9.43:443\n    ip daddr 5.6.7.8 tcp dport 443 dnat to 10.89.9.43:443\n";
         assert_eq!(sni_proxy_ip_from_nft(nft).as_deref(), Some("10.89.9.43"));
         assert!(sni_proxy_ip_from_nft("table ip t { }").is_none());
+    }
+
+    #[test]
+    fn sni_marks_parse_from_rendered_and_live_text() {
+        let old_mark = crate::entry::sni::proxy_mark("aaaaaaaa");
+        let new_mark = crate::entry::sni::proxy_mark("bbbbbbbb");
+        // Two transparent backends in one rendered file, one mark each.
+        let file = format!(
+            "table ip dxp4800_sni {{\n  chain mangle_in {{\n    type filter hook prerouting priority mangle; policy accept;\n    ip saddr 10.89.0.11 tcp dport 443 meta mark set {old_mark:#x} accept\n    ip saddr 10.89.0.12 tcp dport 443 meta mark set {old_mark:#x} accept\n  }}\n}}\n"
+        );
+        let pairs = sni_marks_in_text(&file);
+        assert_eq!(
+            pairs,
+            vec![
+                ("10.89.0.11".to_string(), old_mark),
+                ("10.89.0.12".to_string(), old_mark),
+            ],
+            "every mark line parses to (backend, mark)"
+        );
+        // A proxy-only file carries no marks.
+        assert!(
+            sni_marks_in_text("table ip dxp4800_sni {\n  chain in {\n  }\n}\n").is_empty()
+        );
+        // Decimal set values (never rendered, but tolerated) parse too.
+        let live = format!(
+            "table ip dxp4800_sni {{\n    ip saddr 10.89.0.21 tcp dport 443 meta mark set {new_mark} accept\n}}\n"
+        );
+        assert_eq!(
+            sni_marks_in_text(&live),
+            vec![("10.89.0.21".to_string(), new_mark)]
+        );
+        // Non-mark lines never parse.
+        assert!(sni_marks_in_text("    ip daddr 1.2.3.4 tcp dport 443 dnat to 10.89.9.43:443\n").is_empty());
+    }
+
+    #[test]
+    fn sni_merge_keeps_old_marks_while_new_takes_over_dnat() {
+        let old_mark = crate::entry::sni::proxy_mark("aaaaaaaa");
+        let new_mark = crate::entry::sni::proxy_mark("bbbbbbbb");
+        // Old generation served 10.89.0.11; the new one serves .12.
+        let live = format!(
+            "table ip dxp4800_sni {{\n  chain mangle_in {{\n    type filter hook prerouting priority mangle; policy accept;\n    ip saddr 10.89.0.11 tcp dport 443 meta mark set {old_mark:#x} accept\n  }}\n}}\n"
+        );
+        let new = format!(
+            "table ip dxp4800_sni {{\n  chain mangle_in {{\n    type filter hook prerouting priority mangle; policy accept;\n    ip saddr 10.89.0.12 tcp dport 443 meta mark set {new_mark:#x} accept\n  }}\n}}\n"
+        );
+        let merged = merge_sni_marks(&new, &live);
+        assert!(
+            merged.contains(&format!("meta mark set {new_mark:#x}")),
+            "new steering survives: {merged}"
+        );
+        assert!(
+            merged.contains(&format!("meta mark set {old_mark:#x}")),
+            "draining old steering rides along: {merged}"
+        );
+        assert_eq!(
+            merged.matches("meta mark set").count(),
+            2,
+            "no duplicates: {merged}"
+        );
+        // Re-rendering the same backend in the new file stays
+        // single-sourced: the stale old line for it must not duplicate.
+        let live_dup = format!(
+            "table ip dxp4800_sni {{\n  chain mangle_in {{\n    type filter hook prerouting priority mangle; policy accept;\n    ip saddr 10.89.0.12 tcp dport 443 meta mark set {old_mark:#x} accept\n  }}\n}}\n"
+        );
+        let merged = merge_sni_marks(&new, &live_dup);
+        assert_eq!(
+            merged.matches("meta mark set").count(),
+            1,
+            "same-backend old line must not duplicate: {merged}"
+        );
+        assert!(
+            merged.contains(&format!("meta mark set {new_mark:#x}")),
+            "the new line wins: {merged}"
+        );
+        // Clean live (no old marks): the merge is the new text.
+        assert_eq!(merge_sni_marks(&new, "table ip dxp4800_sni {\n}\n"), new);
+        // Proxy-only new generation still drains old transparent marks:
+        // the mangle chain is synthesized around the carried lines.
+        let proxy_only = "table ip dxp4800_sni {\n  chain forward {\n  }\n}\n";
+        let merged = merge_sni_marks(proxy_only, &live);
+        assert!(
+            merged.contains("chain mangle_in")
+                && merged.contains(&format!("meta mark set {old_mark:#x}")),
+            "proxy-only new file still carries old drain marks: {merged}"
+        );
     }
 
     #[test]

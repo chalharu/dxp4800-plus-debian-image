@@ -254,11 +254,13 @@ fn no_loopback_bypass_listener() {
         cfg.contains("bind *:443 transparent"),
         "single ingress binds 443 transparent (accepts TPROXY-diverted returns)"
     );
+    let (instance, _) = sni::proxy_identity(&routes);
     let nft = sni::render_sni_nft(
         &routes,
         &["172.17.16.12".into()],
         "dxp4800br0",
         sni::SNI_PROXY_VIP,
+        sni::proxy_mark(&instance),
     )
     .unwrap();
     assert!(
@@ -360,13 +362,16 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         !blob.contains("NET_RAW"),
         "no host ARP from the pod: VIP/ARP are host-side duties"
     );
+    let table = sni::proxy_mark("abcd1234");
     assert!(
-        blob.contains("--backend-ip 10.89.1.42 --backend-ip 10.89.1.43"),
-        "sidecar only receives pod-netns install targets (backend sources, never a mark or table: the pod matches source addresses with plain routing, and marks do not survive into the pod)"
+        blob.contains(&format!(
+            "--table {table} --backend-ip 10.89.1.42 --backend-ip 10.89.1.43"
+        )),
+        "sidecar receives its pod-local table id (the mark value, decimal) plus backend sources: the pod matches source addresses with plain routing, and marks do not survive into the pod"
     );
     assert!(
-        !blob.contains("--pod-ip") && !blob.contains("--table") && !blob.contains("--mark"),
-        "no pod IP, nft table or mark reaches the sidecar"
+        !blob.contains("--pod-ip") && !blob.contains("--mark") && !blob.contains("--table 100"),
+        "no pod IP, no mark match, and no fixed table: each generation owns its table"
     );
     assert!(
         !blob.contains("--proxy-vip") && !blob.contains("--bridge"),
@@ -410,13 +415,23 @@ fn entry_dnat_excludes_sni_ports_proxy_table_routes_them() {
     let routes = sni::collect_sni_routes(&specs, &by_app, true).unwrap();
     let (instance, proxy_ip) = sni::proxy_identity(&routes);
     assert!(!instance.is_empty());
-    let snft =
-        sni::render_sni_nft(&routes, &["172.17.16.12".into()], "dxp4800br0", &proxy_ip).unwrap();
+    let mark = sni::proxy_mark(&instance);
+    let snft = sni::render_sni_nft(
+        &routes,
+        &["172.17.16.12".into()],
+        "dxp4800br0",
+        &proxy_ip,
+        mark,
+    )
+    .unwrap();
     assert!(
         snft.contains(&format!("dnat to {proxy_ip}:443")),
         "sni table DNATs ingress to the generation proxy IP"
     );
-    assert!(snft.contains("mark set 0x1"), "divert mark present");
+    assert!(
+        snft.contains(&format!("mark set 0x{mark:x}")),
+        "divert mark is the generation mark, not a constant"
+    );
 }
 
 // End to end at generation level: site param -> wildcard expansion ->

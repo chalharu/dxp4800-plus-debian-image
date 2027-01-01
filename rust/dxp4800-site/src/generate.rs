@@ -653,6 +653,7 @@ pub fn gen_sni_with_store(
         &lan_ips,
         crate::entry::BRIDGE_INTERFACE_NAME,
         &proxy_ip,
+        sni::proxy_mark(&proxy_instance),
     ) {
         Ok(n) => n,
         Err(e) => {
@@ -716,8 +717,9 @@ pub fn gen_sni_with_store(
 /// per-instance /run copy early-config replays out of the generation;
 /// the stats socket lives on a per-instance shared volume the host drain
 /// detector reads directly. The sidecar only touches pod-netns state
-/// (TPROXY divert install + read-back, then waits); host-side state
-/// (VIP claim, nft tables) belongs to converge and boot replay.
+/// (from-scoped return-route install + read-back, then waits); host-side
+/// state (VIP claim, nft tables, host fwmark routes) belongs to converge
+/// and boot replay.
 pub fn render_proxy_quadlets(
     proxy_instance: &str,
     proxy_ip: &str,
@@ -749,8 +751,11 @@ pub fn render_proxy_quadlets(
     if has_transparent {
         // One --backend-ip per transparent generation IP: the sidecar
         // claims replies FROM these sources (marks do not survive into
-        // the pod, so the mark is not passed here at all).
-        let mut backend_args = String::new();
+        // the pod, so the sidecar matches source addresses, never the
+        // mark — but the mark's VALUE is its pod-local routing-table id,
+        // so each generation's sidecar installs into its own table).
+        let table = sni::proxy_mark(proxy_instance);
+        let mut backend_args = format!(" --table {table}");
         for ip in transparent_ips {
             backend_args.push_str(&format!(" --backend-ip {ip}"));
         }

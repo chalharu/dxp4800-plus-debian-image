@@ -533,11 +533,13 @@ pub(crate) fn close_sni_view(
         return Ok(true);
     }
     let lan = crate::entry::lan_ipv4_ips(data);
+    let (instance, _) = crate::entry::sni::proxy_identity(&routes);
     let nft = crate::entry::sni::render_sni_nft(
         &routes,
         &lan,
         crate::entry::BRIDGE_INTERFACE_NAME,
         proxy_ip,
+        crate::entry::sni::proxy_mark(&instance),
     )
     .map_err(|e| format!("closed sni nft rebuild failed: {e}"))?;
     std::fs::write(&sni_path, nft).map_err(|e| {

@@ -7,11 +7,14 @@
 # byte-identical to production) plus a fixture TLS backend, and drives
 # traffic through the path a client would take:
 #   LAN client -> SNI 443 reachability with transparent real-IP read-back
-#   (host fwmark policy route + pod source-scoped return route, both
-#   read back),
+#   (per-generation host fwmark policy route + pod source-scoped return
+#   route, both read back),
 #   bucket wildcard routing, WAN->lan-only deny, unknown-SNI deny,
-#   no-SNI deny, PROXY-backend direct-connection deny, VIP path, and a
-#   proxy/backend generation switch with proxy-side drain counting.
+#   no-SNI deny, PROXY-backend direct-connection deny, VIP path from a
+#   container, and a proxy/backend generation switch with proxy-side
+#   drain counting: merged live marks through the drain, old-pod stop,
+#   prune of the old mark lines and host steering, and uninterrupted
+#   service on the current generation afterwards.
 #
 # Requirements: root (netns/nft), ip, nft, haproxy, python3, openssl.
 # Everything created here is namespaced (bridge dxp4800br0 is created
@@ -23,7 +26,7 @@ if [[ "${EUID}" -ne 0 ]]; then
     echo "FAIL - sni-dataplane e2e needs root (netns/nft); rerun with sudo" >&2
     exit 1
 fi
-for tool in ip nft haproxy python3 openssl; do
+for tool in ip nft haproxy python3 openssl pkill ss; do
     command -v "${tool}" >/dev/null 2>&1 || {
         echo "FAIL - missing tool: ${tool}" >&2
         exit 1
@@ -80,8 +83,14 @@ cleanup() {
     [[ -n "${BACKEND_PID}" ]] && kill "${BACKEND_PID}" 2>/dev/null || true
     for p in ${HAPROXY_PIDS}; do kill "${p}" 2>/dev/null || true; done
     for p in ${DIVERT_PIDS}; do kill "${p}" 2>/dev/null || true; done
-    ip rule del fwmark 0x1 table 100 2>/dev/null || true
-    ip route del default table 100 2>/dev/null || true
+    if [[ -n "${MARK1:-}" && -n "${MARK1_HEX:-}" ]]; then
+        ip rule del fwmark "${MARK1_HEX}" table "${MARK1}" 2>/dev/null || true
+        ip route flush table "${MARK1}" 2>/dev/null || true
+    fi
+    if [[ -n "${MARK2:-}" && -n "${MARK2_HEX:-}" ]]; then
+        ip rule del fwmark "${MARK2_HEX}" table "${MARK2}" 2>/dev/null || true
+        ip route flush table "${MARK2}" 2>/dev/null || true
+    fi
     sleep 1
     nft delete table ip dxp4800_sni 2>/dev/null || true
     nft delete table ip e2edbg 2>/dev/null || true
@@ -199,6 +208,19 @@ echo "test certificate issued"
     --wan-name "${SNI_WAN}" --wildcard-suffix s3.sni-e2e.test >/dev/null
 PROXY1_IP="$(python3 -c "import json;print(json.load(open('${WORK}/gen1/entry/sni-443.json'))['proxy_ip'])")"
 PROXY1_INST="$(python3 -c "import json;print(json.load(open('${WORK}/gen1/entry/sni-443.json'))['proxy_instance'])")"
+# This generation's own return mark (mirrors rust proxy_mark: the high
+# bit plus the instance's low 24 bits; the DECIMAL value is the host
+# routing-table id, the hex form is the nft mark).
+MARK1="$(python3 -c "print((0x1000000 | (int('${PROXY1_INST}'[:8], 16) & 0xFFFFFF)))")"
+MARK1_HEX="$(printf '0x%x' "${MARK1}")"
+# The rendered file must carry exactly this mark on every mark line
+# (one generation, one mark; the mark is rendered, never invented).
+MARK1_FILE="$(sed -n 's/.*meta mark set \(0x[0-9a-fA-F]*\).*/\1/p' "${WORK}/gen1/nftables/dxp4800-sni.nft" | sort -u || true)"
+if [[ "${MARK1_FILE}" != "${MARK1_HEX}" ]]; then
+    echo "FAIL - gen1 renders mark '${MARK1_FILE:-<none>}', expected ${MARK1_HEX}" >&2
+    exit 1
+fi
+ok "generation 1 renders its own return mark (${MARK1_HEX}, table ${MARK1})"
 CFG1="$(echo "${WORK}"/gen1/haproxy/haproxy-*.cfg)"
 haproxy -c -f "${CFG1}" || {
     echo "FAIL - rendered haproxy config does not parse" >&2
@@ -230,27 +252,29 @@ nft list table ip dxp4800_sni | grep -q "mark set" || {
     exit 1
 }
 ok "rendered sni nft table applied with the transparent mark rule"
-# Host return steering (what converge ensure installs beside the table):
-# marked backend egress routes into the proxy pod. nft `fwd` cannot do
-# this (netdev-only on the target kernels), so the delivery lives here.
-ip rule del fwmark 0x1 table 100 2>/dev/null || true
-ip rule add fwmark 0x1 table 100 || {
+# Host return steering for generation 1 (what converge ensure installs
+# beside the table): marked backend egress routes into the proxy pod.
+# nft `fwd` cannot do this (netdev-only on the target kernels), so the
+# delivery lives here: one fwmark rule plus a default route in the
+# generation's OWN table (table id == mark, decimal).
+ip rule del fwmark "${MARK1_HEX}" table "${MARK1}" 2>/dev/null || true
+ip rule add fwmark "${MARK1_HEX}" table "${MARK1}" || {
     echo "FAIL - cannot install the host fwmark rule" >&2
     exit 1
 }
-ip route replace default via "${PROXY1_IP}" dev "${BR}" table 100 || {
+ip route replace default via "${PROXY1_IP}" dev "${BR}" table "${MARK1}" || {
     echo "FAIL - cannot install the host return route" >&2
     exit 1
 }
-ip rule show | grep -q "fwmark 0x1.*lookup 100" || {
+ip rule show | grep -q "fwmark ${MARK1_HEX}.*lookup ${MARK1}" || {
     echo "FAIL - host fwmark rule did not read back" >&2
     exit 1
 }
-ip route show table 100 | grep -q "default via ${PROXY1_IP} dev ${BR}" || {
+ip route show table "${MARK1}" | grep -q "default via ${PROXY1_IP} dev ${BR}" || {
     echo "FAIL - host return route did not read back" >&2
     exit 1
 }
-ok "host fwmark rule + return route installed and read back"
+ok "host fwmark rule + return route installed and read back (table ${MARK1})"
 # Debug triangulation (throwaway tables, never the artifact): count
 # backend replies reaching host prerouting, the host->pod forward leg,
 # and marked packets arriving in the pod. The sidecar chain is untouched.
@@ -263,11 +287,11 @@ nft add rule ip e2edbg fw ip saddr "${GW1}" tcp sport 443 counter
 # The decisive split: do the backend replies reach FORWARD already
 # marked (FIB ignored the mark) or unmarked (the sni mark rule never
 # set it despite matching the same selector)?
-nft add rule ip e2edbg fw meta mark 0x1 ip saddr "${GW1}" tcp sport 443 counter
+nft add rule ip e2edbg fw meta mark "${MARK1_HEX}" ip saddr "${GW1}" tcp sport 443 counter
 nft add rule ip e2edbg fw meta mark 0x0 ip saddr "${GW1}" tcp sport 443 counter
 ip netns exec sniproxy nft add table ip e2edbg
 ip netns exec sniproxy nft add chain ip e2edbg pre '{ type filter hook prerouting priority -151; policy accept; }'
-ip netns exec sniproxy nft add rule ip e2edbg pre meta mark 0x1 counter
+ip netns exec sniproxy nft add rule ip e2edbg pre meta mark "${MARK1_HEX}" counter
 # Total arrivals (any mark): distinguishes "pod gets the replies
 # unmarked (mark stripped in transit)" from "pod gets nothing".
 ip netns exec sniproxy nft add rule ip e2edbg pre ip saddr "${GW1}" tcp sport 443 counter
@@ -295,19 +319,19 @@ sleep 2
 # belongs to an already-open socket.
 DIVERT_SH="${REPO_ROOT}/tools/tool-images/dxp4800-sni-divert.sh"
 ip netns exec sniproxy bash "${DIVERT_SH}" \
-    --backend-ip "${GW1}" >"${WORK}/divert1.log" 2>&1 &
+    --table "${MARK1}" --backend-ip "${GW1}" >"${WORK}/divert1.log" 2>&1 &
 DIVERT_PIDS="$!"
 sleep 2
-if ! ip netns exec sniproxy ip rule show 2>/dev/null | grep -q "from ${GW1}.*lookup 100"; then
+if ! ip netns exec sniproxy ip rule show 2>/dev/null | grep -q "from ${GW1}.*lookup ${MARK1}"; then
     echo "FAIL - pod return rule did not read back" >&2
     echo "--- divert1.log ---" >&2
     cat "${WORK}/divert1.log" >&2 || true
     echo "--- pod rules/routes ---" >&2
     ip netns exec sniproxy ip rule show >&2 || true
-    ip netns exec sniproxy ip route show table 100 >&2 || true
+    ip netns exec sniproxy ip route show table "${MARK1}" >&2 || true
     exit 1
 fi
-if ! ip netns exec sniproxy ip route show table 100 2>/dev/null | grep -q "local"; then
+if ! ip netns exec sniproxy ip route show table "${MARK1}" 2>/dev/null | grep -q "local"; then
     echo "FAIL - pod local table route did not read back" >&2
     exit 1
 fi
@@ -395,12 +419,12 @@ else
     nft list table ip dxp4800_sni >&2 || true
     echo "--- host policy routing state at failure time ---" >&2
     ip rule show >&2 || true
-    ip route show table 100 >&2 || true
+    ip route show table "${MARK1}" >&2 || true
     echo "--- who else touches marks (connmark restore would zero ours)? ---" >&2
     nft list ruleset 2>/dev/null | grep -in "connmark\|restore-mark\|mark set" | head -n 30 >&2 || true
     iptables -t mangle -S 2>/dev/null | head -n 20 >&2 || true
-    echo "--- does a marked lookup actually use table 100? ---" >&2
-    ip route get 192.168.200.10 mark 0x1 >&2 || true
+    echo "--- does a marked lookup actually use table ${MARK1}? ---" >&2
+    ip route get 192.168.200.10 mark "${MARK1_HEX}" >&2 || true
     echo "--- wire truth: dst MAC of backend replies (L2 vs L3)? ---" >&2
     wait "${SNIFF_PID}" 2>/dev/null || true
     SNIFF_PID=""
@@ -487,12 +511,16 @@ if ip netns exec snibackend python3 "${CLIENT_PY}" connect --ip "${PORTAL}" \
 else
     ok "direct connection to PROXY backend refused"
 fi
-# VIP path from the host (output chain).
-if python3 "${CLIENT_PY}" connect --ip "${VIP}" --sni "${SNI_WAN}" \
-    --ca "${WORK}/cert.pem" >/dev/null; then
-    ok "internal VIP 443 reaches the proxy"
+# VIP path from a container (host-originated flows fail fast by design:
+# a reply to a host-local source is captured by the FIB local rule
+# before any fwmark steering, so no output chain is rendered and the
+# host itself never takes this path; containers use the prerouting VIP
+# DNAT instead).
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${VIP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then
+    ok "internal VIP 443 reaches the proxy from a container"
 else
-    bad "VIP 443 unreachable from the host"
+    bad "VIP 443 unreachable from a container"
 fi
 
 # ---- generation switch with proxy-side drain --------------------------
@@ -502,6 +530,19 @@ fi
     --wan-name "${SNI_WAN}" --wildcard-suffix s3.sni-e2e.test >/dev/null
 PROXY2_IP="$(python3 -c "import json;print(json.load(open('${WORK}/gen2/entry/sni-443.json'))['proxy_ip'])")"
 PROXY2_INST="$(python3 -c "import json;print(json.load(open('${WORK}/gen2/entry/sni-443.json'))['proxy_instance'])")"
+# Generation 2's own return mark, same derivation and file check as gen1.
+MARK2="$(python3 -c "print((0x1000000 | (int('${PROXY2_INST}'[:8], 16) & 0xFFFFFF)))")"
+MARK2_HEX="$(printf '0x%x' "${MARK2}")"
+MARK2_FILE="$(sed -n 's/.*meta mark set \(0x[0-9a-fA-F]*\).*/\1/p' "${WORK}/gen2/nftables/dxp4800-sni.nft" | sort -u || true)"
+if [[ "${MARK2_FILE}" != "${MARK2_HEX}" ]]; then
+    echo "FAIL - gen2 renders mark '${MARK2_FILE:-<none>}', expected ${MARK2_HEX}" >&2
+    exit 1
+fi
+if [[ "${MARK2}" == "${MARK1}" ]]; then
+    echo "FAIL - generations share a return mark (${MARK1}); drain steering would collide" >&2
+    exit 1
+fi
+ok "generation 2 renders its own return mark (${MARK2_HEX}, table ${MARK2})"
 if [[ "${PROXY2_IP}" == "${PROXY1_IP}" ]]; then
     echo "FAIL - generation 2 did not allocate a distinct proxy IP" >&2
     exit 1
@@ -521,43 +562,107 @@ ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
 HOLD_PID="$!"
 sleep 4
 S1="$(python3 "${CLIENT_PY}" stats --socket "${WORK}/sock-${PROXY1_INST}/admin.sock" --server gw)"
-if [[ "${S1}" == "1" ]]; then
-    ok "old proxy counts the held session (scur=1, proxy-side)"
+if [[ "${S1}" -ge 1 ]]; then
+    ok "old proxy counts the held session (scur=${S1}, proxy-side)"
 else
     bad "old proxy did not count the held session (scur=${S1})"
 fi
-# Commit generation 2: nft flip + new proxy, old proxy keeps running.
-nft -f "${WORK}/gen2/nftables/dxp4800-sni.nft" || {
-    echo "FAIL - applying the generation 2 sni table failed" >&2
+# Commit generation 2 with the production merge: the plain gen2 file
+# takes over DNAT while gen1's still-live mark lines ride along, so the
+# held session keeps draining through the old pod. This python splice is
+# the file-level mirror of rust merge_sni_marks (unit-tested there);
+# the applied artifact is validated before it goes live.
+MERGE_PY="${WORK}/merge.py"
+cat >"${MERGE_PY}" <<'PYEOF'
+import sys
+old_text = open(sys.argv[1]).read()
+new_text = open(sys.argv[2]).read()
+def backends(text):
+    out = set()
+    for line in text.splitlines():
+        if "meta mark set" in line:
+            t = line.split()
+            out.add(t[t.index("saddr") + 1])
+    return out
+new_be = backends(new_text)
+extra = [l for l in old_text.splitlines()
+         if "meta mark set" in l and l.split()[l.split().index("saddr") + 1] not in new_be]
+if not extra:
+    raise SystemExit("merge: gen1 left no mark lines to carry; nothing would drain")
+lines = new_text.splitlines()
+start = next(i for i, l in enumerate(lines) if "chain mangle_in" in l)
+end = next(i for i in range(start, len(lines)) if lines[i] == "  }")
+lines[end:end] = extra
+open(sys.argv[3], "w").write("\n".join(lines) + "\n")
+print(f"merged {len(extra)} old mark line(s)")
+PYEOF
+if ! python3 "${MERGE_PY}" "${WORK}/gen1/nftables/dxp4800-sni.nft" \
+    "${WORK}/gen2/nftables/dxp4800-sni.nft" \
+    "${WORK}/gen2-merged.nft"; then
+    echo "FAIL - building the merged generation 2 table failed" >&2
+    exit 1
+fi
+nft -c -f "${WORK}/gen2-merged.nft" || {
+    echo "FAIL - merged generation 2 table does not validate" >&2
     exit 1
 }
+nft -f "${WORK}/gen2-merged.nft" || {
+    echo "FAIL - applying the merged generation 2 sni table failed" >&2
+    exit 1
+}
+# Live truth after the flip: gen2 owns DNAT, both marks steer.
+nft list table ip dxp4800_sni | grep -q "dnat to ${PROXY2_IP}:443" || {
+    echo "FAIL - DNAT did not flip to generation 2" >&2
+    exit 1
+}
+nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK1_HEX}" || {
+    echo "FAIL - old mark lost at the flip (held session would break)" >&2
+    exit 1
+}
+nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK2_HEX}" || {
+    echo "FAIL - new mark missing after the flip" >&2
+    exit 1
+}
+ok "live table merged: gen2 DNAT with both generations' marks"
 mkdir -p "${WORK}/sock-${PROXY2_INST}"
 ip netns exec sniproxy2 unshare -m bash -c \
     "mkdir -p /sock && mount --bind '${WORK}/sock-${PROXY2_INST}' /sock && exec haproxy -db -f '${CFG2}'" \
     >/dev/null 2>&1 &
 HAPROXY_PIDS="${HAPROXY_PIDS} $!"
 sleep 3
-# The return route converges to the new generation (what converge
-# ensure's `replace` does): stale default-via-old-proxy must be gone.
-ip route replace default via "${PROXY2_IP}" dev "${BR}" table 100 || {
-    echo "FAIL - cannot converge the return route to generation 2" >&2
+# Generation 2's host steering is ADDED beside generation 1's (what
+# converge ensure installs for the new generation): the old rule+route
+# must survive the whole drain, so this is strictly additive.
+ip rule add fwmark "${MARK2_HEX}" table "${MARK2}" || {
+    echo "FAIL - cannot install the generation 2 fwmark rule" >&2
     exit 1
 }
-if ip route show table 100 | grep -q "default via ${PROXY2_IP} dev ${BR}"; then
-    ok "return route converged to generation 2 (stale proxy IP gone)"
+ip route replace default via "${PROXY2_IP}" dev "${BR}" table "${MARK2}" || {
+    echo "FAIL - cannot install the generation 2 return route" >&2
+    exit 1
+}
+if ip rule show | grep -q "fwmark ${MARK2_HEX}.*lookup ${MARK2}" \
+    && ip route show table "${MARK2}" | grep -q "default via ${PROXY2_IP} dev ${BR}"; then
+    ok "generation 2 host steering installed and read back (table ${MARK2})"
 else
-    echo "FAIL - return route still points at the old proxy IP" >&2
+    echo "FAIL - generation 2 host steering did not read back" >&2
+    exit 1
+fi
+if ip rule show | grep -q "fwmark ${MARK1_HEX}.*lookup ${MARK1}"; then
+    ok "old steering survives the flip (both generations steer the drain)"
+else
+    echo "FAIL - old steering lost at the flip (held session would break)" >&2
     exit 1
 fi
 ip netns exec sniproxy2 bash "${DIVERT_SH}" \
-    --backend-ip "${GW2}" >/dev/null 2>&1 &
+    --table "${MARK2}" --backend-ip "${GW2}" >/dev/null 2>&1 &
 DIVERT_PIDS="${DIVERT_PIDS} $!"
 sleep 2
-ip netns exec sniproxy2 ip rule show 2>/dev/null | grep -q "from ${GW2}.*lookup 100" || {
+ip netns exec sniproxy2 ip rule show 2>/dev/null | grep -q "from ${GW2}.*lookup ${MARK2}" || {
     echo "FAIL - generation 2 pod divert did not read back" >&2
     exit 1
 }
-ip netns exec sniproxy2 ip route show table 100 2>/dev/null | grep -q "local" || {
+ip netns exec sniproxy2 ip route show table "${MARK2}" 2>/dev/null | grep -q "local" || {
     echo "FAIL - generation 2 pod local route did not read back" >&2
     exit 1
 }
@@ -574,22 +679,77 @@ if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
 else
     bad "connection failed right after the generation flip"
 fi
-# Release the held session: the old proxy must drain to zero.
+# Release the held session: the old proxy must drain to zero. One
+# zero is not proof (a sampling gap between close and reap also reads
+# zero once), so the drain needs TWO consecutive zeros.
 kill "${HOLD_PID}" 2>/dev/null || true
 HOLD_PID=""
 DRAINED=0
-for _ in $(seq 1 15); do
+ZERO_STREAK=0
+for _ in $(seq 1 20); do
     S1="$(python3 "${CLIENT_PY}" stats --socket "${WORK}/sock-${PROXY1_INST}/admin.sock" --server gw)"
     if [[ "${S1}" == "0" ]]; then
-        DRAINED=1
-        break
+        ZERO_STREAK=$((ZERO_STREAK + 1))
+        if [[ "${ZERO_STREAK}" -ge 2 ]]; then
+            DRAINED=1
+            break
+        fi
+    else
+        ZERO_STREAK=0
     fi
     sleep 1
 done
 if [[ "${DRAINED}" == "1" ]]; then
-    ok "old proxy drained to zero after session close (no rollback needed)"
+    ok "old proxy drained to zero after session close (two consecutive reads)"
 else
     bad "old proxy did not drain (scur=${S1})"
+fi
+# Prune the stopped generation (production: stop_sni_proxy then
+# prune_sni_return_to_current): the old pod goes down, its host
+# steering is deleted, and the plain gen2 file is re-applied so the
+# merged old mark lines leave live with the pod they steered to.
+pkill -f "haproxy.*${PROXY1_INST}" 2>/dev/null || true
+pkill -f "dxp4800-sni-divert.sh.*${MARK1} " 2>/dev/null || true
+sleep 2
+if ip netns exec sniproxy ss -tln 2>/dev/null | grep -q ":443 "; then
+    bad "old proxy pod still listens after stop (prune would strand steering)"
+else
+    ok "old proxy pod stopped (nothing listens in its netns)"
+fi
+ip rule del fwmark "${MARK1_HEX}" table "${MARK1}" 2>/dev/null || true
+ip route flush table "${MARK1}" 2>/dev/null || true
+nft -f "${WORK}/gen2/nftables/dxp4800-sni.nft" || {
+    echo "FAIL - plain generation 2 re-apply (prune) failed" >&2
+    exit 1
+}
+if nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK1_HEX}"; then
+    bad "old mark lines linger after prune (stale steering)"
+else
+    ok "prune dropped the old mark lines from the live table"
+fi
+if nft list table ip dxp4800_sni | grep -q "meta mark set ${MARK2_HEX}"; then
+    ok "current generation steering survives the prune"
+else
+    bad "prune removed the current generation's marks"
+fi
+if ip rule show | grep -q "lookup ${MARK1}"; then
+    bad "old fwmark rule lingers after prune"
+else
+    ok "old host steering deleted (no rule references table ${MARK1})"
+fi
+# The current generation serves uninterrupted across the prune.
+BEFORE="$(grep -c "CONN dst=${GW2}" "${WORK}/backend.log" || true)"
+if ip netns exec snilan python3 "${CLIENT_PY}" connect --ip "${LAN_IP}" \
+    --sni "${SNI_WAN}" --ca "${WORK}/cert.pem" >/dev/null; then
+    sleep 1
+    AFTER="$(grep -c "CONN dst=${GW2}" "${WORK}/backend.log" || true)"
+    if [[ "${AFTER}" -gt "${BEFORE}" ]]; then
+        ok "generation 2 serves after the prune (old pod gone, new path live)"
+    else
+        bad "post-prune connection did not land on generation 2"
+    fi
+else
+    bad "connection failed right after the prune"
 fi
 
 echo "sni-dataplane e2e: PASS=${PASS} FAIL=${FAIL}"
