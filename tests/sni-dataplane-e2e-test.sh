@@ -783,6 +783,10 @@ else
     ps -ef | grep "[s]ni-dataplane-client" >&2 || echo "(none)" >&2
     echo "--- drain forensics: be_gw stat rows + session ages ---" >&2
     python3 "${STATDUMP_PY}" "${WORK}/sock-${PROXY1_INST}/admin.sock" >&2 || true
+    echo "--- drain forensics: old proxy socket states (ESTABLISHED = client FIN never arrived; CLOSE_WAIT/LAST_ACK = close stuck server-side) ---" >&2
+    ip netns exec sniproxy ss -tan >&2 || true
+    echo "--- drain forensics: conntrack 443 entries (ESTABLISHED with an old FIN = FIN lost in path; TIME_WAIT = closed cleanly) ---" >&2
+    grep -a "dport=443\|sport=443" /proc/net/nf_conntrack 2>/dev/null >&2 || echo "(no conntrack 443 entries)" >&2
 fi
 # Prune the stopped generation (production: stop_sni_proxy then
 # prune_sni_return_to_current): the old pod goes down, its host
