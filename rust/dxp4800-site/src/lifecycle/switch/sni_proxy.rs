@@ -1580,9 +1580,7 @@ mod tests {
         let bin = root.join("systemctl");
         std::fs::write(
             &bin,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"cat\" ]; then case \"$2\" in *dxp4800-sni-proxy-abcdef12\\.service) echo \"Unit not found.\" >&2; exit 1;; *) exit 0;; esac; fi\nexit 0\n",
-            ),
+            "#!/bin/sh\nif [ \"$1\" = \"cat\" ]; then case \"$2\" in *dxp4800-sni-proxy-abcdef12\\.service) echo \"Unit not found.\" >&2; exit 1;; *) exit 0;; esac; fi\nexit 0\n",
         )
         .unwrap();
         #[cfg(unix)]
