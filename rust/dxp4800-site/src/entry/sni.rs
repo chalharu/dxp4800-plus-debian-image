@@ -278,6 +278,27 @@ pub fn collect_sni_routes(
 /// the VIP range). Distinct generations get distinct instances, so old
 /// and new proxy pods coexist during blue/green drain.
 pub fn proxy_identity(routes: &[SniRoute]) -> (String, String) {
+    // No reservations: the unsalted candidate always wins, so this is
+    // infallible and byte-identical to every prior rendering (marks and
+    // drain paths that recompute the identity stay stable).
+    proxy_identity_avoiding(routes, &[])
+        .expect("empty reservation set cannot exhaust the proxy IP range")
+}
+
+/// Proxy identity that steers the bridge IP around reserved addresses
+/// (alpha.16.18 field: the proxy shares fourth octet 43 with app `lego`,
+/// and nothing checked proxy-against-app collisions, so a colliding
+/// generation's `pod create --network ...:ip=X` failed with the address
+/// in use, no pod-id file was ever written, and the members looped on
+/// `reading pod ID file`). The instance stays salt-free (unit names,
+/// config filenames and drain marks never move); only the IP re-rolls,
+/// deterministically: attempt 0 is the historical address, later
+/// attempts salt the derivation. Same inputs always yield the same
+/// address, so re-renders and re-applies converge instead of flapping.
+pub fn proxy_identity_avoiding(
+    routes: &[SniRoute],
+    reserved_ips: &[String],
+) -> Result<(String, String), String> {
     let mut parts: Vec<String> = routes
         .iter()
         .map(|r| {
@@ -295,8 +316,21 @@ pub fn proxy_identity(routes: &[SniRoute]) -> (String, String) {
     let material = parts.join("\n");
     let hash = dxp4800_core::sha256_hex_bytes(material.as_bytes());
     let instance = hash[..8].to_string();
-    let ip = crate::entry::container_ip_for_instance("dxp4800-sni-proxy", 43, &instance);
-    (instance, ip)
+    for attempt in 0..64 {
+        let image = if attempt == 0 {
+            "dxp4800-sni-proxy".to_string()
+        } else {
+            format!("dxp4800-sni-proxy#{attempt}")
+        };
+        let ip = crate::entry::container_ip_for_instance(&image, 43, &instance);
+        if !reserved_ips.iter().any(|r| r == &ip) {
+            return Ok((instance, ip));
+        }
+    }
+    Err(format!(
+        "sni proxy IP range exhausted: no free 10.89.x.43 address outside {} reserved (refusing an undeployable proxy generation)",
+        reserved_ips.len()
+    ))
 }
 
 /// Pod + container quadlet stems for one proxy instance. Stems match
@@ -1126,6 +1160,45 @@ mod tests {
         assert!(!ip_a.starts_with("10.89.0."), "never the VIP range");
         let (inst_b, _) = proxy_identity(&[mk("10.89.1.43")]);
         assert_ne!(inst_a, inst_b, "backend IP change rotates the proxy");
+    }
+
+    // Alpha.16.18 field: a proxy IP colliding with an app container IP
+    // made `pod create --network ...:ip=X` fail (address in use), so no
+    // pod-id file was ever written and the members looped on
+    // `reading pod ID file`. Avoidance re-rolls deterministically past
+    // reservations, keeping the instance (names, marks) fixed.
+    #[test]
+    fn proxy_identity_avoiding_steers_past_reserved_app_ip() {
+        let mk = |ip: &str| SniRoute {
+            app: "gateway".into(),
+            hostnames: vec!["s3.example.test".into()],
+            scope: "wan".into(),
+            client_ip: SNI_CLIENT_TRANSPARENT.into(),
+            container_ip: ip.into(),
+            port: 443,
+        };
+        let routes = vec![mk("10.89.1.42")];
+        let (instance, plain_ip) = proxy_identity(&routes);
+        // No reservations: avoiding agrees with the historical address.
+        let (inst2, ip2) =
+            proxy_identity_avoiding(&routes, &[]).expect("empty reservations never fail");
+        assert_eq!((instance.clone(), plain_ip.clone()), (inst2, ip2));
+        // Reserving the historical address re-rolls deterministically:
+        // same inputs, same steered address, instance unchanged.
+        let (inst3, ip3) = proxy_identity_avoiding(&routes, std::slice::from_ref(&plain_ip))
+            .expect("one reservation must still leave room");
+        assert_eq!(inst3, instance, "names and marks never move");
+        assert_ne!(ip3, plain_ip, "colliding address is steered past");
+        let (inst4, ip4) = proxy_identity_avoiding(&routes, std::slice::from_ref(&plain_ip))
+            .expect("re-render must converge, not flap");
+        assert_eq!((inst3.clone(), ip3.clone()), (inst4, ip4));
+        assert!(ip3.ends_with(".43"), "still the proxy octet family");
+        // Reserving BOTH the plain and the steered address moves further,
+        // never back onto a reserved address.
+        let (inst5, ip5) = proxy_identity_avoiding(&routes, &[plain_ip, ip3.clone()])
+            .expect("two reservations must still leave room");
+        assert_eq!(inst5, instance);
+        assert_ne!(ip5, ip3);
     }
 
     #[test]

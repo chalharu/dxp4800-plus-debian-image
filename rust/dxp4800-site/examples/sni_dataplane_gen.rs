@@ -63,7 +63,11 @@ fn main() -> Result<(), String> {
             port: 443,
         },
     ];
-    let (proxy_instance, proxy_ip) = sni::proxy_identity(&routes);
+    // Steer the proxy IP around the backends (same avoidance production
+    // uses against app container IPs): the e2e netns holds these
+    // addresses, so a colliding proxy would fail exactly like the field.
+    let reserved: Vec<String> = routes.iter().map(|r| r.container_ip.clone()).collect();
+    let (proxy_instance, proxy_ip) = sni::proxy_identity_avoiding(&routes, &reserved)?;
     let cfg = sni::render_haproxy_cfg(&routes, &[lan_cidr], &proxy_ip)?;
     let nft = sni::render_sni_nft(
         &routes,
