@@ -248,6 +248,10 @@ grep -q "Network=dxp4800-net.network:ip=${PROXY1_IP}" "${POD1}" || {
     echo "FAIL - pod quadlet does not carry the generation proxy IP ${PROXY1_IP}" >&2
     exit 1
 }
+grep -q "PodName=dxp4800-sni-proxy-${PROXY1_INST}" "${POD1}" || {
+    echo "FAIL - pod quadlet has no explicit PodName (alpha.16.18 pod-id missing: podman <=5.5 disagrees on the default pod name)" >&2
+    exit 1
+}
 grep -q "Pod=dxp4800-sni-proxy-${PROXY1_INST}.pod" "${HAPROXY1}" || {
     echo "FAIL - haproxy member does not join the pod netns" >&2
     exit 1
@@ -612,6 +616,11 @@ done
 grep -q "Network=dxp4800-net.network:ip=${PROXY2_IP}" \
     "${WORK}/gen2/quadlets/dxp4800-sni-proxy-${PROXY2_INST}.pod" || {
     echo "FAIL - gen2 pod quadlet does not carry ${PROXY2_IP}" >&2
+    exit 1
+}
+grep -q "PodName=dxp4800-sni-proxy-${PROXY2_INST}" \
+    "${WORK}/gen2/quadlets/dxp4800-sni-proxy-${PROXY2_INST}.pod" || {
+    echo "FAIL - gen2 pod quadlet has no explicit PodName (alpha.16.18 pod-id missing)" >&2
     exit 1
 }
 ok "gen2 quadlet generation path complete (new pod units converge starts)"
