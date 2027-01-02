@@ -44,6 +44,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
             tests/qemu-gitops-9b-test.sh tests/qemu-forward-compat-test.sh \
             tests/qemu-degraded-root-test.sh tests/sni-dataplane-e2e-test.sh \
+            tests/sni-pod-startup-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/ldap-san-coverage-fixture.sh \
@@ -2262,6 +2263,7 @@ check_grep tests/early-config-fixture.sh 'start order is not pod-first' "fixture
 check_grep tests/early-config-fixture.sh 'half-staged pod read as present' "fixture proves a half-staged SNI pod fails loud with no member start"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'quadlets/\*.pod' "boot replay queues the SNI proxy pod unit, not only .container members (alpha.16.17 late persist)"
 check_grep rust/dxp4800-site/src/generate.rs 'PodName={pod}' "SNI pod quadlet pins an explicit PodName (alpha.16.18 pod-id missing)"
+check_grep rust/dxp4800-site/src/generate.rs 'Requires={pod}-pod.service' "SNI members Require the pod (no start against a failed create)"
 if grep -q 'DXP4800_GENERATION_DIR' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator rust/dxp4800-site/src/converge/base.rs tests/early-config-fixture.sh; then
     bad "candidate generation must use an explicit argument, never a production env override"
 else
@@ -2838,6 +2840,7 @@ check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-forward-compat
 check_apt_file_in_sync .github/apt/ci-sni-dataplane.txt .github/workflows/ci.yml sni-dataplane-e2e
+check_apt_file_in_sync .github/apt/ci-sni-pod-startup.txt .github/workflows/ci.yml sni-pod-startup
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs plus the verify-artifacts
 # job (it runs the tarball-content verifications); publish pulls both

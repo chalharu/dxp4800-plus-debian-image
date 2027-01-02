@@ -350,6 +350,14 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         blob.contains("Pod=dxp4800-sni-proxy-abcd1234.pod"),
         "members share the pod netns"
     );
+    assert_eq!(
+        blob.matches("Requires=dxp4800-sni-proxy-abcd1234-pod.service")
+            .count(),
+        2,
+        "every member is gated on the pod (alpha.16.18 field: without \
+         Requires, members start against a failed pod create and loop on \
+         `reading pod ID file` instead of failing on the dependency)"
+    );
     assert!(
         blob.contains("PodName=dxp4800-sni-proxy-abcd1234"),
         "pod carries an explicit PodName (alpha.16.18 field: the default \
@@ -1125,6 +1133,18 @@ fn proxy_pod_create_precedes_start_in_real_generator_output() {
             exec.contains(&format!("--pod {pod_quad}")) || exec.contains("--pod-id-file"),
             "{member} must join the created pod explicitly (fail-before: \
              podman <=5.5 joined systemd-{member} instead):\n{exec}"
+        );
+        // The member is gated on the pod (Requires, not just After):
+        // when pod create fails, the member must stay in dependency
+        // instead of running against the missing id file and looping
+        // on `reading pod ID file` (the alpha.16.18 field symptom).
+        let unit_section = body
+            .split("[X-Container]")
+            .next()
+            .expect("generated member must carry a [Unit] section");
+        assert!(
+            unit_section.contains(&format!("Requires={pod_quad}-pod.service")),
+            "{member} must Require the pod service (real generator output):\n{unit_section}"
         );
         assert!(
             !exec.contains(&format!("--pod systemd-{pod_quad}-{member}")),

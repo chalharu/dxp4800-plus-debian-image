@@ -1,0 +1,3 @@
+# Host packages for the ci.yml sni-pod-startup job (one per
+# line). Cache key input: changing this file busts the apt cache.
+podman
