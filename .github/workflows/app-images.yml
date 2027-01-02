@@ -46,7 +46,7 @@ jobs:
   # detector runs everything instead of silently skipping.
   detect:
     name: detect changed scopes
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -126,7 +126,7 @@ jobs:
           cat "${GITHUB_OUTPUT}"
   validate-dispatch:
     name: validate dispatch input
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -166,7 +166,7 @@ jobs:
       always() && (needs.detect.outputs.run_app_verify == '1'
       || needs.detect.result != 'success')
       && needs.validate-dispatch.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Fifteenth-review item 4: this job covers the eleven non-samba
     # apps only. Samba (plus its ldap/heimdal handoff copies) lives in the
     # verify-samba job below, so the samba E2E cells wait only on the leg
@@ -416,7 +416,7 @@ jobs:
       && needs.detect.result == 'success'
       && needs.validate-dispatch.result == 'success'
       && needs.verify.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -558,7 +558,7 @@ jobs:
       && (needs.detect.outputs.run_app_verify == '1'
       || needs.detect.result != 'success')
       && needs.validate-dispatch.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Measured 8m26s on b195d3b (with the duplicated ldap/heimdal smokes
     # still in); the handoff-only dedup above only shortens it. 30 keeps
     # headroom without masking a hang.
@@ -739,7 +739,7 @@ jobs:
       && needs.detect.result == 'success'
       && needs.validate-dispatch.result == 'success'
       && needs.verify-samba.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -845,7 +845,7 @@ jobs:
   # publish-samba job pushes the same tarballs afterwards on main.
   samba-cells:
     name: samba E2E cell (${{ matrix.cell }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 35
     # Fifteenth-review item 4: wait only on the leg whose bytes the cells
     # need. Sixteenth-review item 2: dispatch scope. On a single-non-samba
@@ -958,7 +958,7 @@ jobs:
       always() && (needs.detect.outputs.run_app_verify == '1'
       || needs.detect.result != 'success')
       && needs.validate-dispatch.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1051,7 +1051,7 @@ jobs:
       && (needs.detect.outputs.run_pebble == '1'
       || needs.detect.result != 'success')
       && needs.validate-dispatch.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Backstop per group leg (measured worst leg ≈ 18min incl. image
     # builds; the per-scenario wait caps die loud first and name the
     # hung scenario, so this only catches hangs outside the waits).
@@ -1100,7 +1100,7 @@ jobs:
       - loadback-negatives
       - pebble
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
