@@ -256,6 +256,99 @@ ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-olds
     || fail "marker-stale: ignored marker must allow stale quadlet prune"
 rm -f "${_marker}"
 
+# 2d. SNI proxy quadlet -> systemd startup path (alpha.16.16: the .pod
+# never reached the manager, so `systemctl start
+# dxp4800-sni-proxy-*.service` failed with Unit not found while the
+# member .containers looked staged). The REAL renderer emits the
+# generation quadlets, the REAL generator stages them, and a fake
+# systemctl models the post-daemon-reload manager: definition readback
+# (`cat`) plus ordered start, pod first. A dropped .pod must fail loud
+# at readback with no member start — never a half-started pod.
+SNI_GEN_BIN="${REPO_ROOT}/rust/target/debug/examples/sni_dataplane_gen"
+if [[ ! -x "${SNI_GEN_BIN}" ]]; then
+    command -v cargo >/dev/null 2>&1 \
+        || fail "sni-quadlet-path: sni_dataplane_gen missing and no cargo to build it"
+    cargo build --locked --manifest-path "${REPO_ROOT}/rust/Cargo.toml" \
+        -p dxp4800-site --example sni_dataplane_gen \
+        > "${TMP}/cargo-sni-gen.log" 2>&1 \
+        || fail "sni-quadlet-path: cannot build sni_dataplane_gen ($(tail -n 3 "${TMP}/cargo-sni-gen.log" 2>/dev/null))"
+fi
+[[ -x "${SNI_GEN_BIN}" ]] || fail "sni-quadlet-path: sni_dataplane_gen missing after build"
+command -v python3 >/dev/null 2>&1 || fail "sni-quadlet-path: python3 missing"
+rm -rf "${TMP}/sni-gen"
+"${SNI_GEN_BIN}" --out "${TMP}/sni-gen" --backend-ip 10.89.1.42 \
+    --backend-mode transparent --portal-ip 10.89.9.99 \
+    --lan-name portal.sni-fixture.test --lan-ip 192.168.200.1 --lan-cidr 192.168.200.0/24 \
+    --wan-name s3.sni-fixture.test --wildcard-suffix s3.sni-fixture.test \
+    > "${TMP}/sni-gen-out.log" 2>&1 \
+    || fail "sni-quadlet-path: real renderer failed ($(cat "${TMP}/sni-gen-out.log"))"
+SNI_INST="$(python3 -c "import json;print(json.load(open('${TMP}/sni-gen/entry/sni-443.json'))['proxy_instance'])")"
+SNI_IP="$(python3 -c "import json;print(json.load(open('${TMP}/sni-gen/entry/sni-443.json'))['proxy_ip'])")"
+[[ -n "${SNI_INST}" && -n "${SNI_IP}" ]] || fail "sni-quadlet-path: no proxy identity rendered"
+SNI_POD="dxp4800-sni-proxy-${SNI_INST}"
+mkdir -p "${SYS_PERSIST}/gen-sni/quadlets"
+cp "${TMP}/sni-gen/quadlets/"*.pod "${TMP}/sni-gen/quadlets/"*.container \
+    "${SYS_PERSIST}/gen-sni/quadlets/" || fail "sni-quadlet-path: renderer emitted no pod set"
+ln -sfn gen-sni "${SYS_PERSIST}/current"
+SNI_NORMAL="${TMP}/sni-normal"
+SNI_CONTAINERS="${TMP}/sni-containers"
+rm -rf "${SNI_NORMAL}" "${SNI_CONTAINERS}"
+mkdir -p "${SNI_NORMAL}" "${SNI_CONTAINERS}"
+DXP4800_CONTAINERS_DIR="${SNI_CONTAINERS}" "${GENERATOR}" "${SNI_NORMAL}" \
+    || fail "sni-quadlet-path: generator exit"
+[[ -L "${SNI_CONTAINERS}/${SNI_POD}.pod" ]] \
+    || fail "sni-quadlet-path: .pod never staged (alpha.16.16 Unit not found)"
+[[ -L "${SNI_CONTAINERS}/${SNI_POD}-haproxy.container" ]] \
+    || fail "sni-quadlet-path: haproxy member never staged"
+[[ -L "${SNI_CONTAINERS}/${SNI_POD}-divert.container" ]] \
+    || fail "sni-quadlet-path: divert member never staged (transparent backend)"
+mkdir -p "${TMP}/fakebin"
+cat > "${TMP}/fakebin/systemctl" <<STUBEOF
+#!/usr/bin/env bash
+CT="${SNI_CONTAINERS}"
+RELOADED="${TMP}/sni-reloaded"
+ORDER="${TMP}/sni-start-order"
+case "\$1" in
+    daemon-reload) : > "\$RELOADED"; exit 0 ;;
+    cat)
+        stem="\${2%.service}"
+        if [[ -e "\$CT/\$stem.pod" || -e "\$CT/\$stem.container" ]]; then exit 0; fi
+        echo "Unit \$2 could not be found." >&2; exit 1 ;;
+    start)
+        [[ -f "\$RELOADED" ]] || { echo "Unit \$2 not reloaded" >&2; exit 1; }
+        stem="\${2%.service}"
+        if [[ -e "\$CT/\$stem.pod" || -e "\$CT/\$stem.container" ]]; then echo "\$2" >> "\$ORDER"; exit 0; fi
+        echo "Unit \$2 could not be found." >&2; exit 1 ;;
+    is-active) grep -qx "\$2" "\$ORDER" 2>/dev/null && exit 0; echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+STUBEOF
+chmod +x "${TMP}/fakebin/systemctl"
+FAKE_SYSTEMCTL="${TMP}/fakebin/systemctl"
+: > "${TMP}/sni-start-order"
+"${FAKE_SYSTEMCTL}" daemon-reload || fail "sni-quadlet-path: daemon-reload"
+for unit in "${SNI_POD}.service" "${SNI_POD}-haproxy.service" "${SNI_POD}-divert.service"; do
+    "${FAKE_SYSTEMCTL}" cat "${unit}" >/dev/null 2>&1 \
+        || fail "sni-quadlet-path: ${unit} has no loaded definition after daemon-reload (missing quadlet?)"
+    "${FAKE_SYSTEMCTL}" start "${unit}" \
+        || fail "sni-quadlet-path: start ${unit} failed"
+    "${FAKE_SYSTEMCTL}" is-active "${unit}" >/dev/null 2>&1 \
+        || fail "sni-quadlet-path: ${unit} not active after start"
+done
+[[ "$(cat "${TMP}/sni-start-order")" == "$(printf '%s\n' "${SNI_POD}.service" "${SNI_POD}-haproxy.service" "${SNI_POD}-divert.service")" ]] \
+    || fail "sni-quadlet-path: start order is not pod-first ($(paste -sd ' ' "${TMP}/sni-start-order"))"
+# Fail-before cell: with the .pod link dropped (alpha.16.16 staging),
+# the pod readback must fail loud and no member may start.
+rm -f "${SNI_CONTAINERS}/${SNI_POD}.pod"
+rm -f "${TMP}/sni-start-order"
+if "${FAKE_SYSTEMCTL}" cat "${SNI_POD}.service" >/dev/null 2>&1; then
+    fail "sni-quadlet-path: half-staged pod read as present (Unit not found not detected)"
+fi
+[[ ! -e "${TMP}/sni-start-order" ]] || fail "sni-quadlet-path: half-staged pod started members"
+# Restore for the sections below (they reseed from gen-aaa).
+ln -sfn gen-aaa "${SYS_PERSIST}/current"
+rm -rf "${SYS_PERSIST}/gen-sni"
+
 # 3. last-good fallback when current dangles
 rm -f "${SYS_PERSIST}/current"
 mkdir -p "${SYS_PERSIST}/gen-bbb"

@@ -2257,6 +2257,9 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'requires --s
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'site-transition-generation' "generator resolves live transition candidate on systemd daemon-reload"
 check_grep rust/dxp4800-site/src/converge/base.rs 'site-transition-generation' "converge publishes boot/pid/start-bound transition marker"
 check_grep tests/early-config-fixture.sh 'marker-stale: dead marker must not redirect' "fixture proves live transition marker and stale-marker rejection"
+check_grep tests/early-config-fixture.sh 'sni-quadlet-path: .pod never staged' "fixture proves the SNI pod quadlet stages to the manager (alpha.16.16 Unit not found)"
+check_grep tests/early-config-fixture.sh 'start order is not pod-first' "fixture proves SNI proxy units start pod-first after daemon-reload readback"
+check_grep tests/early-config-fixture.sh 'half-staged pod read as present' "fixture proves a half-staged SNI pod fails loud with no member start"
 if grep -q 'DXP4800_GENERATION_DIR' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator rust/dxp4800-site/src/converge/base.rs tests/early-config-fixture.sh; then
     bad "candidate generation must use an explicit argument, never a production env override"
 else
