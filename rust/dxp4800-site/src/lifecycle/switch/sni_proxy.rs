@@ -60,12 +60,47 @@ pub fn read_sni_proxy(gendir: &Path) -> Option<SniProxyState> {
 }
 
 /// Systemd unit names for one proxy instance, start order (pod, haproxy,
-/// sidecar). Stops run in reverse.
+/// sidecar). Stops run in reverse. The pod unit carries podman's `-pod`
+/// infix (`<stem>.pod` -> `<stem>-pod.service`); members are plain
+/// `<stem>.service`. Addressing the pod as `<stem>.service` reads as
+/// Unit not found even with the pod staged (alpha.16.17 field).
 pub fn proxy_unit_names(state: &SniProxyState) -> Vec<String> {
-    crate::entry::sni::proxy_units(&state.instance, state.has_transparent)
+    let mut out = vec![
+        crate::entry::sni::proxy_pod_service(&state.instance),
+        format!("dxp4800-sni-proxy-{}-haproxy.service", state.instance),
+    ];
+    if state.has_transparent {
+        out.push(format!(
+            "dxp4800-sni-proxy-{}-divert.service",
+            state.instance
+        ));
+    }
+    out
+}
+
+/// Backend apps of the old proxy that the site still enables. When the
+/// new generation carries no proxy at all, stopping the old pod would
+/// drop 443 for these apps with no replacement — the caller must fail
+/// loud instead (alpha.16.17 round 2: never stop the old pod into a
+/// 443 blackhole silently; an intentional removal disables the backend
+/// apps first, which empties this set).
+pub fn proxy_drop_still_wanted(
+    old_proxy: &SniProxyState,
+    new_proxy: Option<&SniProxyState>,
+    want_enabled: &[String],
+) -> Vec<String> {
+    if new_proxy.is_some() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = old_proxy
+        .apps
         .iter()
-        .map(|s| format!("{s}.service"))
-        .collect()
+        .filter(|a| want_enabled.iter().any(|n| n == *a))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Host path of one proxy instance's stats socket. The haproxy config
@@ -1027,7 +1062,7 @@ mod tests {
         assert_eq!(
             proxy_unit_names(&st),
             vec![
-                "dxp4800-sni-proxy-abcd1234.service",
+                "dxp4800-sni-proxy-abcd1234-pod.service",
                 "dxp4800-sni-proxy-abcd1234-haproxy.service",
                 "dxp4800-sni-proxy-abcd1234-divert.service",
             ]
@@ -1037,6 +1072,33 @@ mod tests {
             PathBuf::from("/run/dxp4800/sni-proxy/sock-abcd1234/admin.sock")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_drop_refuses_silent_443_blackhole() {
+        // Fail-before (alpha.16.17): the new generation lost the proxy
+        // (stale contract, withheld spec) and the switch stopped the
+        // old pod anyway — 443 went dark with no proxy error. The drop
+        // must name the still-enabled backend apps loudly instead.
+        let old = SniProxyState {
+            instance: "aaaa1111".into(),
+            ip: "10.89.9.43".into(),
+            has_transparent: true,
+            apps: vec!["gw".into()],
+        };
+        let wanted = proxy_drop_still_wanted(&old, None, &["gw".to_string()]);
+        assert_eq!(wanted, vec!["gw".to_string()]);
+        // Replacement present: nothing to refuse.
+        let new = SniProxyState {
+            instance: "bbbb2222".into(),
+            ip: "10.89.9.44".into(),
+            has_transparent: true,
+            apps: vec!["gw".into()],
+        };
+        assert!(proxy_drop_still_wanted(&old, Some(&new), &["gw".to_string()]).is_empty());
+        // Intentional removal (backend app disabled first): nothing to
+        // refuse, the old pod stops quietly.
+        assert!(proxy_drop_still_wanted(&old, None, &["portal".to_string()]).is_empty());
     }
 
     fn haproxy_policy() -> crate::entry::DrainPolicy {
@@ -1573,14 +1635,16 @@ mod tests {
         // Fail-before (alpha.16.16): only -haproxy/-divert .containers
         // staged, no .pod, so the pod unit has no definition. The
         // pre-start readback must name the unit loudly instead of
-        // attempting a half-pod start.
+        // attempting a half-pod start. The pod unit carries podman's
+        // `-pod` infix (alpha.16.17 field: `<stem>.service` never
+        // exists even with the pod staged).
         let root = std::env::temp_dir().join(format!("dxp4800-sni-cat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let bin = root.join("systemctl");
         std::fs::write(
             &bin,
-            "#!/bin/sh\nif [ \"$1\" = \"cat\" ]; then case \"$2\" in *dxp4800-sni-proxy-abcdef12\\.service) echo \"Unit not found.\" >&2; exit 1;; *) exit 0;; esac; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"cat\" ]; then case \"$2\" in *dxp4800-sni-proxy-abcdef12-pod\\.service) echo \"Unit not found.\" >&2; exit 1;; *) exit 0;; esac; fi\nexit 0\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1599,7 +1663,7 @@ mod tests {
         let err = verify_proxy_units_loaded(bin.to_str().unwrap(), &state)
             .expect_err("half-staged pod must fail loud before start");
         assert!(
-            err.contains("dxp4800-sni-proxy-abcdef12.service")
+            err.contains("dxp4800-sni-proxy-abcdef12-pod.service")
                 && err.contains("no loaded definition"),
             "must name the missing pod unit: {err}"
         );

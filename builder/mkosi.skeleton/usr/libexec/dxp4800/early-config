@@ -1182,6 +1182,24 @@ if [[ "${MATERIALIZE_ONLY}" != "1" && -x /usr/lib/systemd/system-generators/dxp4
                 fi
             fi
         done
+        # NAS-62 round 2 (alpha.16.17): the SNI proxy pod unit comes from
+        # a .pod quadlet, not a .container — the loop below would never
+        # queue it after a late persist, leaving 443 dark until the next
+        # converge. Queue pods first (members follow pod order via their
+        # Pod= dependency). Podman names the pod unit with a -pod infix
+        # (<stem>.pod -> <stem>-pod.service), so the stem alone never
+        # resolves.
+        for pod in "${GEN_DIR}"/quadlets/*.pod; do
+            [[ -e "${pod}" ]] || continue
+            unit="$(basename "${pod}" .pod)-pod.service"
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                if systemctl start --no-block "${unit}" 2>/dev/null; then
+                    say "queued ${unit}"
+                else
+                    say "FAILED to queue ${unit}"
+                fi
+            fi
+        done
         for quad in "${GEN_DIR}"/quadlets/*.container; do
             [[ -e "${quad}" ]] || continue
             unit="$(basename "${quad}" .container).service"

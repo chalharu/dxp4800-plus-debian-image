@@ -20,8 +20,8 @@ pub(crate) use peers::{
 };
 pub(crate) use settle::{wait_new_ctdb_solo, wait_old_ctdb_settled};
 pub(crate) use sni_proxy::{
-    apply_sni_nft_live, ensure_sni_proxy, proxy_unit_names, prune_sni_return_to_current,
-    read_sni_proxy, sni_drain_wait, stop_sni_proxy,
+    apply_sni_nft_live, ensure_sni_proxy, proxy_drop_still_wanted, proxy_unit_names,
+    prune_sni_return_to_current, read_sni_proxy, sni_drain_wait, stop_sni_proxy,
 };
 
 /// Whether live nft actions run in this environment: production always,
