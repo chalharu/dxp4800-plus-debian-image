@@ -350,6 +350,20 @@ fn proxy_pod_sidecar_is_conditional_and_dynamic() {
         blob.contains("Pod=dxp4800-sni-proxy-abcd1234.pod"),
         "members share the pod netns"
     );
+    assert_eq!(
+        blob.matches("Requires=dxp4800-sni-proxy-abcd1234-pod.service")
+            .count(),
+        2,
+        "every member is gated on the pod (alpha.16.18 field: without \
+         Requires, members start against a failed pod create and loop on \
+         `reading pod ID file` instead of failing on the dependency)"
+    );
+    assert!(
+        blob.contains("PodName=dxp4800-sni-proxy-abcd1234"),
+        "pod carries an explicit PodName (alpha.16.18 field: the default \
+         name disagrees across podman <=5.5, so pod create never \
+         materialized the pod-id file the start reads)"
+    );
     assert!(
         blob.contains("User=99"),
         "sidecar runs as the declared non-root user"
@@ -658,6 +672,24 @@ fn assert_proxy_pod_set(data: &Value, store: &dxp4800_site::app_contract::Contra
         .collect();
     assert!(hosts.contains(&"s3.chalharu.top"));
     assert!(hosts.contains(&"*.s3.chalharu.top"));
+    // The rendered proxy IP avoids every backend container IP on the
+    // real shape (alpha.16.18 field: the render path reserves the app
+    // container IPs and re-rolls deterministically; a colliding
+    // generation used to fail pod create with the address in use).
+    let proxy_ip = table
+        .get("proxy_ip")
+        .and_then(Value::as_str)
+        .expect("proxy ip rendered");
+    for row in rows {
+        let backend = row
+            .get("container_ip")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert_ne!(
+            proxy_ip, backend,
+            "rendered proxy IP must avoid backend container IPs"
+        );
+    }
     // Every systemd unit converge starts has its quadlet definition.
     let units = sni::proxy_units(instance, true);
     assert_eq!(units.len(), 3);
@@ -960,4 +992,212 @@ fn proxy_quadlet_set_matches_systemd_start_set() {
             "members without their .pod never materialize the pod unit"
         );
     }
+}
+
+// Alpha.16.18 field (`reading pod ID file: ... no such file`): the pod
+// must be created (ExecStartPre) under the exact name the start and the
+// members then use. Proves, through the REAL podman quadlet generator
+// (write mode, the same path systemd runs at boot — never a fake
+// systemctl, never dry-run only), that pod creation and the pod-id/name
+// it generates are established before any startup reads them:
+// - the rendered .pod carries an explicit PodName (fail-before: the
+//   default name disagreed across podman <=5.5, so create never
+//   materialized the pod-id file the start reads);
+// - the generated pod service creates and starts the SAME name;
+// - every generated member joins that SAME pod (`--pod`), never a
+//   per-member default;
+// - the real systemd analyzer accepts the generated units.
+#[test]
+fn proxy_pod_create_precedes_start_in_real_generator_output() {
+    use std::path::{Path, PathBuf};
+
+    let instance = "abcd1234";
+    let pod_quad = format!("dxp4800-sni-proxy-{instance}");
+    let quads = dxp4800_site::generate::render_proxy_quadlets(
+        instance,
+        "10.89.9.43",
+        true,
+        &["10.89.1.42".to_string()],
+    );
+    let pod_body = quads
+        .iter()
+        .find(|(rel, _)| rel == &format!("quadlets/{pod_quad}.pod"))
+        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+        .expect("proxy render must include the .pod");
+    assert!(
+        pod_body.contains(&format!("PodName={pod_quad}")),
+        "fail-before: rendered .pod has no explicit PodName, so podman \
+         <=5.5 disagrees on the pod name and the pod-id file is never created"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "sni-pod-gen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    let units = tmp.join("units");
+    let out = tmp.join("out");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    for (rel, bytes) in &quads {
+        let name = rel.strip_prefix("quadlets/").unwrap();
+        std::fs::write(units.join(name), bytes).unwrap();
+    }
+    // The bridge network the pod attaches to (same shape converge renders).
+    std::fs::write(
+        units.join("dxp4800-net.network"),
+        "[Network]\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\n\
+         Options=com.docker.network.bridge.name=dxp4800br0\n",
+    )
+    .unwrap();
+
+    let generator = {
+        let mut found = std::env::var_os("DXP4800_QUADLET_GENERATOR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        if found.is_none()
+            && let Some(paths) = std::env::var_os("PATH")
+        {
+            for dir in std::env::split_paths(&paths) {
+                let cand = dir.join("podman-system-generator");
+                if cand.is_file() {
+                    found = Some(cand);
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for cand in [
+                "/usr/lib/systemd/system-generators/podman-system-generator",
+                "/lib/systemd/system-generators/podman-system-generator",
+                "/usr/libexec/podman/quadlet",
+                "/usr/libexec/podman/system-generators/podman-system-generator",
+            ] {
+                if Path::new(cand).is_file() {
+                    found = Some(PathBuf::from(cand));
+                    break;
+                }
+            }
+        }
+        found.expect(
+            "podman quadlet generator not found (CI pins DXP4800_QUADLET_GENERATOR \
+             to podman 5.4; the SNI pod-id path must be checked by the real generator)",
+        )
+    };
+    let output = std::process::Command::new(&generator)
+        .arg(&out)
+        .env("QUADLET_UNIT_DIRS", &units)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", generator.display()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !stderr.contains("unsupported key") && !stderr.contains("error"),
+        "real quadlet generator rejected the SNI pod units (status {}):\n{stderr}",
+        output.status
+    );
+
+    let pod_unit = std::fs::read_to_string(out.join(format!("{pod_quad}-pod.service")))
+        .expect("real generator must materialize the pod service");
+    // ExecStartPre creates the pod; ExecStart starts the same pod. Both
+    // must name the explicit PodName (pod-id-file generations key the
+    // file off the same unit, so agreement here is what guarantees the
+    // file exists when the start reads it).
+    let pre = pod_unit
+        .lines()
+        .find(|l| l.starts_with("ExecStartPre=") && l.contains("pod create"))
+        .expect("pod service must create the pod before starting it");
+    assert!(
+        pre.contains(&format!("--name {pod_quad}")) || pre.contains("--pod-id-file="),
+        "pod ExecStartPre must create the generation pod explicitly:\n{pre}"
+    );
+    let start = pod_unit
+        .lines()
+        .find(|l| l.starts_with("ExecStart=") && l.contains("pod start"))
+        .expect("pod service must start the created pod");
+    if pre.contains(&format!("--name {pod_quad}")) && !pre.contains("--pod-id-file=") {
+        // Name-addressed generations (podman >= 5.6 output): the start
+        // must name the pod the create established.
+        assert!(
+            start.contains(&format!("pod start {pod_quad}")),
+            "pod start must address the pod ExecStartPre created:\n{start}\nvs\n{pre}"
+        );
+    } else {
+        // Pod-id-file generations (podman <= 5.5 output): create and
+        // start must reference the identical id file, byte for byte —
+        // that file is what the start reads, so any drift here is the
+        // field `reading pod ID file: ... no such file` failure.
+        let pre_id = pre
+            .split_whitespace()
+            .find(|w| w.starts_with("--pod-id-file="))
+            .expect("pod-id-file generation must key creation off an id file");
+        assert!(
+            start.contains(pre_id),
+            "pod start must read the id file ExecStartPre creates:\n{start}\nvs\n{pre}"
+        );
+    }
+    for member in ["haproxy", "divert"] {
+        let body = std::fs::read_to_string(out.join(format!("{pod_quad}-{member}.service")))
+            .unwrap_or_else(|_| panic!("real generator must materialize {member} service"));
+        let exec = body
+            .lines()
+            .find(|l| l.starts_with("ExecStart="))
+            .expect("member service must have ExecStart");
+        // NB: podman <= 5.5 separates the flag and the path with a
+        // space (`--pod-id-file %t/...`), newer uses `--pod <name>`.
+        assert!(
+            exec.contains(&format!("--pod {pod_quad}")) || exec.contains("--pod-id-file"),
+            "{member} must join the created pod explicitly (fail-before: \
+             podman <=5.5 joined systemd-{member} instead):\n{exec}"
+        );
+        // The member is gated on the pod (Requires, not just After):
+        // when pod create fails, the member must stay in dependency
+        // instead of running against the missing id file and looping
+        // on `reading pod ID file` (the alpha.16.18 field symptom).
+        let unit_section = body
+            .split("[X-Container]")
+            .next()
+            .expect("generated member must carry a [Unit] section");
+        assert!(
+            unit_section.contains(&format!("Requires={pod_quad}-pod.service")),
+            "{member} must Require the pod service (real generator output):\n{unit_section}"
+        );
+        assert!(
+            !exec.contains(&format!("--pod systemd-{pod_quad}-{member}")),
+            "{member} joins the pod, not a per-member default:\n{exec}"
+        );
+        if exec.contains("--pod-id-file") {
+            // Pod-id-file generations (podman <= 5.5 output): the member
+            // reads `%t/<pod-service-stem>.pod-id`, which is exactly what
+            // the pod's own `%t/%N.pod-id` expands to (`%N` is the unit
+            // name with the type suffix removed, and the pod service stem
+            // is `<stem>-pod`). Any drift here reads a file the pod never
+            // wrote — the field failure verbatim.
+            assert!(
+                exec.contains(&format!("%t/{pod_quad}-pod.pod-id")),
+                "{member} must read the pod unit's own id file:\n{exec}"
+            );
+        }
+    }
+
+    // Real systemd accepts the generated units (proves the systemd half
+    // of the boot path, not just the generator half).
+    let verify = std::process::Command::new("systemd-analyze")
+        .args(["verify"])
+        .arg(out.join(format!("{pod_quad}-pod.service")))
+        .arg(out.join(format!("{pod_quad}-haproxy.service")))
+        .arg(out.join(format!("{pod_quad}-divert.service")))
+        .output();
+    match verify {
+        Ok(v) => assert!(
+            v.status.success(),
+            "systemd-analyze verify rejected the generated SNI units:\n{}",
+            String::from_utf8_lossy(&v.stderr)
+        ),
+        Err(e) => panic!("systemd-analyze not available, cannot prove the systemd half: {e}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

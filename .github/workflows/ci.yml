@@ -2593,6 +2593,54 @@ jobs:
         # proved properties (reachability, transparent real IP, denies,
         # generation-switch drain).
         run: sudo -E ./tests/sni-dataplane-e2e-test.sh
+  sni-pod-startup:
+    name: SNI pod startup proof (real systemd + real quadlet + real podman)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    needs: [detect]
+    # Same scope rule as the data-plane proof: runs whenever the OS
+    # scope runs; fails open when detection itself broke.
+    if: >-
+      always() && (needs.detect.outputs.run_os == '1'
+      || needs.detect.result != 'success')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-sni-pod-startup.txt') }}
+      - name: Install podman (real runtime + real generator + real systemd)
+        # The runner's native podman stack stages the rendered SNI
+        # quadlets through the real generator (/etc/containers/systemd +
+        # daemon-reload) and starts the pod for real under the real
+        # systemd. One coherent stack: generator, units and runtime from
+        # the same podman. .debs land in the runner-owned cache dir.
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y podman
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Build the SNI generation helper
+        run: |
+          cargo --version
+          rustc --version
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site --example sni_dataplane_gen
+      - name: SNI pod startup proof
+        # Real systemd units from the real renderer: pod Up, member
+        # joined, 443 answers; then the field sabotage (squatted proxy
+        # IP): pod create fails, members must stay down on Requires
+        # instead of looping `reading pod ID file`. See the script
+        # header for the proved properties and cleanup guarantee.
+        run: sudo -E ./tests/sni-pod-startup-test.sh
   # Tag-only publisher: downloads the EXACT artifacts the build job
   # built and the QEMU jobs tested in this workflow run, re-verifies them,
   # then publishes a GitHub Release with the runner's gh CLI (no third-party
@@ -2822,6 +2870,7 @@ jobs:
       - qemu-gitops-9c
       - qemu-forward-compat
       - sni-dataplane-e2e
+      - sni-pod-startup
       - publish-release
     if: always()
     runs-on: ubuntu-24.04
@@ -2865,7 +2914,7 @@ jobs:
           while IFS=$'\t' read -r job result; do
             case "${job}" in
               detect|lint) scope="static" ;;
-              build|verify-artifacts|qemu-*|sni-dataplane-e2e) scope="os" ;;
+              build|verify-artifacts|qemu-*|sni-*) scope="os" ;;
               publish-release) scope="publish" ;;
               gate) continue ;;
               *) echo "gate: FAIL (unknown job '${job}' in needs graph)" >&2; exit 1 ;;
