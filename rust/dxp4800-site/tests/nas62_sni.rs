@@ -672,6 +672,24 @@ fn assert_proxy_pod_set(data: &Value, store: &dxp4800_site::app_contract::Contra
         .collect();
     assert!(hosts.contains(&"s3.chalharu.top"));
     assert!(hosts.contains(&"*.s3.chalharu.top"));
+    // The rendered proxy IP avoids every backend container IP on the
+    // real shape (alpha.16.18 field: the render path reserves the app
+    // container IPs and re-rolls deterministically; a colliding
+    // generation used to fail pod create with the address in use).
+    let proxy_ip = table
+        .get("proxy_ip")
+        .and_then(Value::as_str)
+        .expect("proxy ip rendered");
+    for row in rows {
+        let backend = row
+            .get("container_ip")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert_ne!(
+            proxy_ip, backend,
+            "rendered proxy IP must avoid backend container IPs"
+        );
+    }
     // Every systemd unit converge starts has its quadlet definition.
     let units = sni::proxy_units(instance, true);
     assert_eq!(units.len(), 3);
