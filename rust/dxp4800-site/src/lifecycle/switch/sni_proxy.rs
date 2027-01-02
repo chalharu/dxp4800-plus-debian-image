@@ -195,6 +195,34 @@ fn run_ip(ip_bin: &str, args: &[&str], what: &str) -> Result<String, String> {
     }
 }
 
+/// True when an `ip` failure means "no such table" (already clear /
+/// nothing installed), never a real failure. Real iproute2 prints
+/// `Error: FIB table does not exist.` (or `RTNETLINK answers: No such
+/// file or directory`) for a missing table id; both read as empty.
+fn is_missing_table_err(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("does not exist")
+        || l.contains("no such file")
+        || l.contains("unknown table")
+        || l.contains("cannot find")
+        || (l.contains("fib") && l.contains("exist"))
+}
+
+/// `ip route show table <id>` with a missing table read as empty (clean
+/// / nothing installed) instead of a loud failure. Any other failure
+/// stays loud.
+fn route_show_or_empty(ip_bin: &str, table_s: &str) -> Result<String, String> {
+    match run_ip(
+        ip_bin,
+        &["route", "show", "table", table_s],
+        "route readback",
+    ) {
+        Ok(s) => Ok(s),
+        Err(e) if is_missing_table_err(&e) => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Testable core of the return-path ensure: always acts (no environment
 /// gate), so fixtures drive it with a fake `ip` script and no global
 /// state.
@@ -225,15 +253,7 @@ fn ensure_sni_return_on(
             "fwmark rule install",
         )?;
     }
-    if !return_route_present(
-        &run_ip(
-            ip_bin,
-            &["route", "show", "table", &table_s],
-            "route readback",
-        )?,
-        proxy_ip,
-        bridge,
-    ) {
+    if !return_route_present(&route_show_or_empty(ip_bin, &table_s)?, proxy_ip, bridge) {
         run_ip(
             ip_bin,
             &[
@@ -252,15 +272,7 @@ fn ensure_sni_return_on(
             "sni fwmark rule (fwmark {mark_s} lookup {mark}) did not read back (loud: transparent replies would leak)"
         ));
     }
-    if !return_route_present(
-        &run_ip(
-            ip_bin,
-            &["route", "show", "table", &table_s],
-            "route re-readback",
-        )?,
-        proxy_ip,
-        bridge,
-    ) {
+    if !return_route_present(&route_show_or_empty(ip_bin, &table_s)?, proxy_ip, bridge) {
         return Err(format!(
             "sni return route (default via {proxy_ip} dev {bridge} table {mark}) did not read back (loud: transparent replies would leak)"
         ));
@@ -346,19 +358,20 @@ fn clear_sni_return_on(ip_bin: &str, mark: u32) -> Result<(), String> {
             "sni fwmark rule (fwmark {mark_s} lookup {mark}) survived its delete (loud: stale steering would hijack marked egress)"
         ));
     }
+    // A missing FIB table is already-clear (first boot / already
+    // pruned): the delete fails and the readback reports no table, both
+    // of which read as clean. Only a still-present default route is loud
+    // (alpha.16.16 treated "FIB table does not exist" as a failure and
+    // left mixed generations behind).
     if run_ip(
         ip_bin,
         &["route", "del", "default", "table", &table_s],
         "return route delete",
     )
     .is_err()
-        && !run_ip(
-            ip_bin,
-            &["route", "show", "table", &table_s],
-            "route re-readback",
-        )?
-        .lines()
-        .all(|l| !l.split_whitespace().any(|w| w == "default"))
+        && !route_show_or_empty(ip_bin, &table_s)?
+            .lines()
+            .all(|l| !l.split_whitespace().any(|w| w == "default"))
     {
         return Err(format!(
             "sni return route (table {mark} default) survived its delete (loud: stale steering would hijack marked egress)"
@@ -631,11 +644,42 @@ fn pull_proxy_image(podman: &str, image: &str) -> Result<(), String> {
 /// Ensure the new generation's proxy pod is pulled and running (start
 /// order: pod, haproxy, sidecar). Loud on any failure; the caller rolls
 /// back with the old tables still live, so 443 never goes dark.
+/// Verify the manager actually holds every proxy unit definition after
+/// the candidate daemon-reload, BEFORE attempting any start. A missing
+/// `.pod` quadlet stages the members without their pod (alpha.16.16:
+/// `/run/containers/systemd` holds `-haproxy.container` and
+/// `-divert.container` but no `.pod`, so the pod unit reads as
+/// `Unit not found`). Fail loud here instead of starting half a pod.
+fn verify_proxy_units_loaded(systemctl: &str, state: &SniProxyState) -> Result<(), String> {
+    for unit in proxy_unit_names(state) {
+        let out = std::process::Command::new(systemctl)
+            .args(["cat", &unit])
+            .output()
+            .map_err(|e| {
+                format!("sni proxy unit {unit} readback spawn failed ({systemctl}): {e}")
+            })?;
+        if !out.status.success() {
+            let detail = String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>();
+            return Err(format!(
+                "sni proxy unit {unit} has no loaded definition after daemon-reload ({detail}); refusing to start a half-staged pod (missing .pod quadlet? old tables kept)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_sni_proxy(
     systemctl: &str,
     podman: &str,
     state: &SniProxyState,
 ) -> Result<(), String> {
+    // Read back the staged definitions first: a dropped .pod must fail
+    // loud here, never as a half-started member set.
+    verify_proxy_units_loaded(systemctl, state)?;
     for image in [
         crate::entry::sni::SNI_PROXY_IMAGE,
         crate::entry::sni::SNI_DIVERT_IMAGE,
@@ -984,8 +1028,8 @@ mod tests {
             proxy_unit_names(&st),
             vec![
                 "dxp4800-sni-proxy-abcd1234.service",
-                "dxp4800-sni-proxy-haproxy-abcd1234.service",
-                "dxp4800-sni-proxy-divert-abcd1234.service",
+                "dxp4800-sni-proxy-abcd1234-haproxy.service",
+                "dxp4800-sni-proxy-abcd1234-divert.service",
             ]
         );
         assert_eq!(
@@ -1476,6 +1520,90 @@ mod tests {
         let err = probe_proxy_port_with("999.999.999.999", 443, Duration::from_secs(0))
             .expect_err("invalid address must fail loud");
         assert!(err.contains("invalid"), "invalid address is loud: {err}");
+    }
+
+    #[test]
+    fn missing_fib_table_reads_as_clean_never_loud() {
+        // Fail-before (alpha.16.16): `ip route show/del table <mark>`
+        // on a never-created table prints `Error: FIB table does not
+        // exist.` and exits nonzero. The clear must read that as
+        // already-clear, not fail loud and strand mixed generations.
+        assert!(is_missing_table_err("Error: FIB table does not exist."));
+        assert!(is_missing_table_err(
+            "RTNETLINK answers: No such file or directory"
+        ));
+        assert!(!is_missing_table_err(
+            "sni return path route delete failed: boom"
+        ));
+        // End-to-end through the testable core with a fake `ip` that
+        // answers the missing-table error for route show/del.
+        let root =
+            std::env::temp_dir().join(format!("dxp4800-sni-missingtbl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("ip-missing");
+        let log = root.join("ip-missing.log");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nLOG=\"{log}\"\necho \"ip $*\" >> \"$LOG\"\n\
+                if [ \"$1\" = \"rule\" ]; then echo \"32766: from all lookup main\"; exit 0; fi\n\
+                if [ \"$1\" = \"route\" ]; then echo \"Error: FIB table does not exist.\" >&2; exit 2; fi\n\
+                exit 0\n",
+                log = log.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        let mark = crate::entry::sni::proxy_mark("01234567");
+        // Delete fails (no table) and show reports no table: clean.
+        clear_sni_return_on(bin.to_str().unwrap(), mark)
+            .expect("missing FIB table must read as already-clear");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_unit_readback_fails_loud_on_half_staged_pod() {
+        // Fail-before (alpha.16.16): only -haproxy/-divert .containers
+        // staged, no .pod, so the pod unit has no definition. The
+        // pre-start readback must name the unit loudly instead of
+        // attempting a half-pod start.
+        let root = std::env::temp_dir().join(format!("dxp4800-sni-cat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("systemctl");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"cat\" ]; then case \"$2\" in *dxp4800-sni-proxy-abcdef12\\.service) echo \"Unit not found.\" >&2; exit 1;; *) exit 0;; esac; fi\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        let state = SniProxyState {
+            instance: "abcdef12".to_string(),
+            ip: "10.89.9.43".to_string(),
+            has_transparent: true,
+            apps: vec!["gw".to_string()],
+        };
+        let err = verify_proxy_units_loaded(bin.to_str().unwrap(), &state)
+            .expect_err("half-staged pod must fail loud before start");
+        assert!(
+            err.contains("dxp4800-sni-proxy-abcdef12.service")
+                && err.contains("no loaded definition"),
+            "must name the missing pod unit: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

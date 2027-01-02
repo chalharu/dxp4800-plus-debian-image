@@ -510,3 +510,42 @@ fn coexistence_table_and_reach_notice() {
     assert_eq!(table.as_array().unwrap().len(), 2);
     assert!(table.to_string().contains("s3.example.test"));
 }
+
+// Quadlet generation path (alpha.16.16): every systemd unit converge
+// starts must have its quadlet definition staged. A dropped .pod leaves
+// `dxp4800-sni-proxy-*.service` as Unit not found while the member
+// .containers look staged.
+#[test]
+fn proxy_quadlet_set_matches_systemd_start_set() {
+    for has_transparent in [true, false] {
+        let quads = dxp4800_site::generate::render_proxy_quadlets(
+            "abcd1234",
+            "10.89.9.43",
+            has_transparent,
+            &["10.89.1.42".to_string()],
+        );
+        let units = sni::proxy_units("abcd1234", has_transparent);
+        assert_eq!(
+            quads.len(),
+            units.len(),
+            "one quadlet per started unit (transparent={has_transparent})"
+        );
+        for stem in &units {
+            let pod_path = format!("quadlets/{stem}.pod");
+            let container_path = format!("quadlets/{stem}.container");
+            assert!(
+                quads
+                    .iter()
+                    .any(|(rel, _)| *rel == pod_path || *rel == container_path),
+                "started unit {stem} has no quadlet definition (half-staged pod)"
+            );
+        }
+        // The pod definition itself must exist whenever members do.
+        assert!(
+            quads
+                .iter()
+                .any(|(rel, _)| *rel == "quadlets/dxp4800-sni-proxy-abcd1234.pod"),
+            "members without their .pod never materialize the pod unit"
+        );
+    }
+}
