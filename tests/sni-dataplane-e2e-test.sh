@@ -227,6 +227,46 @@ haproxy -c -f "${CFG1}" || {
     exit 1
 }
 ok "generation 1 rendered (proxy ${PROXY1_IP}, instance ${PROXY1_INST}) and parses"
+# ---- quadlet generation path (alpha.16.16: .pod never reached systemd) --
+# Converge does not start netns binaries: it stages the generation's
+# quadlets, daemon-reloads, and starts the systemd units the podman
+# quadlet generator materializes from them. Prove that path here: the
+# generated .pod/.container set must be complete (pod + members), the
+# members must join the pod, the pod must carry the generation proxy IP
+# from entry/sni-443.json (the DNAT target), and the unit names derived
+# from the filenames must be exactly the units converge starts.
+POD1="${WORK}/gen1/quadlets/dxp4800-sni-proxy-${PROXY1_INST}.pod"
+HAPROXY1="${WORK}/gen1/quadlets/dxp4800-sni-proxy-${PROXY1_INST}-haproxy.container"
+DIVERT1="${WORK}/gen1/quadlets/dxp4800-sni-proxy-${PROXY1_INST}-divert.container"
+for f in "${POD1}" "${HAPROXY1}" "${DIVERT1}"; do
+    [[ -f "${f}" ]] || {
+        echo "FAIL - quadlet generation path incomplete: missing ${f} (converge would start Unit not found)" >&2
+        exit 1
+    }
+done
+grep -q "Network=dxp4800-net.network:ip=${PROXY1_IP}" "${POD1}" || {
+    echo "FAIL - pod quadlet does not carry the generation proxy IP ${PROXY1_IP}" >&2
+    exit 1
+}
+grep -q "Pod=dxp4800-sni-proxy-${PROXY1_INST}.pod" "${HAPROXY1}" || {
+    echo "FAIL - haproxy member does not join the pod netns" >&2
+    exit 1
+}
+grep -q "Pod=dxp4800-sni-proxy-${PROXY1_INST}.pod" "${DIVERT1}" || {
+    echo "FAIL - divert member does not join the pod netns" >&2
+    exit 1
+}
+# The config Volume must point at the per-instance file this generation
+# rendered (stale cross-instance mount = wrong SNI table).
+grep -q "haproxy-${PROXY1_INST}.cfg" "${HAPROXY1}" || {
+    echo "FAIL - haproxy member does not mount its own generation config" >&2
+    exit 1
+}
+[[ -f "${WORK}/gen1/haproxy/haproxy-${PROXY1_INST}.cfg" ]] || {
+    echo "FAIL - mounted haproxy config has no rendered source" >&2
+    exit 1
+}
+ok "quadlet generation path complete: .pod + members join the pod at ${PROXY1_IP} (units converge starts)"
 ip netns exec sniproxy ip addr add "${PROXY1_IP}/16" dev sniproxy0
 # The proxy pod needs a default route (mirroring production pods whose
 # gateway is the host): without it the pod cannot answer cross-netns
@@ -559,6 +599,22 @@ haproxy -c -f "${CFG2}" || {
     exit 1
 }
 ok "generation 2 rendered (proxy ${PROXY2_IP}, instance ${PROXY2_INST}) and parses"
+# Quadlet path for the switched generation too: the new pod must be a
+# complete unit set or the flip itself hits Unit not found.
+for f in "${WORK}/gen2/quadlets/dxp4800-sni-proxy-${PROXY2_INST}.pod" \
+    "${WORK}/gen2/quadlets/dxp4800-sni-proxy-${PROXY2_INST}-haproxy.container" \
+    "${WORK}/gen2/quadlets/dxp4800-sni-proxy-${PROXY2_INST}-divert.container"; do
+    [[ -f "${f}" ]] || {
+        echo "FAIL - gen2 quadlet set incomplete: missing ${f}" >&2
+        exit 1
+    }
+done
+grep -q "Network=dxp4800-net.network:ip=${PROXY2_IP}" \
+    "${WORK}/gen2/quadlets/dxp4800-sni-proxy-${PROXY2_INST}.pod" || {
+    echo "FAIL - gen2 pod quadlet does not carry ${PROXY2_IP}" >&2
+    exit 1
+}
+ok "gen2 quadlet generation path complete (new pod units converge starts)"
 ip netns exec sniproxy2 ip addr add "${PROXY2_IP}/16" dev sniproxy20
 ip netns exec sniproxy2 ip route add default via 10.89.0.1
 ip netns exec snibackend ip addr add "${GW2}/16" dev snibackend0

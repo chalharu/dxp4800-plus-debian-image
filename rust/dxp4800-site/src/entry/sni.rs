@@ -302,13 +302,17 @@ pub fn proxy_identity(routes: &[SniRoute]) -> (String, String) {
 /// Pod + container unit stems for one proxy instance (systemd service
 /// names are stem + `.service`; the generator stages them, converge
 /// starts/stops them in dependency order).
+///
+/// Stems match the rendered quadlet filenames exactly
+/// (`render_proxy_quadlets`: `{pod}.pod`, `{pod}-haproxy.container`,
+/// `{pod}-divert.container` where `pod = dxp4800-sni-proxy-{instance}`):
+/// the filename stem IS the systemd unit name, so any drift here starts
+/// a unit with no definition (alpha.16.16 Unit not found on members).
 pub fn proxy_units(instance: &str, has_transparent: bool) -> Vec<String> {
-    let mut out = vec![
-        format!("dxp4800-sni-proxy-{instance}"),
-        format!("dxp4800-sni-proxy-haproxy-{instance}"),
-    ];
+    let pod = format!("dxp4800-sni-proxy-{instance}");
+    let mut out = vec![pod.clone(), format!("{pod}-haproxy")];
     if has_transparent {
-        out.push(format!("dxp4800-sni-proxy-divert-{instance}"));
+        out.push(format!("{pod}-divert"));
     }
     out
 }

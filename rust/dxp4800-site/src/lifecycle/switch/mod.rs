@@ -361,9 +361,15 @@ pub(crate) fn rollback_switch(
         // reloads consistent links from current).
         for (_, unit) in started {
             if let Some(stem) = unit.strip_suffix(".service") {
-                let p = PathBuf::from("/run/containers/systemd").join(format!("{stem}.container"));
-                if p.symlink_metadata().is_ok() {
-                    let _ = std::fs::remove_file(p);
+                // Proxy pod units are .pod quadlets, members are
+                // .container: remove whichever definition the candidate
+                // staged (alpha.16.16 left stale .pod links behind when
+                // only .container was pruned).
+                for ext in ["container", "pod"] {
+                    let p = PathBuf::from("/run/containers/systemd").join(format!("{stem}.{ext}"));
+                    if p.symlink_metadata().is_ok() {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
         }

@@ -130,6 +130,19 @@ pub(crate) fn prepare_transition_candidate(
             let rewritten = rewrite_candidate_quadlet(&text, &cand);
             std::fs::write(quad_dir.join(name), rewritten.as_bytes())
                 .map_err(|e| format!("candidate quadlet stage {name} failed: {e}"))?;
+        } else if name.ends_with(".pod") {
+            // NAS-62 SNI proxy pod: the .pod DEFINES the pod unit that
+            // members join via `Pod=<pod>.pod`. Dropping it here stages
+            // the members without their pod, so the later daemon-reload
+            // never materializes the pod unit and `systemctl start
+            // dxp4800-sni-proxy-*.service` fails with Unit not found
+            // while the .container links look staged (alpha.16.16).
+            // Stage verbatim (no Volume=/EnvironmentFile= rewrite: the
+            // pod carries only Network=).
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("candidate quadlet {} unreadable: {e}", path.display()))?;
+            std::fs::write(quad_dir.join(name), bytes)
+                .map_err(|e| format!("candidate quadlet stage {name} failed: {e}"))?;
         } else if name.ends_with(".network") {
             // On an existing deployment the production network definition
             // is already authoritative; never repoint it before probes. A
@@ -197,7 +210,14 @@ pub(crate) fn candidate_link_liveness(
     };
     for ent in rd.flatten() {
         let path = ent.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("container") {
+        // Candidate units are .container AND .pod quadlets (the SNI
+        // proxy pod is a .pod unit; ignoring it reads a running pod as
+        // "nothing to retain").
+        let is_candidate_unit = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("container") | Some("pod")
+        );
+        if !is_candidate_unit {
             continue;
         }
         if let Ok(target) = std::fs::read_link(&path)
@@ -437,4 +457,68 @@ pub(crate) fn promote_production_runtime(
     cleanup_candidate_links(paths, cand);
     let _ = std::fs::remove_dir_all(cand);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_paths(run_dir: &Path) -> Paths {
+        Paths {
+            user_persist: run_dir.join("user"),
+            system_persist: run_dir.join("system"),
+            state_dir: run_dir.join("state"),
+            run_dir: run_dir.to_path_buf(),
+            version_file: run_dir.join("version"),
+            update_sh: String::new(),
+            podman: String::new(),
+            systemctl: String::new(),
+            timedatectl: String::new(),
+            early_config: String::new(),
+            site_generator: String::new(),
+            release_base: String::new(),
+            running_override: None,
+            notify_override: None,
+            no_reboot: false,
+            notify_send: String::new(),
+        }
+    }
+
+    #[test]
+    fn candidate_stages_pod_quadlet_beside_members() {
+        // Fail-before (alpha.16.16): only .container staged, so the pod
+        // unit never materialized and `systemctl start
+        // dxp4800-sni-proxy-*.service` failed with Unit not found while
+        // the member links looked staged.
+        let root = std::env::temp_dir().join(format!("dxp4800-cand-pod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let new_gen = root.join("gen");
+        std::fs::create_dir_all(new_gen.join("quadlets")).unwrap();
+        std::fs::write(
+            new_gen.join("quadlets/dxp4800-sni-proxy-abcd1234.pod"),
+            b"# pod\n[Pod]\nNetwork=dxp4800-net.network:ip=10.89.9.43\n",
+        )
+        .unwrap();
+        std::fs::write(
+            new_gen.join("quadlets/dxp4800-sni-proxy-abcd1234-haproxy.container"),
+            b"# member\n[Container]\nImage=test\n",
+        )
+        .unwrap();
+        let run_dir = root.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let paths = test_paths(&run_dir);
+        let cand =
+            prepare_transition_candidate(&paths, &new_gen).expect("candidate staging must succeed");
+        assert!(
+            cand.join("quadlets/dxp4800-sni-proxy-abcd1234.pod")
+                .is_file(),
+            "the .pod defines the pod unit converge starts; dropping it reproduces Unit not found"
+        );
+        assert!(
+            cand.join("quadlets/dxp4800-sni-proxy-abcd1234-haproxy.container")
+                .is_file(),
+            "members still stage beside the pod"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
