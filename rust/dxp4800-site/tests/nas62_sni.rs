@@ -511,12 +511,424 @@ fn coexistence_table_and_reach_notice() {
     assert!(table.to_string().contains("s3.example.test"));
 }
 
+// Real-path proof (alpha.16.17 round 2): the actual site.yaml shape —
+// system network block plus the enabled versitygw app block with values
+// verbatim from dxp4800-plus-homelab/site.yaml (s3_fqdn, host paths,
+// pinned image) — renders the full proxy quadlet set (.pod + members)
+// plus the haproxy config, sni nft and the coexistence table through
+// the production entry path (`gen_entry_with_store`, contract
+// resolution included). Fixture-only routes are not enough: the field
+// failure was the real path emitting no pod set at all.
+fn real_site_data() -> Value {
+    json!({
+        "system": {
+            "network": {
+                "interfaces": {
+                    "enp6s0": {
+                        "address": "172.17.16.12/24",
+                        "gateway": "172.17.16.1",
+                        "dns": ["172.17.10.41"],
+                    },
+                },
+            },
+        },
+        "apps": [
+            {
+                "name": "versitygw",
+                "image": "ghcr.io/chalharu/dxp4800-versitygw@sha256:905caf008158fb6aba85d6aea1c548d75d8063a35d9916c78b8699ce375fe7bc",
+                "enabled": true,
+                "params": {
+                    "s3_fqdn": "s3.chalharu.top",
+                    "data_host_path": "/mnt/tank/s3",
+                    "state_host_path": "/mnt/tank/appdata/versitygw",
+                    "le_host_dir": "/mnt/tank/appdata/tls-le",
+                },
+                "secrets_ref": "secrets/versitygw.sops.yaml",
+            },
+        ],
+    })
+}
+
+fn repo_contracts() -> dxp4800_site::app_contract::ContractStore {
+    dxp4800_site::app_contract::ContractStore::local(std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/tool-images"
+    )))
+}
+
+// The real site shape (wan scope, transparent client_ip, wildcard from
+// the site s3_fqdn) renders the whole pod set: one .pod plus the
+// haproxy/divert members, and every started unit has its definition.
+#[test]
+fn real_site_shape_renders_proxy_pod_set() {
+    assert_proxy_pod_set(&real_site_data(), &repo_contracts());
+}
+
+// Real-image contract proof (alpha.16.17 round 2, CI): the same
+// assertions as the hermetic test, but the contract comes from the
+// JUST-BUILT versitygw image — never the repo tree. The app-images
+// versitygw leg extracts /app-contract from the built image, points
+// DXP4800_SNI_PROOF_CONTRACTS at it, and pins DXP4800_SNI_PROOF_IMAGE
+// at the built digest. Skips with notice when the env is absent so
+// local runs stay hermetic; the CI leg always sets it.
+#[test]
+fn real_image_contract_proof() {
+    let (dir, image) = match (
+        std::env::var("DXP4800_SNI_PROOF_CONTRACTS"),
+        std::env::var("DXP4800_SNI_PROOF_IMAGE"),
+    ) {
+        (Ok(d), Ok(i)) => (d, i),
+        _ => {
+            eprintln!(
+                "SKIP real-image proof: set DXP4800_SNI_PROOF_CONTRACTS (dir with dxp4800-versitygw.app.yaml extracted from the built image) and DXP4800_SNI_PROOF_IMAGE (built digest); app-images versitygw leg sets both"
+            );
+            return;
+        }
+    };
+    let (repo, digest) = image.rsplit_once('@').expect("proof image pins a digest");
+    assert!(
+        repo.ends_with("/dxp4800-versitygw") || repo == "dxp4800-versitygw",
+        "proof image must be the built versitygw image, got: {image}"
+    );
+    assert!(
+        digest.len() == "sha256:".len() + 64
+            && digest.starts_with("sha256:")
+            && digest["sha256:".len()..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit()),
+        "proof image must pin a full manifest digest, got: {image}"
+    );
+    let store = dxp4800_site::app_contract::ContractStore::local(std::path::PathBuf::from(dir));
+    let mut data = real_site_data();
+    data["apps"][0]["image"] = Value::String(image);
+    assert_proxy_pod_set(&data, &store);
+}
+
+fn assert_proxy_pod_set(data: &Value, store: &dxp4800_site::app_contract::ContractStore) {
+    let (files, errors) = dxp4800_site::generate::gen_entry_with_store(data, store)
+        .expect("real site shape must render");
+    assert!(
+        errors.is_empty(),
+        "real site shape must render without app errors: {errors:?}"
+    );
+    let table: Value = serde_json::from_str(
+        std::str::from_utf8(
+            &files
+                .get("entry/sni-443.json")
+                .expect("real path emits the coexistence table")
+                .0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let instance = table
+        .get("proxy_instance")
+        .and_then(Value::as_str)
+        .expect("proxy identity rendered");
+    let pod = format!("dxp4800-sni-proxy-{instance}");
+    for rel in [
+        format!("quadlets/{pod}.pod"),
+        format!("quadlets/{pod}-haproxy.container"),
+        format!("quadlets/{pod}-divert.container"),
+        format!("haproxy/haproxy-{instance}.cfg"),
+        "nftables/dxp4800-sni.nft".to_string(),
+        "entry/sni-443.json".to_string(),
+    ] {
+        assert!(
+            files.contains_key(&rel),
+            "real path emits {rel} (pod set + config + nft + table)"
+        );
+    }
+    // The generation conditions hold on the real shape: wan scope,
+    // contract-declared transparent client_ip, bare + wildcard hostnames
+    // from the site s3_fqdn.
+    let rows = table.get("table").and_then(Value::as_array).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("scope").and_then(Value::as_str), Some("wan"));
+    assert_eq!(
+        rows[0].get("client_ip").and_then(Value::as_str),
+        Some("transparent")
+    );
+    let hosts: Vec<&str> = rows[0]
+        .get("hostnames")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(hosts.contains(&"s3.chalharu.top"));
+    assert!(hosts.contains(&"*.s3.chalharu.top"));
+    // Every systemd unit converge starts has its quadlet definition.
+    let units = sni::proxy_units(instance, true);
+    assert_eq!(units.len(), 3);
+    for stem in &units {
+        assert!(
+            files.contains_key(&format!("quadlets/{stem}.pod"))
+                || files.contains_key(&format!("quadlets/{stem}.container")),
+            "started unit {stem} has no quadlet definition (half-staged pod)"
+        );
+    }
+}
+
+// Loud when SNI is expected but unrenderable (alpha.16.17 round 2):
+// the contract declares SNI ports yet no SNI specs resolve (here the
+// bridge spec is withheld: the site DNS block the contract needs is
+// missing). Converging proxy-less would leave 443 dark with no SNI
+// error, so the renderer refuses loudly naming the declaring app
+// instead. The app name in the assertion comes from site data, never
+// from the engine: the engine stays fully contract-driven.
+#[test]
+fn sni_expected_but_unrenderable_fails_loud() {
+    let mut data = real_site_data();
+    data.pointer_mut("/system/network/interfaces/enp6s0")
+        .and_then(Value::as_object_mut)
+        .expect("real site shape carries the interface block")
+        .remove("dns");
+    let store = repo_contracts();
+    let (_files, errors) = dxp4800_site::generate::gen_entry_with_store(&data, &store)
+        .expect("withheld specs degrade per app, never abort the render");
+    assert!(
+        errors.iter().any(|e| {
+            let l = e.to_lowercase();
+            l.contains("sni")
+                && l.contains("proxy")
+                && l.contains("versitygw")
+                && l.contains("declares sni ports")
+        }),
+        "SNI expectation must fail loud naming the declaring app (never a silent proxy-less render): {errors:?}"
+    );
+}
+
+// Fail-closed on unreadable contracts (alpha.16.17 round 2): when the
+// contract cannot be read at all, an SNI declaration cannot be ruled
+// out, so the app is listed as unreadable instead of going quiet. The
+// render still degrades loudly through the entry error; the SNI error
+// names why the proxy cannot be proven unnecessary.
+#[test]
+fn sni_unreadable_contract_fails_loud() {
+    let data = real_site_data();
+    let dir = std::env::temp_dir().join(format!(
+        "dxp4800-sni-empty-contracts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dxp4800_site::app_contract::ContractStore::local(dir);
+    let (_files, errors) = dxp4800_site::generate::gen_entry_with_store(&data, &store)
+        .expect("withheld specs degrade per app, never abort the render");
+    assert!(
+        errors.iter().any(|e| {
+            let l = e.to_lowercase();
+            l.contains("sni") && l.contains("versitygw") && l.contains("cannot be ruled out")
+        }),
+        "unreadable contracts must fail loud as possible-SNI (never silent): {errors:?}"
+    );
+}
+
+// Staging/materialize proof (alpha.16.17 round 2): the real render
+// output for the real site shape is placed by the REAL site-generator
+// script: the .pod link plus the member .container links land in the
+// manager directory. A generated table with no staged .pod is exactly
+// the field failure (pre-start readback finds no pod definition).
+#[cfg(unix)]
+#[test]
+fn real_render_through_generator_places_pod_set() {
+    let data = real_site_data();
+    let store = repo_contracts();
+    let (files, errors) = dxp4800_site::generate::gen_entry_with_store(&data, &store)
+        .expect("real site shape must render");
+    assert!(
+        errors.is_empty(),
+        "real site shape must render without app errors: {errors:?}"
+    );
+    let root = std::env::temp_dir().join(format!("dxp4800-sni-place-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let gendir = root.join("gen-sni");
+    let quad = gendir.join("quadlets");
+    std::fs::create_dir_all(&quad).unwrap();
+    let mut pod: Option<String> = None;
+    for (rel, (bytes, _mode)) in &files {
+        if !rel.starts_with("quadlets/") {
+            continue;
+        }
+        let name = rel.trim_start_matches("quadlets/");
+        std::fs::write(quad.join(name), bytes).unwrap();
+        if name.ends_with(".pod") {
+            pod = Some(name.to_string());
+        }
+    }
+    let pod = pod.expect("real render emits the .pod definition");
+    let generator = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator"
+    ));
+    let normal = root.join("normal");
+    let containers = root.join("containers");
+    let run = root.join("run");
+    std::fs::create_dir_all(&normal).unwrap();
+    let status = std::process::Command::new(&generator)
+        .arg(&normal)
+        .arg("--generation-dir")
+        .arg(&gendir)
+        .env("DXP4800_ALLOW_ENV", "1")
+        .env("DXP4800_RUN_ROOT", &run)
+        .env("DXP4800_CONTAINERS_DIR", &containers)
+        .status()
+        .expect("site-generator runs hermetically");
+    assert!(status.success(), "site-generator stages the generation");
+    let pod_link = containers.join(&pod);
+    assert_eq!(
+        std::fs::read_link(&pod_link).unwrap(),
+        quad.join(&pod),
+        "the .pod is staged to the manager (missing link reproduces the field Unit-not-found)"
+    );
+    for (rel, _) in files
+        .iter()
+        .filter(|(r, _)| r.starts_with("quadlets/") && (r.ends_with(".container")))
+    {
+        let name = rel.trim_start_matches("quadlets/");
+        let link = containers.join(name);
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            quad.join(name),
+            "member {name} stages beside the pod"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// Reload-hook proof (alpha.16.17 round 2): during converge the manager
+// reload re-runs the generator WITHOUT arguments while `current` still
+// points at the old generation, so the candidate is resolved through
+// the live transition marker. This test drives exactly that path — old
+// `current`, marker for this process, no --generation-dir — and proves
+// the .pod plus members still stage. A prune-happy hook (marker miss)
+// would wipe or skip the pod link and reproduce the field
+// Unit-not-found.
+#[cfg(unix)]
+#[test]
+fn reload_hook_through_marker_places_pod_set() {
+    let data = real_site_data();
+    let store = repo_contracts();
+    let (files, errors) = dxp4800_site::generate::gen_entry_with_store(&data, &store)
+        .expect("real site shape must render");
+    assert!(
+        errors.is_empty(),
+        "real site shape must render without app errors: {errors:?}"
+    );
+    let root = std::env::temp_dir().join(format!("dxp4800-sni-hook-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let sys = root.join("sys");
+    let old = sys.join("gen-old");
+    std::fs::create_dir_all(old.join("quadlets")).unwrap();
+    std::fs::write(old.join("quadlets/dxp4800-net.network"), b"[Network]\n").unwrap();
+    std::os::unix::fs::symlink("gen-old", sys.join("current")).unwrap();
+    let gendir = sys.join("gen-sni");
+    let quad = gendir.join("quadlets");
+    std::fs::create_dir_all(&quad).unwrap();
+    let mut pod: Option<String> = None;
+    for (rel, (bytes, _)) in &files {
+        if !rel.starts_with("quadlets/") {
+            continue;
+        }
+        let name = rel.trim_start_matches("quadlets/");
+        std::fs::write(quad.join(name), bytes).unwrap();
+        if name.ends_with(".pod") {
+            pod = Some(name.to_string());
+        }
+    }
+    let pod = pod.expect("real render emits the .pod definition");
+    // Live marker for THIS process, same layout the converge writes
+    // (boot_id + pid + proc starttime + candidate dir).
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .expect("boot id readable")
+        .trim()
+        .to_string();
+    let stat = std::fs::read_to_string("/proc/self/stat").expect("proc stat readable");
+    let start = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .expect("proc starttime readable")
+        .to_string();
+    let run = root.join("run");
+    std::fs::create_dir_all(run.join("dxp4800")).unwrap();
+    std::fs::write(
+        run.join("dxp4800/site-transition-generation"),
+        format!(
+            "{boot_id} {} {start} {}\n",
+            std::process::id(),
+            gendir.display()
+        ),
+    )
+    .unwrap();
+    let generator = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator"
+    ));
+    let normal = root.join("normal");
+    let containers = root.join("containers");
+    std::fs::create_dir_all(&normal).unwrap();
+    let status = std::process::Command::new(&generator)
+        .arg(&normal)
+        .env("DXP4800_ALLOW_ENV", "1")
+        .env("DXP4800_SYS_PERSIST", &sys)
+        .env("DXP4800_RUN_ROOT", &run)
+        .env("DXP4800_CONTAINERS_DIR", &containers)
+        .status()
+        .expect("site-generator runs hermetically");
+    assert!(
+        status.success(),
+        "reload-hook generator resolves the marker"
+    );
+    assert_eq!(
+        std::fs::read_link(containers.join(&pod)).unwrap(),
+        quad.join(&pod),
+        "reload hook stages the .pod while current still points old"
+    );
+    // Boot replay phase (no marker, current promoted): wants carry the
+    // podman `-pod` unit name, and a legacy misnamed `<stem>.service`
+    // wants link pointing at the .pod is pruned as stale.
+    std::fs::remove_file(run.join("dxp4800/site-transition-generation")).unwrap();
+    std::fs::remove_file(sys.join("current")).unwrap();
+    std::os::unix::fs::symlink("gen-sni", sys.join("current")).unwrap();
+    let wants = normal.join("default.target.wants");
+    std::fs::create_dir_all(&wants).unwrap();
+    let stem = pod.trim_end_matches(".pod");
+    std::os::unix::fs::symlink(quad.join(&pod), wants.join(format!("{stem}.service"))).unwrap();
+    let status = std::process::Command::new(&generator)
+        .arg(&normal)
+        .env("DXP4800_ALLOW_ENV", "1")
+        .env("DXP4800_SYS_PERSIST", &sys)
+        .env("DXP4800_RUN_ROOT", &run)
+        .env("DXP4800_CONTAINERS_DIR", &containers)
+        .status()
+        .expect("site-generator runs hermetically");
+    assert!(status.success(), "boot generator resolves current");
+    assert_eq!(
+        std::fs::read_link(wants.join(format!("{stem}-pod.service"))).unwrap(),
+        containers.join(&pod),
+        "boot wants carry the podman -pod unit name"
+    );
+    assert!(
+        std::fs::symlink_metadata(wants.join(format!("{stem}.service"))).is_err(),
+        "legacy misnamed wants link is pruned as stale"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // Quadlet generation path (alpha.16.16): every systemd unit converge
 // starts must have its quadlet definition staged. A dropped .pod leaves
-// `dxp4800-sni-proxy-*.service` as Unit not found while the member
-// .containers look staged.
+// the pod unit as Unit not found while the member .containers look
+// staged. Unit names follow podman's rule (alpha.16.17 field): members
+// are `<stem>.service`, the pod is `<stem>-pod.service` — addressing
+// the pod as `<stem>.service` never resolves even with the pod staged.
 #[test]
 fn proxy_quadlet_set_matches_systemd_start_set() {
+    assert_eq!(
+        sni::proxy_pod_service("abcd1234"),
+        "dxp4800-sni-proxy-abcd1234-pod.service",
+        "pod unit carries podman's -pod infix (field Unit-not-found)"
+    );
     for has_transparent in [true, false] {
         let quads = dxp4800_site::generate::render_proxy_quadlets(
             "abcd1234",

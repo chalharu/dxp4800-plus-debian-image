@@ -509,6 +509,14 @@ pub fn gen_entry_with_store(
     // errors still travel with it: a generation without `entry/` is
     // always loud now, never a silent all-drop.
     if specs.is_empty() {
+        // Alpha.16.17 round 2: even with zero resolvable specs, an
+        // enabled SNI-declaring app means the proxy is expected. A
+        // withheld spec alone says nothing about SNI, so ask the SNI
+        // renderer for its loud refusal instead of returning an
+        // empty-but-quiet generation that converges proxy-less.
+        let (_, sni_errors) = gen_sni_with_store(data, store, &specs);
+        let mut errors = errors;
+        errors.extend(sni_errors);
         return Ok((out, errors));
     }
     // Podman bridge network definition (generation-scoped IPs live on
@@ -542,6 +550,29 @@ pub fn gen_entry_with_store(
     Ok((out, errors))
 }
 
+/// Enabled site apps with their pinned images. Names and images come
+/// from site data (never a literal: the site engine stays fully
+/// contract-driven); contracts resolve through the store.
+fn enabled_app_images(data: &Value) -> Vec<(String, String)> {
+    data.get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
+                .filter_map(|a| {
+                    Some((
+                        a.get("name")?.as_str()?.to_string(),
+                        a.get("image")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// NAS-62 SNI proxy render: aggregates the effective apps' SNI
 /// declarations and emits the proxy config + nft + coexistence table +
 /// pod quadlets. Returns files plus per-app loud errors (never silent).
@@ -562,6 +593,53 @@ pub fn gen_sni_with_store(
         .cloned()
         .collect();
     if sni_specs.is_empty() {
+        // Alpha.16.17 round 2: zero SNI specs while the site may expect
+        // a proxy means the render lost it — converging proxy-less
+        // would leave 443 dark with no SNI error. Refuse loudly,
+        // naming the apps from site data and their contracts (never an
+        // app literal: the engine stays fully contract-driven).
+        // Fail-closed on resolution: an enabled app whose contract
+        // declares SNI ports is listed, and so is one whose contract
+        // cannot be read at all (SNI cannot be ruled out, so the
+        // message says so instead of claiming a declaration). A site
+        // whose readable contracts declare no SNI at all still renders
+        // quietly.
+        let mut declaring: Vec<String> = Vec::new();
+        let mut unreadable: Vec<String> = Vec::new();
+        for (name, image) in enabled_app_images(data) {
+            match store.resolve_diag(&name, &image) {
+                Ok(contract) => {
+                    let has_sni = contract
+                        .decl
+                        .pointer("/entry/ports")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ports| ports.iter().any(|p| p.get("sni").is_some()));
+                    if has_sni && !declaring.iter().any(|n| n == &name) {
+                        declaring.push(name);
+                    }
+                }
+                Err(_) => {
+                    if !unreadable.iter().any(|n| n == &name) {
+                        unreadable.push(name);
+                    }
+                }
+            }
+        }
+        // Per-app form (`app <name>: ...`) is deliberate: the converge
+        // heal flow and the failed-app accounting both key on that
+        // owner prefix, so a post-pull re-render that disproves the
+        // suspicion (contract resolves, no SNI declared) clears the
+        // error with its app instead of stranding it as degraded.
+        for name in &declaring {
+            errors.push(format!(
+                "app {name}: sni proxy expected but unrenderable ({name} declares SNI ports yet no SNI specs resolved: withheld spec, stale declaration, or unparsable sni map); refusing proxy-less converge (443 would go dark with no SNI error)"
+            ));
+        }
+        for name in &unreadable {
+            errors.push(format!(
+                "app {name}: sni proxy expected but unrenderable ({name} has an unreadable contract so an SNI declaration cannot be ruled out); refusing proxy-less converge (443 would go dark with no SNI error)"
+            ));
+        }
         return (out, errors);
     }
     // Merged params per app (site values over contract defaults):

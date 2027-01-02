@@ -2698,43 +2698,58 @@ pub fn start_enabled_apps(
             .as_ref()
             .is_some_and(|n| n.instance == old_proxy.instance);
         if !shared {
-            match stop_sni_proxy(systemctl, old_proxy) {
-                Ok(()) => {
-                    push_switch_trace(
-                        receipt,
-                        "sni-proxy",
-                        "StopOldProxy",
-                        Some(serde_json::json!({"instance": old_proxy.instance})),
-                    );
-                    note_receipt(
-                        receipt,
-                        &format!(
-                            "old sni proxy pod stopped (instance {})",
-                            old_proxy.instance
-                        ),
-                    );
-                    // The old pod is gone: drop its host steering and
-                    // re-apply the plain current table so the merged old
-                    // mark lines leave live with it. Loud on failure so
-                    // a stale mark can never linger silently.
-                    if old_proxy.has_transparent {
-                        match prune_sni_return_to_current(
-                            new_gen,
-                            crate::entry::sni::proxy_mark(&old_proxy.instance),
-                        ) {
-                            Ok(()) => note_receipt(
-                                receipt,
-                                &format!(
-                                    "old sni return path pruned (mark {:#x})",
-                                    crate::entry::sni::proxy_mark(&old_proxy.instance)
-                                ),
+            // Alpha.16.17 round 2: never stop the old pod into a 443
+            // blackhole silently. If the new generation carries no
+            // proxy while its backend apps stay enabled, the render
+            // lost SNI (stale contract, withheld spec) — fail loud
+            // with the old pod still serving instead of dropping 443.
+            let still_wanted =
+                proxy_drop_still_wanted(old_proxy, new_sni_proxy.as_ref(), want_enabled);
+            if !still_wanted.is_empty() {
+                errors.push(format!(
+                    "sni proxy vanished while app(s) {} stay enabled (old instance {} still serves 443; refusing proxy-less converge — refusing to stop the old pod into a 443 blackhole)",
+                    still_wanted.join(", "),
+                    old_proxy.instance
+                ));
+            } else {
+                match stop_sni_proxy(systemctl, old_proxy) {
+                    Ok(()) => {
+                        push_switch_trace(
+                            receipt,
+                            "sni-proxy",
+                            "StopOldProxy",
+                            Some(serde_json::json!({"instance": old_proxy.instance})),
+                        );
+                        note_receipt(
+                            receipt,
+                            &format!(
+                                "old sni proxy pod stopped (instance {})",
+                                old_proxy.instance
                             ),
-                            Err(e) => errors.push(format!("old sni return prune failed: {e}")),
+                        );
+                        // The old pod is gone: drop its host steering and
+                        // re-apply the plain current table so the merged old
+                        // mark lines leave live with it. Loud on failure so
+                        // a stale mark can never linger silently.
+                        if old_proxy.has_transparent {
+                            match prune_sni_return_to_current(
+                                new_gen,
+                                crate::entry::sni::proxy_mark(&old_proxy.instance),
+                            ) {
+                                Ok(()) => note_receipt(
+                                    receipt,
+                                    &format!(
+                                        "old sni return path pruned (mark {:#x})",
+                                        crate::entry::sni::proxy_mark(&old_proxy.instance)
+                                    ),
+                                ),
+                                Err(e) => errors.push(format!("old sni return prune failed: {e}")),
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    errors.push(format!("old sni proxy stop failed: {e}"));
+                    Err(e) => {
+                        errors.push(format!("old sni proxy stop failed: {e}"));
+                    }
                 }
             }
         }

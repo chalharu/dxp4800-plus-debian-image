@@ -299,15 +299,16 @@ pub fn proxy_identity(routes: &[SniRoute]) -> (String, String) {
     (instance, ip)
 }
 
-/// Pod + container unit stems for one proxy instance (systemd service
-/// names are stem + `.service`; the generator stages them, converge
-/// starts/stops them in dependency order).
-///
-/// Stems match the rendered quadlet filenames exactly
-/// (`render_proxy_quadlets`: `{pod}.pod`, `{pod}-haproxy.container`,
-/// `{pod}-divert.container` where `pod = dxp4800-sni-proxy-{instance}`):
-/// the filename stem IS the systemd unit name, so any drift here starts
-/// a unit with no definition (alpha.16.16 Unit not found on members).
+/// Pod + container quadlet stems for one proxy instance. Stems match
+/// the rendered quadlet filenames exactly (`render_proxy_quadlets`:
+/// `{pod}.pod`, `{pod}-haproxy.container`, `{pod}-divert.container`
+/// where `pod = dxp4800-sni-proxy-{instance}`). Stems are NOT systemd
+/// unit names: members become `{stem}.service`, but podman names the
+/// unit generated from `<stem>.pod` as `<stem>-pod.service` (proven
+/// against the real quadlet generator: `quadlet -dryrun` materializes
+/// `dxp4800-sni-proxy-<inst>-pod.service`). Use `proxy_pod_service`
+/// for the pod unit; any drift starts a unit with no definition
+/// (alpha.16.16 Unit not found on members, alpha.16.17 on the pod).
 pub fn proxy_units(instance: &str, has_transparent: bool) -> Vec<String> {
     let pod = format!("dxp4800-sni-proxy-{instance}");
     let mut out = vec![pod.clone(), format!("{pod}-haproxy")];
@@ -315,6 +316,15 @@ pub fn proxy_units(instance: &str, has_transparent: bool) -> Vec<String> {
         out.push(format!("{pod}-divert"));
     }
     out
+}
+
+/// Systemd unit name for the proxy pod itself: podman appends `-pod`
+/// to the `.pod` file stem (`<stem>.pod` -> `<stem>-pod.service`),
+/// unlike `.container` files which map to `<stem>.service`. Every
+/// converge readback/start/stop of the pod must use this name;
+/// `{stem}.service` never exists and reads as Unit not found.
+pub fn proxy_pod_service(instance: &str) -> String {
+    format!("dxp4800-sni-proxy-{instance}-pod.service")
 }
 
 /// Match an SNI hostname against the rendered table: exact names first,

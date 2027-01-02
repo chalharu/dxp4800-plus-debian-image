@@ -293,6 +293,42 @@ jobs:
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
           ls -l "out-${{ matrix.app }}/"
+      # Alpha.16.17 round 2: the baked contract is what the field
+      # renders — a stale bake (SNI declaration missing from the image
+      # contract) converges proxy-less with no SNI error. Extract
+      # /app-contract from the JUST-BUILT image with the production
+      # create/cp transport (never the repo tree) and prove the real
+      # site shape renders the full proxy pod set from those exact
+      # bytes. Versitygw leg only.
+      - name: Real-image contract proof (SNI render from baked bytes)
+        if: env.SKIP_APP != '1' && matrix.app == 'versitygw'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo --version
+          # Local build tag (the canonical GHCR ref is only applied at
+          # publish time; PR legs never push). The roundtrip above
+          # reloaded this exact tag from the tarball.
+          LOCAL_IMG="localhost/dxp4800-versitygw:1"
+          PROOF_DIR="$(mktemp -d)/contracts"
+          mkdir -p "${PROOF_DIR}"
+          CID="dxp4800-proof-$(date +%s)"
+          sudo podman create --pull=never --name "${CID}" "${LOCAL_IMG}" >/dev/null
+          sudo podman cp "${CID}:/app-contract/." "${PROOF_DIR}/" >/dev/null
+          sudo podman rm -f "${CID}" >/dev/null
+          test -f "${PROOF_DIR}/app.yaml"
+          cp "${PROOF_DIR}/app.yaml" "${PROOF_DIR}/dxp4800-versitygw.app.yaml"
+          DIGEST="$(sudo podman image inspect --format '{{.Digest}}' "${LOCAL_IMG}")"
+          [[ "${DIGEST}" == sha256:* ]] || { echo "error: no manifest digest for ${LOCAL_IMG}" >&2; exit 1; }
+          echo "proof image digest: ${DIGEST}"
+          # NAS-47: cancel-kill wrapper around the cargo proof pole
+          # (step env GH_TOKEN feeds the superseded poller).
+          ./tools/ci/run-with-cancel-kill.sh -- env \
+            "DXP4800_SNI_PROOF_CONTRACTS=${PROOF_DIR}" \
+            "DXP4800_SNI_PROOF_IMAGE=localhost/dxp4800-versitygw@${DIGEST}" \
+            cargo test --locked --manifest-path rust/Cargo.toml \
+              --test nas62_sni real_image_contract_proof
       - name: Week bucket for the Trivy DB cache
         if: env.SKIP_APP != '1'
         id: trivy-week

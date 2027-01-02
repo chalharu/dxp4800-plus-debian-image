@@ -174,6 +174,22 @@ pub(crate) fn cleanup_candidate_links(paths: &Paths, cand: &Path) {
     }
 }
 
+/// Systemd unit name for a staged candidate quadlet link: podman names
+/// the unit generated from `<stem>.pod` as `<stem>-pod.service`, while
+/// `<stem>.container` becomes `<stem>.service`. Probing `<stem>.service`
+/// for a pod reads a unit that never exists (alpha.16.17 field: staged
+/// pod, Unit-not-found readback), so liveness and removal must map
+/// through this helper. `None` for non-quadlet links.
+pub(crate) fn candidate_link_unit(path: &std::path::Path) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    match ext {
+        "container" => Some(format!("{stem}.service")),
+        "pod" => Some(format!("{stem}-pod.service")),
+        _ => None,
+    }
+}
+
 /// Liveness of every candidate link, split so the failure path can tell
 /// "confirmed inactive" (safe to remove) from "unknown" (retain,
 /// fail-closed). An unreadable link directory also fails closed: with no
@@ -213,18 +229,10 @@ pub(crate) fn candidate_link_liveness(
         // Candidate units are .container AND .pod quadlets (the SNI
         // proxy pod is a .pod unit; ignoring it reads a running pod as
         // "nothing to retain").
-        let is_candidate_unit = matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("container") | Some("pod")
-        );
-        if !is_candidate_unit {
-            continue;
-        }
         if let Ok(target) = std::fs::read_link(&path)
             && target.starts_with(cand)
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Some(unit) = candidate_link_unit(&path)
         {
-            let unit = format!("{stem}.service");
             match crate::lifecycle::unit_liveness(systemctl, &unit) {
                 UnitLiveness::Active => {
                     if !out.active.contains(&unit) {
@@ -269,12 +277,11 @@ pub(crate) fn remove_inactive_candidate_links(paths: &Paths, cand: &Path) -> Ina
             let path = ent.path();
             if let Ok(target) = std::fs::read_link(&path)
                 && target.starts_with(cand)
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Some(unit) = candidate_link_unit(&path)
+                && !live.active.contains(&unit)
+                && !live.unknown.contains(&unit)
             {
-                let unit = format!("{stem}.service");
-                if !live.active.contains(&unit) && !live.unknown.contains(&unit) {
-                    let _ = std::fs::remove_file(&path);
-                }
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -482,6 +489,28 @@ mod tests {
             no_reboot: false,
             notify_send: String::new(),
         }
+    }
+
+    #[test]
+    fn candidate_link_unit_names_pod_service_with_infix() {
+        // Fail-before (alpha.16.17 field): the pod link probed as
+        // `<stem>.service` reads Unit not found even with the pod
+        // staged, because podman names it `<stem>-pod.service`
+        // (proven with `quadlet -dryrun` on the real render).
+        assert_eq!(
+            candidate_link_unit(std::path::Path::new("dxp4800-sni-proxy-abcd1234.pod")),
+            Some("dxp4800-sni-proxy-abcd1234-pod.service".to_string())
+        );
+        assert_eq!(
+            candidate_link_unit(std::path::Path::new(
+                "dxp4800-sni-proxy-abcd1234-haproxy.container"
+            )),
+            Some("dxp4800-sni-proxy-abcd1234-haproxy.service".to_string())
+        );
+        assert_eq!(
+            candidate_link_unit(std::path::Path::new("dxp4800-net.network")),
+            None
+        );
     }
 
     #[test]
