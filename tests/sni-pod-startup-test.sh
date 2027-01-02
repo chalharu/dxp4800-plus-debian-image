@@ -27,6 +27,13 @@ die() { echo "FAIL - $*" >&2; exit 1; }
 [[ -d /run/systemd/system ]] || die "no systemd as PID 1 (proof needs the real manager)"
 command -v podman >/dev/null || die "podman missing (CI installs it via apt)"
 command -v systemctl >/dev/null || die "systemctl missing"
+say "environment: $(podman --version 2>&1) / $(systemctl --version 2>&1 | head -n1)"
+say "generator: $(/usr/libexec/podman/quadlet -version 2>&1 || /usr/lib/systemd/system-generators/podman-system-generator -version 2>&1 || echo unknown)"
+# Idempotent entry: drop leftovers from a killed previous run under the
+# SAME test-owned names only (never touch anything else on the host).
+podman rm -f -i systemd-dxp4800-sni-proxy-test-haproxy sni-squat >/dev/null 2>&1 || true
+podman pod rm -f dxp4800-sni-proxy-test >/dev/null 2>&1 || true
+podman network rm -f systemd-dxp4800-net >/dev/null 2>&1 || true
 
 WORK="$(mktemp -d /tmp/sni-pod-startup.XXXXXX)"
 GEN_BIN=""
@@ -131,10 +138,12 @@ podman pod exists "${TPOD}" || die "pod ${TPOD} missing after unit start"
 systemctl start "${TPOD}-haproxy.service" || die "member unit failed to start"
 systemctl is-active --quiet "${TPOD}-haproxy.service" \
     || die "member unit not active after start"
-podman ps --format '{{.Names}}' | grep -q "systemd-${TPOD}-haproxy" \
-    || die "no member container runs inside pod ${TPOD}"
-podman ps --filter "pod=${TPOD}" --format '{{.Names}}' | grep -q "systemd-${TPOD}-haproxy" \
-    || die "member container is not attached to pod ${TPOD}"
+CTR="$(podman ps --format '{{.Names}}' | grep -x "systemd-${TPOD}-haproxy" || true)"
+[[ -n "${CTR}" ]] || die "no member container runs inside pod ${TPOD}"
+CTR_POD="$(podman inspect "${CTR}" --format '{{.Pod}}' 2>/dev/null || true)"
+POD_ID="$(podman pod inspect "${TPOD}" --format '{{.Id}}' 2>/dev/null || true)"
+[[ -n "${CTR_POD}" && "${CTR_POD}" == "${POD_ID}" ]] \
+    || die "member container is not attached to pod ${TPOD} (ctr pod ${CTR_POD:-?} vs pod ${POD_ID:-?})"
 # The frontend binds *:443; a TCP connect proves the listener is Up
 # (no backend route is exercised here — dataplane e2e owns routing).
 timeout 20 bash -c "</dev/tcp/${PROXY_IP}/443" \
