@@ -1091,10 +1091,25 @@ fn proxy_pod_create_precedes_start_in_real_generator_output() {
         .lines()
         .find(|l| l.starts_with("ExecStart=") && l.contains("pod start"))
         .expect("pod service must start the created pod");
-    if pre.contains(&format!("--name {pod_quad}")) {
+    if pre.contains(&format!("--name {pod_quad}")) && !pre.contains("--pod-id-file=") {
+        // Name-addressed generations (podman >= 5.6 output): the start
+        // must name the pod the create established.
         assert!(
             start.contains(&format!("pod start {pod_quad}")),
             "pod start must address the pod ExecStartPre created:\n{start}\nvs\n{pre}"
+        );
+    } else {
+        // Pod-id-file generations (podman <= 5.5 output): create and
+        // start must reference the identical id file, byte for byte —
+        // that file is what the start reads, so any drift here is the
+        // field `reading pod ID file: ... no such file` failure.
+        let pre_id = pre
+            .split_whitespace()
+            .find(|w| w.starts_with("--pod-id-file="))
+            .expect("pod-id-file generation must key creation off an id file");
+        assert!(
+            start.contains(pre_id),
+            "pod start must read the id file ExecStartPre creates:\n{start}\nvs\n{pre}"
         );
     }
     for member in ["haproxy", "divert"] {
@@ -1104,8 +1119,10 @@ fn proxy_pod_create_precedes_start_in_real_generator_output() {
             .lines()
             .find(|l| l.starts_with("ExecStart="))
             .expect("member service must have ExecStart");
+        // NB: podman <= 5.5 separates the flag and the path with a
+        // space (`--pod-id-file %t/...`), newer uses `--pod <name>`.
         assert!(
-            exec.contains(&format!("--pod {pod_quad}")) || exec.contains("--pod-id-file="),
+            exec.contains(&format!("--pod {pod_quad}")) || exec.contains("--pod-id-file"),
             "{member} must join the created pod explicitly (fail-before: \
              podman <=5.5 joined systemd-{member} instead):\n{exec}"
         );
@@ -1113,6 +1130,18 @@ fn proxy_pod_create_precedes_start_in_real_generator_output() {
             !exec.contains(&format!("--pod systemd-{pod_quad}-{member}")),
             "{member} joins the pod, not a per-member default:\n{exec}"
         );
+        if exec.contains("--pod-id-file") {
+            // Pod-id-file generations (podman <= 5.5 output): the member
+            // reads `%t/<pod-service-stem>.pod-id`, which is exactly what
+            // the pod's own `%t/%N.pod-id` expands to (`%N` is the unit
+            // name with the type suffix removed, and the pod service stem
+            // is `<stem>-pod`). Any drift here reads a file the pod never
+            // wrote — the field failure verbatim.
+            assert!(
+                exec.contains(&format!("%t/{pod_quad}-pod.pod-id")),
+                "{member} must read the pod unit's own id file:\n{exec}"
+            );
+        }
     }
 
     // Real systemd accepts the generated units (proves the systemd half
